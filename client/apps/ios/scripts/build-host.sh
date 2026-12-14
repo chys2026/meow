@@ -18,7 +18,9 @@ rm -rf "$OUT" "$WORK"
 mkdir -p "$OUT/libs" "$WORK/classes"
 
 find "$ROOT/server/host/src" -name '*.java' > "$SRC_LIST"
+# 端内专用：Dex2JvmInProcess + 它依赖的 DexNewTypes（从 dex 读 NEW 的真实类型）
 echo "$ROOT/client/apps/ios/host-stub/shared/core/Dex2JvmInProcess.java" >> "$SRC_LIST"
+echo "$ROOT/client/apps/ios/host-stub/shared/core/DexNewTypes.java" >> "$SRC_LIST"
 
 # Git Bash 下 javac/jar 是 Windows 程序：分隔符是 ';'，且路径必须是原生形态。
 case "$(uname -s)" in
@@ -31,6 +33,7 @@ if [ "$NATIVE_PATH" = 1 ]; then
     cygpath -w "$f"
   done > "$SRC_LIST"
   echo "$(cygpath -w "$ROOT/client/apps/ios/host-stub/shared/core/Dex2JvmInProcess.java")" >> "$SRC_LIST"
+  echo "$(cygpath -w "$ROOT/client/apps/ios/host-stub/shared/core/DexNewTypes.java")" >> "$SRC_LIST"
 fi
 
 # JDK 9 的 javac 在旧 macOS 上也能跑；CI 用 Temurin 17/21 的 --release 9。

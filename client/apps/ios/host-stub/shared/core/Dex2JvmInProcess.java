@@ -47,11 +47,11 @@ public final class Dex2JvmInProcess {
             byte[] bytes = Files.readAllBytes(src.toPath());
             try {
                 translate(bytes, out.toPath());
-                return patch(out);
+                return patch(out, bytes);
             } catch (IOException e) {
                 if (e.getMessage() != null && e.getMessage().contains("zipfs")) {
                     translateToDir(bytes, out.toPath());
-                    return patch(out);
+                    return patch(out, bytes);
                 }
                 throw e;
             }
@@ -67,10 +67,14 @@ public final class Dex2JvmInProcess {
      * <p>这一步以前只在 PC 路径跑，端内产物是原样的 —— 于是 {@code merge/l/h.d}
      * 里"new Object + putfield 写 19 个字段"的越界写一直存在，Zero 下踩坏堆、
      * 搜索时 {@code resolve_invokevirtual} 崩。修补失败不影响转换结果。
+     *
+     * <p>端内能拿到 dex 字节，所以顺手把每个方法 {@code new-instance} 的真实类型
+     * 读出来当"真值"（{@link DexNewTypes}）：推断只能知道"被当成谁用"，
+     * 遇到 {@code new x3/i} 却按抽象父类 {@code x3/o} 调用的情况就推不出来。
      */
-    private static String patch(File out) {
+    private static String patch(File out, byte[] srcDex) {
         try {
-            DexJvmFix.Result r = DexJvmFix.patchJar(out);
+            DexJvmFix.Result r = DexJvmFix.patchJar(out, DexNewTypes.of(srcDex));
             System.out.println("[dex2jvm] 修补 new Object：" + (r == null ? "jar 不可读写，保持原样" : r.toString()));
         } catch (Throwable t) {
             System.out.println("[dex2jvm] 修补 new Object 异常：" + t);

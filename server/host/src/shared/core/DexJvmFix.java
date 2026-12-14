@@ -84,16 +84,26 @@ public final class DexJvmFix {
     public static final class Result {
         public int classes;
         public int sites;
+        /** 其中有多少处的真实类型是直接读 dex 得到的（而非推断）。 */
+        public int dexSites;
         public int unresolved;
 
         @Override
         public String toString() {
-            return "classes=" + classes + " sites=" + sites + " unresolved=" + unresolved;
+            return "classes=" + classes + " sites=" + sites + " dex=" + dexSites + " unresolved=" + unresolved;
         }
     }
 
     /** 原地修补一个 d2j 转换出来的 class jar。返回 null = jar 不可读/不可写。 */
     public static Result patchJar(File jar) {
+        return patchJar(jar, null);
+    }
+
+    /**
+     * 同 {@link #patchJar(File)}，但可以给一份 "方法 → 按顺序的 new-instance 类型"
+     * 的真值表（见 {@code core.DexNewTypes}）。有真值时优先用它，推断只作兜底。
+     */
+    public static Result patchJar(File jar, Map<String, List<String>> dexNewTypes) {
         if (jar == null || !jar.isFile() || jar.length() == 0) return null;
         Result result = new Result();
         try {
@@ -112,7 +122,7 @@ public final class DexJvmFix {
                 String name = e.getKey();
                 if (!name.endsWith(".class") || name.startsWith("META-INF/")) continue;
                 try {
-                    byte[] fixed = patchClass(e.getValue(), superOf, result);
+                    byte[] fixed = patchClass(e.getValue(), superOf, result, dexNewTypes);
                     if (fixed != null) {
                         changed.add(name);
                         entries.put(name, fixed);
@@ -144,7 +154,8 @@ public final class DexJvmFix {
     }
 
     /** 修一个 class；没改动返回 null。 */
-    private static byte[] patchClass(byte[] bytes, Map<String, String> superOf, Result result) {
+    private static byte[] patchClass(byte[] bytes, Map<String, String> superOf, Result result,
+                                     Map<String, List<String>> dexNewTypes) {
         ClassReader cr = new ClassReader(bytes);
         ClassNode cn = new ClassNode();
         cr.accept(cn, 0);
@@ -160,12 +171,14 @@ public final class DexJvmFix {
         for (MethodNode mn : cn.methods) {
             if (mn.instructions == null || mn.instructions.size() == 0) continue;
 
-            // 1) 候选点位（NEW java/lang/Object + DUP + Object.<init>）与真实类推断
+            // 1) 候选点位（NEW java/lang/Object + DUP + Object.<init>），同时记下方法内 NEW 的先后顺序
+            List<TypeInsnNode> allNew = new ArrayList<>();
             List<TypeInsnNode> hits = new ArrayList<>();
             for (AbstractInsnNode ins = mn.instructions.getFirst(); ins != null; ins = ins.getNext()) {
-                if (!(ins instanceof TypeInsnNode)) continue;
+                if (!(ins instanceof TypeInsnNode) || ins.getOpcode() != Opcodes.NEW) continue;
                 TypeInsnNode tn = (TypeInsnNode) ins;
-                if (tn.getOpcode() != Opcodes.NEW || !"java/lang/Object".equals(tn.desc)) continue;
+                allNew.add(tn);
+                if (!"java/lang/Object".equals(tn.desc)) continue;
                 AbstractInsnNode n1 = nextReal(ins.getNext());
                 AbstractInsnNode n2 = n1 == null ? null : nextReal(n1.getNext());
                 if (n1 != null && n1.getOpcode() == Opcodes.DUP && n2 instanceof MethodInsnNode) {
@@ -180,46 +193,73 @@ public final class DexJvmFix {
             }
             if (hits.isEmpty()) continue;
 
-            Map<Integer, String> byIndex = infer(cn.name, mn);
+            // 2) 真实类：dex 真值优先，推断兜底
+            List<String> dexTypes = dexNewTypes == null
+                    ? null : dexNewTypes.get(cn.name + "#" + mn.name + mn.desc);
+            boolean dexAligned = dexTypes != null && dexTypes.size() == allNew.size();
+            Map<Integer, String> byIndex = null;
             List<String> targets = new ArrayList<>();
             boolean anyTarget = false;
             for (TypeInsnNode tn : hits) {
-                String real = byIndex.get(mn.instructions.indexOf(tn));
-                String sup = real == null ? null : superOf.get(real);
-                if (real != null && "java/lang/Object".equals(sup)) {
-                    targets.add(real);
-                    anyTarget = true;
-                } else {
+                String real = null;
+                boolean fromDex = false;
+                if (dexAligned) {
+                    String t = dexTypes.get(allNew.indexOf(tn));
+                    if (t != null && !"java/lang/Object".equals(t)) {
+                        real = t;
+                        fromDex = true;
+                    }
+                }
+                if (real == null) {
+                    if (byIndex == null) byIndex = infer(cn.name, mn);
+                    String inf = byIndex.get(mn.instructions.indexOf(tn));
+                    /*
+                     * 推断只信"直接父类是 Object"的：那种点位保留原来的 Object.<init>
+                     * 仍是合法的 super 调用。dex 真值不受这个限制（dex 本来就是
+                     * new 具体类 + Object.<init>，父类链上一定包含 Object）。
+                     */
+                    if (inf != null && "java/lang/Object".equals(superOf.get(inf))) real = inf;
+                }
+                if (real == null) {
                     targets.add(null);
                     result.unresolved++;
+                } else {
+                    targets.add(real);
+                    anyTarget = true;
+                    if (fromDex) result.dexSites++;
                 }
             }
             if (!anyTarget) continue;
 
-            // 2) 字节级定位：按顺序把 new java/lang/Object 的常量池索引换掉
+            // 3) 先把 Class 常量池项备好：缺的要追加，追加会把后面的字节整体后移
+            List<Integer> cpIndex = new ArrayList<>(targets.size());
+            for (String real : targets) {
+                cpIndex.add(real == null ? -1 : cf.ensureClass(real));
+            }
+
+            // 4) 字节级定位：按顺序把 new java/lang/Object 的常量池索引换掉
             ClassFile.MethodCode code = cf.code(mn.name, mn.desc);
             if (code == null) {
-                result.unresolved += targets.size();
+                for (String t : targets) if (t != null) result.unresolved++;
                 continue;
             }
             List<Integer> newOffsets = new ArrayList<>();
             cf.collectNewObjectOffsets(code, newOffsets);
             if (newOffsets.size() != targets.size()) {
                 // 字节视角与 ASM 视角对不上：整方法不动，避免错位改坏
-                result.unresolved += targets.size();
+                for (String t : targets) if (t != null) result.unresolved++;
                 continue;
             }
             for (int i = 0; i < newOffsets.size(); i++) {
-                String real = targets.get(i);
-                if (real == null) continue;
-                int cpIndex = cf.classCpIndex(real);
-                if (cpIndex <= 0) {
+                if (targets.get(i) == null) continue;
+                int cp = cpIndex.get(i);
+                if (cp <= 0) {
                     result.unresolved++;
                     continue;
                 }
                 int off = newOffsets.get(i);
-                cf.bytes[off + 1] = (byte) (cpIndex >> 8);
-                cf.bytes[off + 2] = (byte) cpIndex;
+                cf.bytes[off + 1] = (byte) (cp >> 8);
+                cf.bytes[off + 2] = (byte) cp;
                 result.sites++;
                 changed = true;
             }
@@ -360,6 +400,7 @@ public final class DexJvmFix {
     private static final class ClassFile {
         byte[] bytes;
         int cpCount;
+        int cpEnd;
         int[] tag;
         int[] a;
         String[] utf8;
@@ -432,6 +473,7 @@ public final class DexJvmFix {
                     if (n != null) classIndexByName.putIfAbsent(n, i);
                 }
             }
+            this.cpEnd = c.pos;
             u2(c); // access
             u2(c); // this
             u2(c); // super
@@ -474,6 +516,53 @@ public final class DexJvmFix {
         int classCpIndex(String internalName) {
             Integer v = classIndexByName.get(internalName);
             return v == null ? -1 : v;
+        }
+
+        /**
+         * 取（必要时追加）某个内部类的 {@code CONSTANT_Class} 索引。
+         *
+         * <p>d2j 丢掉类型后，真实类的 Class 项往往根本不在常量池里（它把 NEW 换成了
+         * Object）。class 文件里除常量池外没有绝对偏移，所有引用都是索引，所以直接
+         * 在常量池末尾追加两项（Utf8 + Class）再整体后移即可 —— 不需要 ASM 重写、
+         * 不动 StackMapTable。代价是后面所有已知 Code 偏移要跟着挪。
+         */
+        int ensureClass(String internalName) {
+            Integer old = classIndexByName.get(internalName);
+            if (old != null) return old;
+            byte[] name = internalName.getBytes(StandardCharsets.UTF_8);
+            int utfIdx = cpCount;
+            int clsIdx = cpCount + 1;
+            int add = 3 + name.length + 3;
+            byte[] nb = new byte[bytes.length + add];
+            System.arraycopy(bytes, 0, nb, 0, 8);
+            nb[8] = (byte) ((cpCount + 2) >> 8);
+            nb[9] = (byte) (cpCount + 2);
+            System.arraycopy(bytes, 10, nb, 10, cpEnd - 10);
+            int p = cpEnd;
+            nb[p] = 1;
+            nb[p + 1] = (byte) (name.length >> 8);
+            nb[p + 2] = (byte) name.length;
+            System.arraycopy(name, 0, nb, p + 3, name.length);
+            p += 3 + name.length;
+            nb[p] = 7;
+            nb[p + 1] = (byte) (utfIdx >> 8);
+            nb[p + 2] = (byte) utfIdx;
+            p += 3;
+            System.arraycopy(bytes, cpEnd, nb, p, bytes.length - cpEnd);
+
+            bytes = nb;
+            cpCount = clsIdx + 1;
+            cpEnd = p;
+            tag = java.util.Arrays.copyOf(tag, cpCount);
+            a = java.util.Arrays.copyOf(a, cpCount);
+            utf8 = java.util.Arrays.copyOf(utf8, cpCount);
+            utf8[utfIdx] = internalName;
+            tag[utfIdx] = 1;
+            tag[clsIdx] = 7;
+            a[clsIdx] = utfIdx;
+            classIndexByName.put(internalName, clsIdx);
+            for (MethodCode mc : codeByNameDesc.values()) mc.codeOffset += add;
+            return clsIdx;
         }
 
         /** 顺序扫出该方法的 {@code new java/lang/Object} 指令偏移。 */
