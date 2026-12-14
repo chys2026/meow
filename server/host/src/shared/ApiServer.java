@@ -955,6 +955,20 @@ public class ApiServer {
         }
         // 参数就绪后再做依赖 DataPaths 的初始化（静态块里做会丢掉 --data-dir）
         boot();
+        /*
+         * 加密源崩溃熔断：上一轮如果死在某个源的调用里，这里把它标成 blocked，
+         * 之后聚合搜索不再提交它、单独点它直接回一句人话，避免"放着也会崩"。
+         * 必须在 boot() 之后（要 DataPaths 就绪）且在开始接请求之前。
+         */
+        try {
+            JSONObject crash = core.GuardBreaker.boot(VERSION);
+            if (crash != null) {
+                System.out.println("[guard] previous run crashed in " + crash.optString("blocked")
+                        + "." + crash.optString("action") + " x" + crash.optInt("count")
+                        + " -> blocked");
+            }
+        } catch (Throwable ignored) {
+        }
         String bind = "0.0.0.0";
         if (argBind != null && !argBind.isEmpty()) bind = argBind;
         String envBind = System.getenv("MEOW_BIND");
@@ -2576,6 +2590,35 @@ public class ApiServer {
                 routes.LogRoutes.handle(ex);
                 return;
             }
+            /*
+             * 加密源崩溃熔断（2026-12-14）：一个源把进程干掉，只禁用这一个源。
+             * GET  → {"sites":[{site,count,lastAction,at,blocked}],"blocked":N}
+             * POST → {"site":"X","clear":true} 解禁单个；{"all":true} 全解禁。
+             * 真机排障时不用再改配置重启：崩过一次的源会被自动标 blocked，
+             * 这里能看到是谁，也能一键放它再试一轮。
+             */
+            if ("/api/debug/guard-breaker".equals(path)) {
+                String body = read(ex.getRequestBody());
+                JSONObject r = new JSONObject();
+                if (body != null && !body.trim().isEmpty()) {
+                    JSONObject in;
+                    try {
+                        in = new JSONObject(body);
+                    } catch (Exception e) {
+                        in = new JSONObject();
+                    }
+                    if (in.optBoolean("all", false)) {
+                        r.put("cleared", core.GuardBreaker.clearAll());
+                    } else {
+                        String s = in.optString("site", "");
+                        r.put("site", s);
+                        r.put("cleared", core.GuardBreaker.clear(s));
+                    }
+                }
+                r.put("state", core.GuardBreaker.snapshot());
+                sendJson(ex, 200, r.toString());
+                return;
+            }
             // 模型转发（可选）：纯 Web 没有壳可代发请求，而厂商不返回 CORS 头，
             // 浏览器直连必被挡。这里只转发不编排，默认关闭（policy.llmRelay.enabled）。
             // ★ 必须在站点分派之前显式注册：落到 /api/{site}/{action} 会被当成
@@ -3860,6 +3903,16 @@ public class ApiServer {
      * 具体分派在 {@link #callInner}，保持原实现不变。
      */
     private static String call(String site, String action, String body) throws Exception {
+        /*
+         * 熔断：这个源上一次把进程干掉了（见 core/GuardBreaker）。
+         * 直接在 JVM 外面拒掉，不再赌一次 —— 否则 iOS 上就是再闪退一次。
+         * 抛 IOException 而不是返回空结构：前端要看到"为什么没内容"。
+         */
+        if (core.GuardBreaker.blocked(site)) {
+            throw new java.io.IOException("该源在当前设备已崩溃 " + core.GuardBreaker.count(site)
+                    + " 次，已自动禁用（POST /api/debug/guard-breaker {\"site\":\"" + site
+                    + "\",\"clear\":true} 可恢复）");
+        }
         core.SiteCtx.set(site, packOf(site));
         /*
          * 面包屑（2026-12-14「一搜索就闪退」）：进程被原生信号/系统收走时
@@ -8877,9 +8930,19 @@ public class ApiServer {
              */
             int failedSkipped = 0;
             int slowEmptySkipped = 0;
+            int guardSkipped = 0;
             for (String s : targets) {
                 if (isSiteSkipped(s)) {
                     skipped++;
+                    continue;
+                }
+                /*
+                 * 加密源熔断：这个源在自己的调用里把 JVM 打死过（core/GuardBreaker）。
+                 * 聚合搜索每轮提交 12 路并发，再碰它一次就是再闪退一次，
+                 * 所以从提交列表里直接摘掉，并在本轮日志里留一行痕迹。
+                 */
+                if (core.GuardBreaker.blocked(s)) {
+                    guardSkipped++;
                     continue;
                 }
                 if (!rtUsable && isScriptApi(API.get(s))) {
@@ -8926,6 +8989,11 @@ public class ApiServer {
                         "跳过 " + slowEmptySkipped + " 个慢空源（连续 3 次跑满预算无结果，"
                                 + "5 分钟起退避；有内容即恢复）");
                 System.err.println("[search] skip " + slowEmptySkipped + " slow-empty sites");
+            }
+            if (guardSkipped > 0) {
+                core.LogBuffer.warn("search", "跳过 " + guardSkipped
+                        + " 个已熔断源（曾在调用中把进程打崩；恢复见 /api/debug/guard-breaker）");
+                System.err.println("[search] skip " + guardSkipped + " guard-broken sites");
             }
             if (!alive.isEmpty()) {
                 /*

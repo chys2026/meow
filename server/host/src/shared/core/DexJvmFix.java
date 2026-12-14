@@ -195,7 +195,7 @@ public final class DexJvmFix {
              */
             List<String> dexTypes = dexNewTypes == null
                     ? null : dexNewTypes.get(cn.name + "#" + mn.name + mn.desc);
-            int[] toDex = dexTypes == null ? null : align(dexTypes, newTypes);
+            int[] toDex = dexTypes == null ? null : align(dexTypes, newTypes, superOf);
 
             // 2) 目标类型：dex 真值优先，推断兜底（推断只补"new Object + Object.<init>"）
             Map<Integer, String> byIndex = null;
@@ -298,11 +298,44 @@ public final class DexJvmFix {
      *
      * @return 长度 = {@code bytes.size()} 的数组，元素是 dex 下标，-1 表示对不上
      */
-    private static int[] align(List<String> dex, List<String> bytes) {
+    private static int[] align(List<String> dex, List<String> bytes, Map<String, String> superOf) {
         int n = dex.size(), m = bytes.size();
         int[] map = new int[m];
         java.util.Arrays.fill(map, -1);
         if (n == 0 || m == 0) return map;
+        /*
+         * 数量相同 → 直接逐位映射。
+         *
+         * 踩过（2026-12-14，iOS 玩偶 4K 搜索 AbstractMethodError）：
+         * `merge.y3.b#s(y3.g0)` 的 dex 是 [x3/d, x3/r, x3/f]，d2j 产出
+         * [x3/r, x3/r, java/lang/Object] —— 数量和顺序都对，只是第 1 处
+         * 被放宽成父类 r、第 3 处丢成 Object。纯 LCS 会把唯一的 r 锚在
+         * 其中一个 r 上，另一段 [f] vs [r, Object] 长度不等整段放弃，
+         * 结果什么都不改；于是 `x3.k.y(x3/p)` 收到一个裸 Object，
+         * 端上直接 AbstractMethodError / 更早的 SIGSEGV。
+         *
+         * 数量相等说明 d2j 既没插造也没漏掉 NEW，1:1 顺序是可靠的；
+         * 具体改不改仍然由 lostType() 把关（只认"当前类型是真实类型的祖先"），
+         * 所以错位配对的风险仍然拦得住。
+         */
+        if (n == m) {
+            /*
+             * 但只有"整条都对得上"才敢用逐位映射：每个位置要么类型相同，
+             * 要么 d2j 那个类型是真实类型的祖先（lostType）。只要有一处
+             * 对不上（典型是 d2j 插了 StringBuilder、同时又漏掉一个 NEW，
+             * 数量正好持平），整条退回 LCS —— 否则会把隔壁的类型写到
+             * StringBuilder 上，实测一次就多出 45 个 Method owner 结构错。
+             */
+            boolean usable = true;
+            for (int k = 0; k < m && usable; k++) {
+                String d = dex.get(k), b = bytes.get(k);
+                usable = d.equals(b) || lostType(d, b, superOf);
+            }
+            if (usable) {
+                for (int k = 0; k < m; k++) map[k] = k;
+                return map;
+            }
+        }
         int[][] lcs = new int[n + 1][m + 1];
         for (int i = n - 1; i >= 0; i--) {
             for (int j = m - 1; j >= 0; j--) {
