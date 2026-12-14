@@ -2207,6 +2207,21 @@ export interface ConfigImportResult {
     encryptedReason?: string
     error?: string
   }>
+  /**
+   * JVM 的 dex→class 转换摘要。
+   *
+   * partial > 0 表示 d2j 非 0 退出或类级校验剔除了坏类，但产物仍可用；
+   * 不能再只看 converted=1 就当完整成功（2026-12-14 20623 源）。
+   */
+  dex2jvm?: {
+    converted?: number
+    failed?: number
+    partial?: number
+    removedClasses?: number
+    warnings?: string[]
+    lastError?: string
+    skipped?: string
+  }
   /** 后端给的一句可行动结论（例如「已写入 100 站，当前只有 1 站可用」） */
   hint?: string
   jarsHint?: string

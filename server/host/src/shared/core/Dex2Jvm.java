@@ -5,6 +5,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -13,12 +14,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 /**
  * JVM 导入时的 dex → class jar 预处理器（实验）。
@@ -33,12 +37,14 @@ import java.util.zip.ZipFile;
  * {@code core.Dex2JvmInProcess} 时直接调 dex2jar 库（iOS 无 fork/exec）；否则走
  * {@code MEOW_DEX2JAR}（dex2jar 的 d2j-dex2jar.sh）。
  * 转换失败、含 native .so、或转换后没有 spider 类时，保留原配置并返回原因；
- * 不阻断其它非 jar 站点的导入。
+ * 不阻断其它非 jar 站点的导入。d2j 非 0 退出但产物含可用 spider 类时按
+ * partial 接受（剔除 ClassFormatError 的坏类），不再整包丢弃。
  */
 public final class Dex2Jvm {
 
     private static final long CONVERT_TIMEOUT_SEC = 90;
     private static final String SPIDER_CLASS_PREFIX = "com/github/catvod/spider/";
+    private static final String CLEAN_MARKER = ".clean1";
 
     private Dex2Jvm() {
     }
@@ -67,6 +73,8 @@ public final class Dex2Jvm {
         Map<String, Converted> seen = new LinkedHashMap<>();
         String toolTag = tool != null ? toolTag(tool) : "inproc";
         int converted = 0, alreadyJvm = 0, nativeJar = 0, failed = 0, noDex = 0;
+        int partial = 0, removedClasses = 0;
+        JSONArray warnings = new JSONArray();
         String lastError = "";
 
         // 顶层 spider：只有没有 spiderJvm 时才尝试转换
@@ -78,6 +86,11 @@ public final class Dex2Jvm {
                     case CONVERTED:
                         doc.put("spiderJvm", c.fileUri);
                         converted++;
+                        if (c.partial) {
+                            partial++;
+                            removedClasses += c.removedClasses;
+                            addWarning(warnings, c.reason);
+                        }
                         break;
                     case ALREADY_JVM:
                         alreadyJvm++;
@@ -108,6 +121,11 @@ public final class Dex2Jvm {
                     case CONVERTED:
                         site.put("jar", c.fileUri);
                         converted++;
+                        if (c.partial) {
+                            partial++;
+                            removedClasses += c.removedClasses;
+                            addWarning(warnings, c.reason);
+                        }
                         break;
                     case ALREADY_JVM:
                         alreadyJvm++;
@@ -134,12 +152,27 @@ public final class Dex2Jvm {
         out.put("native", nativeJar);
         out.put("noDex", noDex);
         out.put("failed", failed);
+        /*
+         * partial：d2j 退出码非 0 / 有类验证失败，但产物仍含可用 spider 类。
+         * 导入结果要能区分「完整转换」和「部分可用」，否则用户只看到
+         * converted=1、实际某些站仍会 NoClassDefFoundError。
+         */
+        out.put("partial", partial);
+        if (removedClasses > 0) out.put("removedClasses", removedClasses);
+        if (warnings.length() > 0) out.put("warnings", warnings);
         if (!lastError.isEmpty()) out.put("lastError", lastError);
         if (seen.size() > 0) {
             out.put("jars", seen.size());
         }
         LogBuffer.info("dex2jvm", out.toString());
         return out;
+    }
+
+    private static void addWarning(JSONArray warnings, String text) {
+        if (text == null || text.isEmpty() || warnings.length() >= 5) return;
+        String s = text.replace('\n', ' ').replace('\r', ' ').trim();
+        if (s.length() > 300) s = s.substring(0, 300) + "…";
+        warnings.put(s);
     }
 
     private static Converted convertCached(String spec, String configBase, File tool,
@@ -174,7 +207,14 @@ public final class Dex2Jvm {
             File out = new File(dir, sha + "-" + toolTag + "-jvm.jar");
             File cached = validCache(out);
             if (cached == null) cached = findAltCache(dir, out.getName());
-            if (cached != null) return Converted.converted(cached.toURI().toString());
+            if (cached != null) {
+                int removed = cacheRemoved(cached);
+                if (removed > 0) {
+                    return Converted.partial(cached.toURI().toString(),
+                            "cached after sanitize: removed " + removed + " classes", removed);
+                }
+                return Converted.converted(cached.toURI().toString());
+            }
 
             // 缓存损坏：能删就原地重建；删不掉（Windows 上旧 jar 还被
             // URLClassLoader 打开）就写一份带代数后缀的新文件，下次直接命中，
@@ -186,8 +226,30 @@ public final class Dex2Jvm {
             File tmp = Files.createTempFile(dir.toPath(), out.getName() + ".", ".part").toFile();
             try {
                 ProcessResult pr = run(tool, src, tmp);
-                if (!pr.ok || !tmp.isFile() || tmp.length() == 0) {
+                /*
+                 * d2j 遇到翻不了的混淆方法时会退出非 0，但**产物仍然写出来了**：
+                 * 2026-12-14 的 20623 源就是 448 个 class（230 个 spider 类），
+                 * 只有 1 个 bili bean 翻不了。原逻辑看到非 0 就把整个 jar 丢掉，
+                 * 于是一个坏类让 63 个 csp 站全部消失。这里改成“只要产物能过
+                 * spider 类校验就保留”，由 partial 标记告诉调用方不是完整转换。
+                 */
+                if (!tmp.isFile() || tmp.length() == 0) {
                     return Converted.failed("dex2jar: " + pr.message());
+                }
+                String err = validate(tmp);
+                if (err != null) {
+                    return Converted.failed((pr.ok ? "" : "dex2jar: " + pr.message() + "; ") + err);
+                }
+                SanitizeResult clean = sanitizeJar(tmp);
+                if (clean.removed > 0) {
+                    err = validate(tmp);
+                    if (err != null) {
+                        return Converted.failed("sanitize left unusable jar: " + err);
+                    }
+                }
+                applyJvmFix(tmp);
+                if (validate(tmp) != null) {
+                    return Converted.failed("converted jar became invalid after fix");
                 }
                 try {
                     Files.move(tmp.toPath(), target.toPath(),
@@ -196,16 +258,17 @@ public final class Dex2Jvm {
                 } catch (Exception e) {
                     return Converted.failed("move converted jar: " + e.getMessage());
                 }
+                writeCleanMarker(target, clean);
+                if (!pr.ok || clean.removed > 0) {
+                    String why = pr.ok
+                            ? "removed invalid classes: " + clean.names
+                            : pr.message();
+                    return Converted.partial(target.toURI().toString(), why, clean.removed);
+                }
+                return Converted.converted(target.toURI().toString());
             } finally {
                 tmp.delete();
             }
-            String err = validate(target);
-            if (err != null) {
-                target.delete();
-                return Converted.failed(err);
-            }
-            applyJvmFix(target);
-            return Converted.converted(target.toURI().toString());
         } catch (Throwable t) {
             return Converted.failed(t.getClass().getSimpleName() + ": " + t.getMessage());
         }
@@ -219,8 +282,9 @@ public final class Dex2Jvm {
      * 源服务拉下来就是 dex（实测 Jable 的 {@code spider-ext-dex.jar}）。不转的话
      * URLClassLoader 读 dex 直接失败，表现为「该源在当前构建不可用」。
      *
-     * <p>返回：不是 dex / 非 JVM / 工具缺失 / 转换失败 → 原文件（与改动前一致）；
-     * 转换成功 → class jar。缓存键与 {@link #convert} 相同（sha256 + 转换器指纹）。
+     * <p>返回：不是 dex / 非 JVM / 工具缺失 / 完全转换失败 → 原文件；
+     * 转换成功或部分成功（含可用 spider 类）→ class jar。缓存键与
+     * {@link #convert} 相同（sha256 + 转换器指纹）。
      */
     public static File convertLocal(File src) {
         if (!Jars.isJvm() || src == null || !src.isFile()) return src;
@@ -257,19 +321,25 @@ public final class Dex2Jvm {
             File tmp = Files.createTempFile(dir.toPath(), out.getName() + ".", ".part").toFile();
             try {
                 ProcessResult pr = run(tool, src, tmp);
-                if (!pr.ok || !tmp.isFile() || tmp.length() == 0) return src;
+                if (!tmp.isFile() || tmp.length() == 0) return src;
+                if (validate(tmp) != null) return src;
+                SanitizeResult clean = sanitizeJar(tmp);
+                if (clean.removed > 0 && validate(tmp) != null) return src;
+                applyJvmFix(tmp);
+                if (validate(tmp) != null) return src;
                 Files.move(tmp.toPath(), out.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                writeCleanMarker(out, clean);
+                if (!pr.ok || clean.removed > 0) {
+                    LogBuffer.warn("dex2jvm", "站点 jar 部分转换（保留可用类）"
+                            + (clean.removed > 0 ? "，剔除 " + clean.removed + " 个坏类" : "")
+                            + "：" + (pr.ok ? clean.names : pr.message()));
+                }
+                return out;
             } finally {
                 tmp.delete();
             }
-            if (validate(out) != null) {
-                out.delete();
-                return src;
-            }
-            applyJvmFix(out);
-            return out;
         } catch (Throwable t) {
             return src;
         }
@@ -296,12 +366,15 @@ public final class Dex2Jvm {
                 Files.copy(src.toPath(), tmp.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 DexJvmFix.Result r = DexJvmFix.patchJar(tmp);
-                if (r == null || r.sites == 0) return src;
+                SanitizeResult clean = sanitizeJar(tmp);
+                if ((r == null || r.sites == 0) && clean.removed == 0) return src;
                 if (validate(tmp) != null) return src;
                 Files.move(tmp.toPath(), out.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                writeCleanMarker(out, clean);
                 LogBuffer.info("dex2jvm", "修补 class jar 的 d2j 缺陷 " + r
+                        + (clean.removed > 0 ? "，剔除 " + clean.removed + " 个坏类" : "")
                         + " ← " + src.getName());
                 return out;
             } finally {
@@ -316,7 +389,129 @@ public final class Dex2Jvm {
 
     private static File validCache(File f) {
         if (!f.isFile() || f.length() == 0) return null;
-        return validate(f) == null ? f : null;
+        if (validate(f) != null) return null;
+        /*
+         * 旧缓存也要过一遍类级清理（clean1 标记只做一次）：
+         * 2026-12-14 之前转换出的 jar 可能含 d2j 写坏 UTF-8 的类，
+         * 只看「有 spider 类」会把它当好的继续用。
+         */
+        File marker = new File(f.getParentFile(), f.getName() + CLEAN_MARKER);
+        if (!marker.isFile()) {
+            SanitizeResult clean = sanitizeJar(f);
+            if (clean.removed > 0 && validate(f) != null) return null;
+            if (clean.ok) {
+                writeCleanMarker(f, clean);
+            }
+        }
+        return f;
+    }
+
+    /** 写 `.clean1` 标记：既避免重复扫类，也让 cache 命中能报 partial。 */
+    private static void writeCleanMarker(File jar, SanitizeResult clean) {
+        if (jar == null || clean == null || !clean.ok) return;
+        File marker = new File(jar.getParentFile(), jar.getName() + CLEAN_MARKER);
+        String note = clean.removed > 0
+                ? "removed=" + clean.removed + ":" + clean.names
+                : "ok";
+        try {
+            Files.write(marker.toPath(), note.getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            // 缓存目录不可写：下次再扫一遍，不影响正确性
+        }
+    }
+
+    /** 读缓存旁的 .clean1 标记：有剔除记录时，cache 命中也要报 partial。 */
+    private static int cacheRemoved(File jar) {
+        try {
+            File marker = new File(jar.getParentFile(), jar.getName() + CLEAN_MARKER);
+            if (!marker.isFile()) return 0;
+            String s = Files.readString(marker.toPath(), StandardCharsets.UTF_8);
+            if (!s.startsWith("removed=")) return 0;
+            int colon = s.indexOf(':');
+            String n = colon > 8 ? s.substring(8, colon) : s.substring(8);
+            return Math.max(0, Integer.parseInt(n.trim()));
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * 剔除无法被 JVM 校验的 class（典型是 d2j 对混淆 Unicode 名写出的非法
+     * UTF-8 常量池，加载时抛 {@link ClassFormatError}）。
+     *
+     * <p>只剔除 ClassFormatError / VerifyError 这一类**字节码本身坏掉**的类；
+     * 缺可选依赖（NoClassDefFoundError，如 quickjs）不剔除——那些站点可能在
+     * 运行到具体方法时才失败，不能提前把整类删掉。
+     */
+    private static SanitizeResult sanitizeJar(File jar) {
+        List<String> bad = new ArrayList<>();
+        try (ZipFile z = new ZipFile(jar);
+             URLClassLoader cl = new URLClassLoader(
+                     new URL[]{jar.toURI().toURL()}, Dex2Jvm.class.getClassLoader())) {
+            java.util.Enumeration<? extends ZipEntry> en = z.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry e = en.nextElement();
+                String n = e.getName();
+                if (!n.endsWith(".class")) continue;
+                String cn = n.substring(0, n.length() - 6).replace('/', '.');
+                if (cn.equals("module-info")) continue;
+                try {
+                    // initialize=false：只做链接/字节码校验，不跑静态初始化（可能联网）
+                    Class.forName(cn, false, cl);
+                } catch (Throwable t) {
+                    if (isFormatError(t)) bad.add(n);
+                }
+            }
+        } catch (Throwable t) {
+            LogBuffer.warn("dex2jvm", "类级校验失败（保留原 jar）: "
+                    + t.getClass().getSimpleName());
+            return new SanitizeResult(0, "", false);
+        }
+        if (bad.isEmpty()) return new SanitizeResult(0, "");
+
+        Set<String> drop = new HashSet<>(bad);
+        File tmp = null;
+        try {
+            tmp = Files.createTempFile(jar.toPath().getParent(), jar.getName() + ".", ".clean").toFile();
+            try (ZipFile z = new ZipFile(jar);
+                 ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(tmp.toPath()))) {
+                java.util.Enumeration<? extends ZipEntry> en = z.entries();
+                while (en.hasMoreElements()) {
+                    ZipEntry e = en.nextElement();
+                    if (drop.contains(e.getName())) continue;
+                    ZipEntry copy = new ZipEntry(e.getName());
+                    if (e.getTime() >= 0) copy.setTime(e.getTime());
+                    out.putNextEntry(copy);
+                    if (!e.isDirectory()) {
+                        try (InputStream in = z.getInputStream(e)) {
+                            in.transferTo(out);
+                        }
+                    }
+                    out.closeEntry();
+                }
+            }
+            Files.move(tmp.toPath(), jar.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (Throwable t) {
+            LogBuffer.warn("dex2jvm", "剔除坏类失败（保留原 jar）: "
+                    + t.getClass().getSimpleName());
+            return new SanitizeResult(0, "", false);
+        } finally {
+            if (tmp != null) tmp.delete();
+        }
+        int shown = Math.min(5, bad.size());
+        String names = String.join(", ", bad.subList(0, shown));
+        LogBuffer.warn("dex2jvm", "剔除 " + bad.size()
+                + " 个无法校验的类（ClassFormatError）: " + names);
+        return new SanitizeResult(bad.size(), names);
+    }
+
+    private static boolean isFormatError(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof ClassFormatError || c instanceof VerifyError) return true;
+        }
+        return false;
     }
 
     /**
@@ -476,18 +671,19 @@ public final class Dex2Jvm {
                 p.destroyForcibly();
                 p.waitFor(5, TimeUnit.SECONDS);
                 reader.join(1000);
-                return new ProcessResult(false, "timeout");
+                return new ProcessResult(false, -1, "timeout");
             }
             reader.join(2000);
             String text;
             synchronized (log) { text = log.toString(); }
             if (p.exitValue() != 0) {
-                return new ProcessResult(false, "exit=" + p.exitValue() + " " + text);
+                return new ProcessResult(false, p.exitValue(), "exit=" + p.exitValue() + " " + text);
             }
-            return new ProcessResult(true, text);
+            return new ProcessResult(true, 0, text);
         } catch (Throwable t) {
             if (p != null) p.destroyForcibly();
-            return new ProcessResult(false, t.getClass().getSimpleName() + ": " + t.getMessage());
+            return new ProcessResult(false, -1,
+                    t.getClass().getSimpleName() + ": " + t.getMessage());
         }
     }
 
@@ -500,10 +696,10 @@ public final class Dex2Jvm {
             Class<?> c = Class.forName("core.Dex2JvmInProcess");
             Object err = c.getMethod("convert", File.class, File.class)
                     .invoke(null, src, out);
-            if (err != null) return new ProcessResult(false, "in-process: " + err);
-            return new ProcessResult(true, "in-process");
+            if (err != null) return new ProcessResult(false, -1, "in-process: " + err);
+            return new ProcessResult(true, 0, "in-process");
         } catch (Throwable t) {
-            return new ProcessResult(false, "in-process: " + t.getClass().getSimpleName()
+            return new ProcessResult(false, -1, "in-process: " + t.getClass().getSimpleName()
                     + ": " + t.getMessage());
         }
     }
@@ -617,18 +813,46 @@ public final class Dex2Jvm {
         final Kind kind;
         final String fileUri;
         final String reason;
+        final boolean partial;
+        final int removedClasses;
 
         private Converted(Kind kind, String fileUri, String reason) {
+            this(kind, fileUri, reason, false, 0);
+        }
+
+        private Converted(Kind kind, String fileUri, String reason,
+                          boolean partial, int removedClasses) {
             this.kind = kind;
             this.fileUri = fileUri == null ? "" : fileUri;
             this.reason = reason == null ? "" : reason;
+            this.partial = partial;
+            this.removedClasses = removedClasses;
         }
 
         static Converted converted(String uri) { return new Converted(Kind.CONVERTED, uri, ""); }
+        static Converted partial(String uri, String why, int removedClasses) {
+            return new Converted(Kind.CONVERTED, uri, why, true, removedClasses);
+        }
         static Converted alreadyJvm() { return new Converted(Kind.ALREADY_JVM, "", ""); }
         static Converted nativeJar() { return new Converted(Kind.NATIVE, "", "contains native .so"); }
         static Converted noDex() { return new Converted(Kind.NO_DEX, "", "no classes.dex"); }
         static Converted failed(String why) { return new Converted(Kind.FAILED, "", why); }
+    }
+
+    private static final class SanitizeResult {
+        final int removed;
+        final String names;
+        final boolean ok;
+
+        SanitizeResult(int removed, String names) {
+            this(removed, names, true);
+        }
+
+        SanitizeResult(int removed, String names, boolean ok) {
+            this.removed = removed;
+            this.names = names == null ? "" : names;
+            this.ok = ok;
+        }
     }
 
     private static final class JarInfo {
@@ -639,10 +863,12 @@ public final class Dex2Jvm {
 
     private static final class ProcessResult {
         final boolean ok;
+        final int exit;
         final String message;
 
-        ProcessResult(boolean ok, String message) {
+        ProcessResult(boolean ok, int exit, String message) {
             this.ok = ok;
+            this.exit = exit;
             this.message = message;
         }
 

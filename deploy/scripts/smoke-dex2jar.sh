@@ -3,7 +3,9 @@
 #
 #   bash deploy/scripts/smoke-dex2jar.sh
 #
-# 为什么要有：dex2jar 的 lib 被裁到 13 个 jar（见 fetch-dex2jar.sh 顶部注释）。
+# 为什么要有：dex2jar 的 lib 被裁到 14 个 jar（见 fetch-dex2jar.sh 顶部注释）。
+# 其中 d2j-smali 只服务错误处理器：某个混淆方法翻不了时，没有它会把单方法失败
+# 升级成整包 NoClassDefFoundError（2026-12-14 20623 源实测）。
 # 裁剪判据是"可达性"，但可达性是静态判断——这里用真实 dex 跑一遍兜底：
 # 少一个运行期真正需要的 jar，症状是 ClassNotFoundException/NoClassDefFoundError，
 # 而 fpk 里要等用户导入源包时才炸，属于最难定位的一类故障。
@@ -22,6 +24,11 @@ command -v java >/dev/null || { echo "缺少 java（JDK 17+）" >&2; exit 1; }
 bash "$ROOT/deploy/scripts/fetch-dex2jar.sh" "$D2J" >/dev/null
 
 [ -d "$FIX" ] || { echo "缺少夹具目录 $FIX" >&2; exit 1; }
+# d2j-smali 不参与正常转换，但缺了它错误处理器会在“某个方法翻不了”时二次崩溃，
+# 把单方法失败升级成整包 NoClassDefFoundError（2026-12-14 20623 源）。
+ls "$D2J"/lib/d2j-smali-*.jar >/dev/null 2>&1 || {
+  echo "dex2jar lib 缺 d2j-smali-*.jar（错误处理器依赖）" >&2; exit 1;
+}
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

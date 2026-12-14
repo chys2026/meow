@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 下载并解压 dex2jar（固定版本 + SHA256），然后裁到「Dex2jarCmd 实际可达」的 13 个 jar。
+# 下载并解压 dex2jar（固定版本 + SHA256），然后裁到「Dex2jarCmd 实际可达」的 14 个 jar。
 #
 #   bash deploy/scripts/fetch-dex2jar.sh
 #   bash deploy/scripts/fetch-dex2jar.sh server/tools/dex2jar
@@ -19,6 +19,12 @@
 #   · 3 个真实 dex 用裁剪后的 lib 转换成功，产物 884 个 class 与全量一致
 #   · 保留 asm-analysis / asm-util / antlr-runtime 三个"可能被间接引用"的作保险
 #
+# ★ `d2j-smali` 不是正常转换路径的依赖，但**错误处理器**依赖它：
+#   Dex2jarCmd 遇到翻不了的混淆方法时会调 BaksmaliBaseDexExceptionHandler，
+#   后者要 com.googlecode.d2j.smali.Smali。缺了它，一个方法的失败会变成
+#   整个进程的 NoClassDefFoundError（exit=1），Dex2Jvm 再把已经生成好的
+#   jar 丢掉 —— 2026-12-14 的 20623 源实测就是这样整包变 0 站。
+#
 # ★ 升级 dex2jar 版本必须重新核对白名单：这里的 jar 名带版本号（-v2.4），对不上会在
 #   下面的断言里直接失败，不会静默打成残缺包。
 set -euo pipefail
@@ -32,7 +38,8 @@ SHA="ee7c45eb3c1d2474a6145d8d447e651a736a22d9664b6d3d3be5a5a817dda23a"
 # 白名单：dex→jar 转换必需 + 3 个保险。改这里必须同步：
 #   · deploy/scripts/fetch-dex2jar.ps1
 #   · deploy/docker/Dockerfile.apiserver
-#   · client/apps/fnos/build-fpk.sh 的 jar 数断言（13）
+#   · client/apps/fnos/build-fpk.sh 的 jar 数断言（14）
+#   · client/apps/ios/vendor/dex2jar（端内子集，同样要带 d2j-smali）
 KEEP_JARS="antlr-runtime-3.5.2.jar
 antlr4-runtime-4.9.3.jar
 asm-9.5.jar
@@ -41,6 +48,7 @@ asm-commons-9.5.jar
 asm-tree-9.5.jar
 asm-util-9.5.jar
 d2j-base-cmd-v2.4.jar
+d2j-smali-v2.4.jar
 dex-ir-v2.4.jar
 dex-reader-api-v2.4.jar
 dex-reader-v2.4.jar

@@ -1,4 +1,4 @@
-﻿# 下载并解压 dex2jar（固定版本 + SHA256），然后裁到「Dex2jarCmd 实际可达」的 13 个 jar。
+﻿# 下载并解压 dex2jar（固定版本 + SHA256），然后裁到「Dex2jarCmd 实际可达」的 14 个 jar。
 #
 #   powershell -File deploy/scripts/fetch-dex2jar.ps1
 #   powershell -File deploy/scripts/fetch-dex2jar.ps1 -Dest server/tools/dex2jar
@@ -18,7 +18,8 @@ if (-not $Dest) { $Dest = Join-Path $root 'server\tools\dex2jar' }
 $Dest = [IO.Path]::GetFullPath($Dest)
 
 # 白名单：改这里必须同步 fetch-dex2jar.sh / Dockerfile.apiserver /
-# client/apps/fnos/build-fpk.sh 的 jar 数断言（13）。
+# client/apps/fnos/build-fpk.sh 的 jar 数断言（14）。d2j-smali 是错误处理器
+# 的依赖，缺了会把「一个方法翻不了」升级成整包 NoClassDefFoundError。
 $KeepJars = @(
     'antlr-runtime-3.5.2.jar',
     'antlr4-runtime-4.9.3.jar',
@@ -28,6 +29,7 @@ $KeepJars = @(
     'asm-tree-9.5.jar',
     'asm-util-9.5.jar',
     'd2j-base-cmd-v2.4.jar',
+    'd2j-smali-v2.4.jar',
     'dex-ir-v2.4.jar',
     'dex-reader-api-v2.4.jar',
     'dex-reader-v2.4.jar',

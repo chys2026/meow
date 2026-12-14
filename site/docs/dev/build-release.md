@@ -195,8 +195,10 @@ CI 建 draft Release → 人工 Publish → release:published
   把数据根退回 `--data` 的父目录；`cmd/main start` 启动前先探端口，同版本实例补写 pid
   文件收养、旧版本先停再起。这两层是「stop 杀不掉旧进程 → 新实例 bind 失败 →
   应用中心启动一下又停用」的兜底，别简化回去（2026-11-16 OECT 实测）
-- **dex2jar 只带 13 个 jar**（Dex2jarCmd 可达集）：上游把 ANTLR 工具链 + icu4j 一起发，
-  整包 19.7MB → 裁后 1.5MB。白名单在 `deploy/scripts/fetch-dex2jar.{sh,ps1}`，另需同步
+- **dex2jar 只带 14 个 jar**（Dex2jarCmd 可达集 + 错误处理器依赖）：上游把 ANTLR 工具链 + icu4j 一起发，
+  整包 19.7MB → 裁后约 1.7MB。`d2j-smali` 不能裁：某个混淆方法翻不了时，
+  `BaksmaliBaseDexExceptionHandler` 要用它 dump 摘要；缺了会把单方法失败升级成整包
+  `NoClassDefFoundError`。白名单在 `deploy/scripts/fetch-dex2jar.{sh,ps1}`，另需同步
   `deploy/docker/Dockerfile.apiserver` 与 `build-fpk.sh` 的 jar 数断言；`ci.yml` 有转换冒烟
 - **FnDepot 只保留最近 5 版**（`keep` 输入，2026-11-18 由 3 上调）：客户端只取"大于当前的
   最大值"，中间版本无功能作用；留的余量是回退兜底。**2026-11-27 起 meow 包体不再进
