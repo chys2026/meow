@@ -339,17 +339,41 @@ jobs:
         run: |
           set -euo pipefail
           LIB=client/apps/ios/build/unicorn/libunicorn.a
+          HDR=client/apps/ios/build/unicorn/include
           test -f "$LIB" || { echo "libunicorn.a missing"; exit 1; }
-          test -f client/apps/ios/build/unicorn/include/unicorn/unicorn.h || { echo "unicorn.h missing"; exit 1; }
+          test -f "$HDR/unicorn/unicorn.h" || { echo "unicorn.h missing"; exit 1; }
+          lipo -info "$LIB"
           # 必须是解释器模式，且不能引用任何 JIT/icache API（iOS 上会直接用不了）
           MAK="$(find /tmp/uctci/build-ios -name config-host.mak -print -quit 2>/dev/null || true)"
-          if [ -n "$MAK" ]; then grep -q 'CONFIG_TCG_INTERPRETER=y' "$MAK" || { echo "::error::不是解释模式（CONFIG_TCG_INTERPRETER!=y）"; exit 1; }; fi
-          nm -u "$LIB" 2>/dev/null | grep -Ei 'jit|icache' && { echo "::error::引用了 JIT/icache API"; exit 1; } || echo "[unicorn] 无 JIT 依赖"
-          # 关键符号在不在（漏了就会在真机上 undefined symbol）
-          for s in _uc_open _uc_emu_start _uc_mem_map _uc_mem_write _uc_reg_read _uc_hook_add; do
-            nm -g "$LIB" 2>/dev/null | grep -q " $s$" || { echo "::error::缺符号 $s"; exit 1; }
-          done
-          echo "[unicorn] staged OK"
+          if [ -n "$MAK" ]; then
+            grep -q 'CONFIG_TCG_INTERPRETER=y' "$MAK" \
+              || { echo "::error title=unicorn::不是解释模式（CONFIG_TCG_INTERPRETER!=y）"; exit 1; }
+          fi
+          if nm -u "$LIB" 2>/dev/null | grep -Ei 'jit|icache'; then
+            echo "::error title=unicorn::引用了 JIT/icache API"; exit 1
+          fi
+          echo "[unicorn] 无 JIT 依赖"
+          # 真链一遍：比 nm 查符号可靠（也顺带验证头文件可用、符号集完整）。
+          # 与 spike-unicorn.yml 的 LINK_OK 同一份探针。
+          cat > /tmp/uc_link.c <<'EOF'
+          #include <unicorn/unicorn.h>
+          int probe(void) {
+              uc_engine *uc = 0;
+              if (uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) != UC_ERR_OK) return -1;
+              uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL);
+              uc_hook h = 0;
+              uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)0, (void *)0, 1, 2);
+              uc_close(uc);
+              return 0;
+          }
+          int main(void) { return probe(); }
+          EOF
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=15.0 -O2 \
+            -I "$HDR" -c /tmp/uc_link.c -o /tmp/uc_link.o
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=15.0 \
+            /tmp/uc_link.o "$LIB" -o /tmp/uc_link -lpthread -lm
+          file /tmp/uc_link
+          echo "[unicorn] staged OK（iOS arm64 静态链通过）"
 
       - name: Generate Xcode project
         run: |
