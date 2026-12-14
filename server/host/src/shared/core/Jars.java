@@ -565,7 +565,22 @@ public final class Jars {
             boolean guard = isJvm() && isGuardShell(f);
             if (guard) {
                 File payload = materializeGuard(f);
-                if (payload == null) {
+                if (payload != null) {
+                    st.encryptedReason = "加密源包：已解密挂载，个别站点可能仍放不了";
+                    f = payload;
+                } else if (guardSupported() && GuardLocal.pending(f)) {
+                    /*
+                     * iOS 端内：解壳（Unicorn TCI，~4s）已同步做完并落 payload 缓存，
+                     * dex→class 在后台线程跑（Zero 解释执行下是分钟级，绝不能挂启动路径）。
+                     * 这期间不能报"解密失败"让用户反复重导，得明说是转换中。
+                     */
+                    st.error = "加密源包转换中";
+                    st.encryptedReason = "加密源包：后台正在 dex→class 转换，稍后点「读取」再试"
+                            + "（首次需数十秒到数分钟，之后走缓存秒开）";
+                    addStatus(st);
+                    LogBuffer.info("jar", "加密 Guard 壳后台转换中，本次跳过 " + shortSpec(spec));
+                    return null;
+                } else {
                     /*
                      * 文案分两种（2026-12-13 用户真机报障）：
                      * iOS 上这条路径**永远**失败 —— 解密要起子进程再用 unidbg
@@ -586,8 +601,6 @@ public final class Jars {
                             + shortSpec(spec));
                     return null;
                 }
-                st.encryptedReason = "加密源包：已解密挂载，个别站点可能仍放不了";
-                f = payload;
             } else {
                 f = Dex2Jvm.convertLocal(f);
             }

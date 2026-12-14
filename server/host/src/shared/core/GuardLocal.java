@@ -11,6 +11,7 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.zip.ZipEntry;
@@ -45,10 +46,13 @@ import platform.IosNative;
 public final class GuardLocal {
 
     /**
-     * 解密/转换实现版本：改 {@code guard_run.c} 的产物语义、或改 dex→class 修补时
-     * 必须 +1，否则会复用旧缓存。
+     * 缓存版本：改 {@code guard_run.c} 的产物语义、或改 dex→class 修补、或改缓存布局时
+     * 必须 +1，否则会复用旧缓存。v2：明文 payload 单独缓存 + dex→class 走后台线程。
      */
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+
+    /** 正在后台转换的壳（按 md5），保证同一个壳只跑一份。 */
+    private static final Set<String> RUNNING = Collections.synchronizedSet(new HashSet<String>());
 
     /** 已经做过 InitOrigin seed 的载荷 loader；重复 seed 会重复启动壳的线程池。 */
     private static final Set<ClassLoader> SEEDED =
@@ -69,39 +73,91 @@ public final class GuardLocal {
     /**
      * 壳 jar → 明文 class jar。
      *
-     * @return 可直接挂载的 class jar；任何一步失败返回 null（调用方按"解密失败"处理）
+     * <p><b>为什么要分两段</b>：这条路径挂在 {@code Jars.mount()} 上，是**启动/重载的
+     * 同步路径**。其中"跑 Unicorn 解壳"只要 4 秒左右（实测 aiwex 3.8~4.2s），可以同步；
+     * 但"dex→class"是端内 dex2jar，Zero 是 {@code -Xint} 解释执行，翻 1000+ 个类是
+     * **分钟级** —— 放在这里同步跑就直接卡死在开屏页（2026-12-14 真机复现过一次）。
+     *
+     * <p>所以：解密同步做并落 payload 缓存，转换丢到后台线程，本次调用先返回 null
+     * （该源本次不可用），转换完成后写 {@code local-v*-<md5>.jar}，下次读取/重启即生效。
+     *
+     * @return 可直接挂载的 class jar；本次拿不到就返回 null（调用方按"解密失败"处理）
      */
     public static File materialize(File shellJar) {
         if (shellJar == null || !shellJar.isFile()) return null;
-
-        /*
-         * 必须缓存：端内跑的是 Unicorn 解释执行（~45 MIPS），一次解密要几十秒；
-         * 每次启动/重载都重解会让"导入源"长时间无响应。key 取壳 jar 的 md5。
-         */
-        File cacheDir = guardDir();
+        File dir = guardDir();
         String md5 = md5(shellJar);
-        if (cacheDir != null && !md5.isEmpty()) {
-            File hit = new File(cacheDir, "local-v" + VERSION + "-" + md5 + ".jar");
-            if (hit.isFile() && hit.length() > 0) {
-                LogBuffer.info("jar", "端内 Guard 命中缓存 " + hit.getName());
-                return hit;
-            }
+        if (dir == null || md5.isEmpty()) return null;
+
+        File hit = new File(dir, "local-v" + VERSION + "-" + md5 + ".jar");
+        if (hit.isFile() && hit.length() > 0) {
+            LogBuffer.info("jar", "端内 Guard 命中缓存 " + hit.getName());
+            return hit;
         }
 
+        File payload = new File(dir, "payload-v" + VERSION + "-" + md5 + ".zip");
+        if (!payload.isFile() || payload.length() == 0) {
+            if (!decrypt(shellJar, payload)) return null;
+        } else {
+            LogBuffer.info("jar", "端内 Guard 复用已解出的明文包 " + payload.getName());
+        }
+
+        /*
+         * 后台转换：同一个壳只跑一份，跑完写缓存。失败也清 cache 标记，下次读取可重试。
+         */
+        synchronized (RUNNING) {
+            if (RUNNING.contains(md5)) {
+                LogBuffer.info("jar", "端内 Guard：dex→class 正在后台转换（" + md5.substring(0, 8) + "），稍后重新读取即可");
+                return null;
+            }
+            RUNNING.add(md5);
+        }
+        LogBuffer.info("jar", "端内 Guard：明文包已就绪，dex→class 转后台（Zero 解释执行下需数十秒到数分钟）");
+        Thread worker = new Thread(() -> {
+            try {
+                build(payload, hit);
+            } catch (Throwable t) {
+                LogBuffer.warn("jar", "端内 Guard 后台转换异常：" + t.getClass().getSimpleName());
+            } finally {
+                synchronized (RUNNING) {
+                    RUNNING.remove(md5);
+                }
+            }
+        }, "guard-build-" + md5.substring(0, 6));
+        worker.setDaemon(true);
+        worker.start();
+        return null;
+    }
+
+    /** 这个壳是否有后台转换在跑（调用方据此区分"转换中"与"真失败"）。 */
+    public static boolean pending(File shellJar) {
+        if (shellJar == null) return false;
+        String md5 = md5(shellJar);
+        if (md5.isEmpty()) return false;
+        synchronized (RUNNING) {
+            return RUNNING.contains(md5);
+        }
+    }
+
+    /**
+     * 解壳并写出明文 payload zip（同步，约 4 秒）。
+     *
+     * @return true = payload 已就绪
+     */
+    private static boolean decrypt(File shellJar, File payloadOut) {
         File tmp = null;
         try {
             tmp = createTempDir();
             File stage = new File(tmp, "shell");
             File cache = new File(tmp, "cache");
-            if (!stage.mkdirs() || !cache.mkdirs()) return null;
+            if (!stage.mkdirs() || !cache.mkdirs()) return false;
 
             extractAssets(shellJar, stage);
-
             File so = pickSo(stage);
             File guard = pickGuard(stage);
             if (so == null || guard == null) {
                 LogBuffer.warn("jar", "端内 Guard：包里没有 aarch64 壳 so 或 .guard 数据（" + shellJar.getName() + "）");
-                return null;
+                return false;
             }
             LogBuffer.info("jar", "端内 Guard 解密：" + shellJar.getName()
                     + "（so=" + so.getName() + " " + so.length() + "B，guard=" + guard.length() + "B）");
@@ -112,53 +168,67 @@ public final class GuardLocal {
                     cache.getAbsolutePath(), payload.getAbsolutePath());
             if (err != null) {
                 LogBuffer.warn("jar", "端内 Guard 解密失败：" + err);
-                return null;
+                return false;
             }
             if (!payload.isFile() || payload.length() == 0) {
                 LogBuffer.warn("jar", "端内 Guard 解密产物为空");
-                return null;
+                return false;
             }
             LogBuffer.info("jar", "壳已写出明文包 " + payload.length() + "B，用时 "
                     + (System.currentTimeMillis() - t0) + "ms");
 
-            /*
-             * 剥掉壳的 assets/*.so：它们只给 Android 的 DexClassLoader 用。
-             * 留着会让 Dex2Jvm.convertLocal 判定"含 native，不要转"而原样返回 dex。
-             */
-            File clean = new File(tmp, "payload-clean.jar");
-            stripAssets(payload, clean);
-            File converted = Dex2Jvm.convertLocal(clean);
-            if (converted == null || !converted.isFile() || converted.length() == 0 || converted.equals(clean)) {
-                LogBuffer.warn("jar", "端内 Guard：dex→class 转换失败");
-                return null;
-            }
-            LogBuffer.info("jar", "端内 Guard 解密完成 → " + converted.getName() + "（" + converted.length() + "B）");
-
-            /*
-             * 落到缓存目录再返回：converted 在临时目录里，finally 会删掉整个 tmp。
-             */
-            File dst = new File(cacheDir, "local-v" + VERSION + "-" + md5 + ".jar");
             try {
-                Files.move(converted.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE);
-                return dst;
-            } catch (Throwable atomicFailed) {
-                try {
-                    Files.copy(converted.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    return dst;
-                } catch (Throwable copyFailed) {
-                    // 缓存写不进去不算失败：把产物搬出 tmp 交给调用方
-                    File keep = new File(System.getProperty("java.io.tmpdir", "."),
-                            "meow-guard-v" + VERSION + "-" + Long.toHexString(System.nanoTime()) + ".jar");
-                    Files.copy(converted.toPath(), keep.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    return keep;
-                }
+                Files.copy(payload.toPath(), payloadOut.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (Throwable copyFailed) {
+                LogBuffer.warn("jar", "端内 Guard：明文包落缓存失败 " + copyFailed.getClass().getSimpleName());
+                return false;
             }
+            return true;
         } catch (Throwable t) {
             LogBuffer.warn("jar", "端内 Guard 异常：" + t.getClass().getSimpleName() + ": " + t.getMessage());
-            return null;
+            return false;
         } finally {
             deleteTree(tmp);
+        }
+    }
+
+    /** 后台：剥 assets → 端内 dex2jar → 落缓存。 */
+    private static void build(File payload, File dst) {
+        File tmp = null;
+        File clean = null;
+        try {
+            tmp = createTempDir();
+            clean = new File(tmp, "payload-clean.jar");
+            stripAssets(payload, clean);
+            File out = new File(tmp, "payload-class.jar");
+            long t0 = System.currentTimeMillis();
+            String err = convertInProcess(clean, out);
+            if (err != null || !out.isFile() || out.length() == 0) {
+                LogBuffer.warn("jar", "端内 Guard：dex→class 转换失败 " + (err == null ? "产物为空" : err));
+                return;
+            }
+            Files.copy(out.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            LogBuffer.info("jar", "端内 Guard 转换完成 → " + dst.getName() + "（" + dst.length() + "B，用时 "
+                    + (System.currentTimeMillis() - t0) + "ms）。重新读取源包即可挂载。");
+        } catch (Throwable t) {
+            LogBuffer.warn("jar", "端内 Guard 转换异常：" + t.getClass().getSimpleName() + ": " + t.getMessage());
+        } finally {
+            deleteTree(tmp);
+            if (clean != null) deleteTree(clean);
+        }
+    }
+
+    /**
+     * 端内 dex→class。iOS 没有 exec，必须走 {@code core.Dex2JvmInProcess}（host-stub 编译，
+     * 依赖 jvm/libs 里的 dex2jar）；反射调用是为了让 PC 端编译不依赖 dex2jar 库。
+     */
+    private static String convertInProcess(File src, File out) {
+        try {
+            Class<?> c = Class.forName("core.Dex2JvmInProcess");
+            Object err = c.getMethod("convert", File.class, File.class).invoke(null, src, out);
+            return err == null ? null : String.valueOf(err);
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName() + ": " + t.getMessage();
         }
     }
 
