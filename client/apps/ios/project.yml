@@ -30,6 +30,7 @@ targets:
       - path: guard
         excludes:
           - guard_main.c
+          - README.md
       - path: build/web
         type: folder
         buildPhase: resources
