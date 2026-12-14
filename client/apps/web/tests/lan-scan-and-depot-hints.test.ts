@@ -114,10 +114,12 @@ describe('多仓：探测提示只报站数，不重复解释换源包', () => {
   it('探测结果带 ownSpider / hintDetail，提示去专业化', () => {
     expect(server).toContain('o.put("ownSpider", ownSpider)')
     expect(server).toContain('o.put("hintDetail"')
-    expect(server).toContain('"按现在的源包，这个仓 0 站能用"')
+    expect(server).toContain('"按现在的源包 0 站能用"')
     expect(server).toContain('"按现在的源包只有 " + usable + " 站能用"')
-    // 2026-12-13：缺组件不再是"整仓 X 站"硬编码，统一走 gaps 列表（Node / Python 可同时缺）
-    expect(server).toContain('"整仓站点都要先装组件：" + gap')
+    // 2026-12-14：缺组件从 hint 里拆出来进 evidence（行内只放一颗短胶囊 + 一行小字）
+    expect(server).toContain('gaps.add(needPy + " 站缺 Python 运行时")')
+    expect(server).toContain('if (!gaps.isEmpty()) o.put("evidence", String.join(" · ", gaps))')
+    expect(server, '结论里不再拼"要先装组件"那句长文案').not.toContain('整仓站点都要先装组件')
     // 2026-12-10 用户口径：行内提示只报站数，"切过去会换源包"重复且多余
     expect(server, '行内提示不要再说换源包').not.toContain('切过去会换源包')
     expect(server, '不要再出现"跑不了"的旧口径').not.toContain('该壳只带 ARM 原生库')
@@ -331,5 +333,59 @@ describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () 
   it('/api/health 的 pyRuntimeAddr 跟实际路由一致（不再与 /api/policy 打架）', () => {
     expect(server).toContain('if (pyAddr.isEmpty() && "running".equals(pyState))')
     expect(server).toContain('o.put("pyRuntimeState", pyState);')
+  })
+})
+
+/**
+ * 2026-12-14 用户（竖屏多仓探测）：
+ *   ① 运行时变化时八个仓每行都挂「运行时已变化…」，行行超长换行；
+ *   ② 有的提示顶出卡片右边界；
+ *   ③ 同一列提示时灰时绿，问"为什么有时是灰的"；
+ *   ④ 点「切到这个仓」没有任何反馈。
+ */
+describe('多仓探测列表：旧口径提示收口 + 胶囊色调 + 切仓 loading', () => {
+  const server = readRepo('server/host/src/shared/ApiServer.java')
+  const settings = read('src/views/SettingsView.vue')
+  const api = read('src/api/index.ts')
+
+  it('运行时变化只在「重新探测」说一次，不再往每条 hint 尾巴上拼', () => {
+    expect(server, '后端只打 staleRuntime 标记').toContain('e.put("staleRuntime", true);')
+    expect(server, '不再拼接那句后缀').not.toContain('"运行时已变化，点「重新检测」重算"')
+    expect(server).toContain('.put("runtimeChanged", runtimeChanged)')
+    // 前端读标记，落在探测按钮下面的独立一行
+    expect(api).toContain('runtimeChanged?: boolean')
+    expect(settings).toContain('depotRuntimeChanged ? \'运行时已变化，下面的数字是旧口径\'')
+  })
+
+  it('探测结果带 usable，前端只按它定色调（不再让 jarKnown 决定灰/绿）', () => {
+    expect(server).toContain('o.put("usable", usable);')
+    expect(api).toContain('usable?: number')
+    expect(settings).toContain('function depotToneClass(e: DepotEntry): string')
+    expect(settings).toContain("return u >= 5 ? 'bg-ok/15 text-ok' : 'bg-warn/15 text-warn'")
+    // 判不了时用 bg-card（看得见），不再是 bg-field 这种和行底色一样的隐形胶囊
+    expect(settings).toContain("if (u === null) return 'bg-card text-ink-3'")
+    expect(settings, '旧口径按 jarKnown 涂灰的写法要清掉').not.toContain(
+      "e.jarKnown === false\n                ? 'bg-field text-ink-3'",
+    )
+  })
+
+  it('长提示不再顶出卡片：胶囊可折行，补充信息单独一行', () => {
+    expect(settings).toContain('class="min-w-0 max-w-full shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"')
+    expect(settings).toContain('v-if="e.ok && e.evidence"')
+    expect(api).toContain('evidence?: string')
+  })
+
+  it('旧口径缓存（v1）标 legacy，提示重探一次', () => {
+    expect(server).toContain('private static final int DEPOT_CACHE_V = 2;')
+    expect(server).toContain('boolean legacy = c.optInt("v", 0) < DEPOT_CACHE_V;')
+    expect(api).toContain('legacy?: boolean')
+    expect(settings).toContain("depotLegacy.value = r.legacy === true")
+  })
+
+  it('「切到这个仓」有 loading：按钮转「切换中…」并锁住其它行', () => {
+    expect(settings).toContain("const depotSwitchUrl = ref('')")
+    expect(settings).toContain("{{ depotSwitchUrl === e.url ? '切换中…' : '切到这个仓' }}")
+    expect(settings).toContain(':disabled="cfgBusy || !!depotSwitchUrl"')
+    expect(settings).toContain('if (cfgBusy.value || depotSwitchUrl.value) return')
   })
 })

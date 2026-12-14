@@ -2322,8 +2322,20 @@ export interface DepotEntry {
    * 读起来像仓坏了。有这个标记时，提示要说明"切过去会换源包"。
    */
   ownSpider?: boolean
-  /** 给人看的一句话结论 */
+  /** 给人看的一句话结论（短，放一颗胶囊里） */
   hint?: string
+  /**
+   * 探测时算出的"这个仓导进去真能加载几站"。
+   *
+   * <p>以前前端自己拿 `inJar + direct` 重算，`jarKnown === false` 时又会
+   * 把整条判成"未知"涂成灰色 —— 同一行时灰时绿（2026-12-14 用户报障）。
+   * 现在数字由后端算一次，前端只按它定色调。
+   */
+  usable?: number
+  /** 需要补的一句话：缺哪个运行时、要换源包（单独一行小字，不塞进胶囊） */
+  evidence?: string
+  /** 这条结论探测后运行时变过：数字是旧口径（前端在「重新探测」旁统一提示一次） */
+  staleRuntime?: boolean
   /** 上面那句的完整理由（放在 title 里，不占行宽） */
   hintDetail?: string
   /** 该仓自己也是多仓索引时，内含几个子仓 */
@@ -2349,6 +2361,10 @@ export interface ConfigDepotResult {
    * 前端据此不摆出仓列表；重新探测会清掉它。
    */
   detached?: boolean
+  /** 探测之后运行时/源包变了：列表数字是旧口径，提示重新探测一次 */
+  runtimeChanged?: boolean
+  /** 缓存是旧口径（条目没有 usable），数字判不了色调，提示重新探测 */
+  legacy?: boolean
   /** GET 时：是否命中本地缓存 */
   cached?: boolean
 }

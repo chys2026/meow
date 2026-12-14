@@ -3456,6 +3456,14 @@ const canResetBuiltin = computed(() => liveBuiltin.value.length < 2)
 /** 多仓探测结果（null = 还没探过 / 该地址不是多仓） */
 const depotEntries = ref<DepotEntry[]>([])
 const depotBusy = ref(false)
+/**
+ * 正在切过去的仓 url（空 = 没有在切）。
+ *
+ * <p>2026-12-14 用户：点「切到这个仓」后按钮没有任何反应，只有最上面的
+ * 读取/预览在转，手机上看不出点没点上，容易连点。按行记一个 url，
+ * 按钮自己转成"切换中…"并禁用，别的行也一起禁用（切仓是整份替换，不能并发）。
+ */
+const depotSwitchUrl = ref('')
 const depotMsg = ref('')
 /**
  * 探测已等秒数。
@@ -3483,6 +3491,16 @@ const depotIndex = ref('')
 const depotActive = ref('')
 const depotProbedAt = ref(0)
 const depotStale = ref(false)
+/**
+ * 探测之后运行时/源包变过：列表里的数字是旧口径。
+ *
+ * <p>2026-12-14 用户：以前后端把「运行时已变化，点『重新检测』重算」拼到
+ * **每个仓**的提示尾巴上，八个仓八行都挂这半句，行行超长换行，反而不像提示。
+ * 运行时变化是全局的一件事，现在只在「重新探测」旁边说一次。
+ */
+const depotRuntimeChanged = ref(false)
+/** 缓存是旧口径（条目没有 usable 数字），提示重探一次 */
+const depotLegacy = ref(false)
 /**
  * 缓存里的仓列表还代表不代表当前配置。
  *
@@ -3529,6 +3547,33 @@ const cfgBackup = ref<ConfigBackupInfo>({ exists: false })
 const restoreBusy = ref(false)
 
 /**
+ * 这个仓能加载几站（null = 本机判断不了）。
+ *
+ * <p>v2 之后数字由后端算好（`usable`，含 park/hgx/脚本桶），前端只读不重算；
+ * 老缓存没有该字段时退回 `inJar + direct`，且 `jarKnown === false` 时
+ * 老实返回 null（以前会显示成 0 或涂灰，同一行时灰时绿）。
+ */
+function depotUsable(e: DepotEntry): number | null {
+  if (typeof e.usable === 'number') return e.usable
+  if (e.jarKnown === false) return null
+  return (e.inJar || 0) + (e.direct || 0)
+}
+
+/**
+ * 结论胶囊的色调：只看能加载几站。
+ *
+ * <p>以前按 `jarKnown` 判 —— 本机没内置 jar（iOS 常态）时整列都涂成
+ * `bg-field`，而行的底色也是 `bg-field`，胶囊等于隐形，只剩一行灰字浮在
+ * 卡片上（2026-12-14 用户：「为什么有时出现灰色提示」）。现在：
+ * 判不了 → `bg-card` 中性（在深色行上看得见）、<5 站 → warn、≥5 → ok。
+ */
+function depotToneClass(e: DepotEntry): string {
+  const u = depotUsable(e)
+  if (u === null) return 'bg-card text-ink-3'
+  return u >= 5 ? 'bg-ok/15 text-ok' : 'bg-warn/15 text-warn'
+}
+
+/**
  * 读多仓缓存（不探测）：重启后设置页直接列出已知仓，不用重新粘贴索引地址。
  *
  * <p>Fongmi 把每个仓存成一条 Config 记录，切仓时直接选；我们等价地把
@@ -3542,6 +3587,8 @@ async function loadDepotCache() {
     depotActive.value = r.active || ''
     depotProbedAt.value = r.probedAt || 0
     depotStale.value = r.stale === true
+    depotRuntimeChanged.value = r.runtimeChanged === true
+    depotLegacy.value = r.legacy === true
     depotDetached.value = r.detached === true
     if (depotDetached.value) {
       // 已经换成别的源：列表不摆出来，消息也清掉（否则上面还挂着一句"共 N 个仓"）
@@ -3559,10 +3606,7 @@ async function loadDepotCache() {
     }
     if (r.entries?.length) {
       depotEntries.value = r.entries
-      // jarKnown === false = 本机没有内置 jar，inJar 是未知而不是 0：不计入"能用"
-      const usable = r.entries.filter(
-        (e) => e.ok && e.jarKnown !== false && (e.inJar || 0) + (e.direct || 0) > 0,
-      )
+      const usable = r.entries.filter((e) => e.ok && (depotUsable(e) ?? 0) > 0)
       depotMsg.value = depotProbedAt.value
         ? `共 ${r.entries.length} 个仓，其中 ${usable.length} 个我们有站点能加载${depotStale.value ? '（超过 24 小时，建议刷新）' : ''}`
         : `共 ${r.entries.length} 个仓（还没探测过，点「刷新探测」看每个仓能用几站）`
@@ -3703,9 +3747,10 @@ async function probeDepot() {
     depotStale.value = false
     // 重新探测 = 用户主动要这份列表：之前的"已切走"标记作废（后端探测时也会清）
     depotDetached.value = false
-    const usable = depotEntries.value.filter(
-      (e) => e.ok && e.jarKnown !== false && (e.inJar || 0) + (e.direct || 0) > 0,
-    )
+    // 刚探完就是新口径，那两句"旧结论"提示必须一起收掉
+    depotRuntimeChanged.value = false
+    depotLegacy.value = false
+    const usable = depotEntries.value.filter((e) => e.ok && (depotUsable(e) ?? 0) > 0)
     depotMsg.value = depotEntries.value.length
       ? `共 ${depotEntries.value.length} 个仓，其中 ${usable.length} 个我们有站点能加载`
       : '这个地址里没有仓'
@@ -3731,10 +3776,17 @@ async function probeDepot() {
 async function importDepotEntry(e: DepotEntry) {
   // 缓存里"直接导入索引"生成的条目没有探测数据（ok=undefined），一样允许切
   if (e.ok === false) return
+  // 切仓是整份替换，串行：正在切的时候别再叠一次预览
+  if (cfgBusy.value || depotSwitchUrl.value) return
+  depotSwitchUrl.value = e.url
   // 切仓 = 换整份配置，必须走 replace；并入会把旧仓站点留下，看起来像没切
   importMode.value = 'replace'
   pendingRepoName.value = e.name
-  await doPreviewImport(e.url)
+  try {
+    await doPreviewImport(e.url)
+  } finally {
+    depotSwitchUrl.value = ''
+  }
 }
 
 /** 探测时间的展示文案（分钟/小时前）。 */
@@ -8909,12 +8961,23 @@ onBeforeUnmount(() => {
             {{ depotBusy ? `探测中 ${depotElapsed}s` : depotEntries.some((e) => e.ok !== undefined) ? '重新探测' : '探测全部仓' }}
           </button>
         </div>
+        <!--
+          旧结论只说一次，放在「重新探测」底下（2026-12-14 用户口径：
+          运行时变了别每行都挂一句，那样行行变长、反而看不出哪个仓真有问题）。
+        -->
+        <div
+          v-if="depotRuntimeChanged || depotLegacy"
+          class="mt-0.5 flex flex-wrap items-baseline gap-x-1 text-warn"
+        >
+          <span>{{ depotRuntimeChanged ? '运行时已变化，下面的数字是旧口径' : '列表是旧版探测口径' }}</span>
+          <span class="text-ink-3">· 点上面的「重新探测」重算一次即可</span>
+        </div>
         <div class="mt-0.5">
           当前仓：
           <span class="text-ink-2">
             {{ depotEntries.find((x) => sameRepoUrl(x.url, depotActive))?.name || (depotActive || '未导入') }}
           </span>
-          <span v-if="depotStale" class="ml-1 text-warn">列表超过 24 小时，建议刷新</span>
+          <span v-if="depotStale && !depotRuntimeChanged && !depotLegacy" class="ml-1 text-warn">列表超过 24 小时，建议刷新</span>
         </div>
       </div>
 
@@ -9270,64 +9333,73 @@ onBeforeUnmount(() => {
         <div
           v-for="(e, i) in depotEntries"
           :key="e.url + '#' + i"
-          class="flex flex-wrap items-center gap-2 rounded-md px-2.5 py-1.5"
+          class="rounded-md px-2.5 py-1.5"
           :class="e.ok === false ? 'bg-field/50' : 'bg-field'"
         >
-          <!--
-            竖屏不截断仓名（2026-12-10 用户报「多仓源显示看不全名字」）：
-            原来 truncate + flex-1，窄屏上仓名/地址会被省略号吃掉，手机上又
-            没有 hover 看不到 title。改成可换行，整行高度让给完整名字。
-          -->
-          <span
-            class="min-w-0 flex-1 break-words text-xs"
-            :class="e.ok === false ? 'text-ink-3' : 'text-ink'"
-            :title="e.url"
+          <div class="flex flex-wrap items-center gap-2">
+            <!--
+              竖屏不截断仓名（2026-12-10 用户报「多仓源显示看不全名字」）：
+              原来 truncate + flex-1，窄屏上仓名/地址会被省略号吃掉，手机上又
+              没有 hover 看不到 title。改成可换行，整行高度让给完整名字。
+            -->
+            <span
+              class="min-w-0 flex-1 break-words text-xs"
+              :class="e.ok === false ? 'text-ink-3' : 'text-ink'"
+              :title="e.url"
+            >
+              {{ e.name }}
+            </span>
+            <!-- 当前生效的仓（导入成功时后端记录，重启后仍在）。
+                 归一化比较：导入会把根地址补成 /tv，索引里存的是原地址。 -->
+            <span
+              v-if="sameRepoUrl(depotActive, e.url)"
+              class="shrink-0 rounded-full bg-accent/20 px-2 py-0.5 text-[10px] text-accent"
+            >
+              当前
+            </span>
+            <!--
+              结论胶囊（2026-12-14 用户：提示超长被顶出卡片、时灰时绿）。
+              ① 色调只按"能加载几站"分（见 depotToneClass），不再看 jarKnown；
+              ② min-w-0 + break-words 让长句子在胶囊里折行，不越出卡片右边界；
+              ③ 缺组件之类的补充信息挪到下一行（evidence），不再全塞进胶囊。
+            -->
+            <span
+              v-if="e.ok"
+              class="min-w-0 max-w-full shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"
+              :class="depotToneClass(e)"
+              :title="
+                e.hintDetail ||
+                (e.jarKnown === false
+                  ? `总 ${e.sites} 站，其中带类的 ${e.csp} 个；本机没有内置 jar，无法判断能加载几站`
+                  : `总 ${e.sites} 站，其中带类的 ${e.csp} 个、本机当前 jar 里有 ${e.inJar} 个、直连 ${e.direct} 个`)
+              "
+            >
+              {{ sameRepoUrl(depotActive, e.url) ? '当前使用中（数字为上次探测口径）' : e.hint }}
+            </span>
+            <span
+              v-else-if="e.ok === false"
+              class="min-w-0 shrink-0 break-words text-[10px]"
+              :class="e.timeout ? 'text-warn' : 'text-ink-3'"
+              :title="e.url"
+            >{{ e.timeout ? '探测超时（仓可能只是慢）' : e.error || '不可用' }}</span>
+            <!-- 缓存里"直接导入索引"生成的条目还没探测过：允许先切，数字等刷新探测 -->
+            <span v-else class="shrink-0 text-[10px] text-ink-3">未探测</span>
+            <button
+              v-if="e.ok !== false && !sameRepoUrl(depotActive, e.url)"
+              class="shrink-0 rounded-md bg-card-hover px-2.5 py-1 text-[11px] transition hover:bg-accent/20 hover:text-accent disabled:opacity-40"
+              :disabled="cfgBusy || !!depotSwitchUrl"
+              @click="importDepotEntry(e)"
+            >
+              {{ depotSwitchUrl === e.url ? '切换中…' : '切到这个仓' }}
+            </button>
+          </div>
+          <!-- 缺哪个运行时 / 要换源包：单独一行，放得下就一行，放不下自己折行 -->
+          <p
+            v-if="e.ok && e.evidence"
+            class="mt-0.5 break-words text-[10px] leading-snug text-ink-3"
           >
-            {{ e.name }}
-          </span>
-          <!-- 当前生效的仓（导入成功时后端记录，重启后仍在）。
-               归一化比较：导入会把根地址补成 /tv，索引里存的是原地址。 -->
-          <span
-            v-if="sameRepoUrl(depotActive, e.url)"
-            class="shrink-0 rounded-full bg-accent/20 px-2 py-0.5 text-[10px] text-accent"
-          >
-            当前
-          </span>
-          <span
-            v-if="e.ok"
-            class="shrink-0 rounded-full px-2 py-0.5 text-[10px]"
-            :class="
-              e.jarKnown === false
-                ? 'bg-field text-ink-3'
-                : (e.inJar || 0) + (e.direct || 0) >= 5
-                  ? 'bg-ok/15 text-ok'
-                  : 'bg-warn/15 text-warn'
-            "
-            :title="
-              e.hintDetail ||
-              (e.jarKnown === false
-                ? `总 ${e.sites} 站，其中带类的 ${e.csp} 个；本机没有内置 jar，无法判断能加载几站`
-                : `总 ${e.sites} 站，其中带类的 ${e.csp} 个、本机当前 jar 里有 ${e.inJar} 个、直连 ${e.direct} 个`)
-            "
-          >
-            {{ sameRepoUrl(depotActive, e.url) ? '当前使用中（数字为上次探测口径）' : e.hint }}
-          </span>
-          <span
-            v-else-if="e.ok === false"
-            class="shrink-0 text-[10px]"
-            :class="e.timeout ? 'text-warn' : 'text-ink-3'"
-            :title="e.url"
-          >{{ e.timeout ? '探测超时（仓可能只是慢）' : e.error || '不可用' }}</span>
-          <!-- 缓存里"直接导入索引"生成的条目还没探测过：允许先切，数字等刷新探测 -->
-          <span v-else class="shrink-0 text-[10px] text-ink-3">未探测</span>
-          <button
-            v-if="e.ok !== false && !sameRepoUrl(depotActive, e.url)"
-            class="shrink-0 rounded-md bg-card-hover px-2.5 py-1 text-[11px] transition hover:bg-accent/20 hover:text-accent disabled:opacity-40"
-            :disabled="cfgBusy"
-            @click="importDepotEntry(e)"
-          >
-            切到这个仓
-          </button>
+            {{ e.evidence }}
+          </p>
         </div>
         <p class="text-[11px] leading-relaxed text-ink-3">
           探测数的是「按现在的源包能带起来多少站」，不代表今天一定能搜到片。

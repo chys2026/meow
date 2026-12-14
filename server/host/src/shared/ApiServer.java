@@ -19144,16 +19144,22 @@ public class ApiServer {
                  */
                 String rtfp = depotRuntimeFingerprint();
                 boolean runtimeChanged = c.has("rtfp") && !rtfp.equals(c.optString("rtfp", ""));
+                // 老口径缓存（没有 usable 字段）：前端判不了胶囊颜色，提示重探
+                boolean legacy = c.optInt("v", 0) < DEPOT_CACHE_V;
                 JSONArray entries = c.optJSONArray("entries") == null
                         ? new JSONArray() : c.optJSONArray("entries");
                 if (runtimeChanged) {
+                    /*
+                     * 只打标记，不往每条 hint 尾巴上拼「运行时已变化」。
+                     *
+                     * 2026-12-14 用户：八个仓每行都挂这半句，行行超长换行，
+                     * 反而看不出哪个仓真有问题。运行时是**全局**事实，说一次就够，
+                     * 由前端摆到「重新探测」旁边（见 runtimeChanged）。
+                     */
                     for (int i = 0; i < entries.length(); i++) {
                         JSONObject e = entries.optJSONObject(i);
                         if (e == null) continue;
                         e.put("staleRuntime", true);
-                        String h = e.optString("hint", "").trim();
-                        e.put("hint", (h.isEmpty() ? "" : h + "；")
-                                + "运行时已变化，点「重新检测」重算");
                     }
                 }
                 out.put("cached", true)
@@ -19166,8 +19172,9 @@ public class ApiServer {
                         // 已经换成别的源了：列表留着但前端不摆出来（见 depotMarkDetached）
                         .put("detached", c.optBoolean("detached", false))
                         .put("runtimeChanged", runtimeChanged)
+                        .put("legacy", legacy)
                         .put("stale", (at > 0 && System.currentTimeMillis() - at > 24 * 3600_000L)
-                                || runtimeChanged)
+                                || runtimeChanged || legacy)
                         .put("entries", entries);
             }
             sendJson(ex, 200, out.toString());
@@ -19310,6 +19317,8 @@ public class ApiServer {
                 .put("detached", false)
                 // 这份结论是在什么运行时/源包状态下得出的（读缓存时比一次，见 GET 分支）
                 .put("rtfp", depotRuntimeFingerprint())
+                // 条目字段口径版本：+usable/evidence 后老缓存要提示"旧口径"（见 GET）
+                .put("v", DEPOT_CACHE_V)
                 .put("entries", sorted);
         depotCacheWrite(cache);
         sendJson(ex, 200, new JSONObject().put("ok", true)
@@ -19549,6 +19558,15 @@ public class ApiServer {
         }
         return sb.toString();
     }
+
+    /**
+     * 多仓缓存里条目字段的口径版本。
+     *
+     * <p>v1 只有 hint 一句话；v2 起拆成 hint（短结论）+ usable（能用的站数）+
+     * evidence（缺什么组件），前端据此定胶囊颜色。老缓存的条目没有 usable，
+     * 前端没法判色调，所以 GET 里认出来就标 legacy，让用户重新探一次。
+     */
+    private static final int DEPOT_CACHE_V = 2;
 
     /** 读多仓缓存（不存在/坏了都返回 null，调用方按"没有"处理）。 */
     private static JSONObject depotCacheRead() {
@@ -19991,7 +20009,13 @@ public class ApiServer {
             /*
              * 给人看的一句话。用户不需要知道 csp_ 是什么，只需要知道
              * "这个仓导进去有多少站真能用"。
+             *
+             * 分两层（2026-12-14 用户：一行里塞太多，手机上挤成两三行还顶出卡片）：
+             *   hint     = 一颗胶囊的短结论（"能用 26 站" / "0 站能用"）
+             *   evidence = 需要补的信息，单独一行小字（"110 站缺 Python 运行时"）
+             *   hintDetail = 长解释，留给 title
              */
+            o.put("usable", usable);
             int needNode = (engineUp ? 0 : park + hgx) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
             int needPy = rtUp ? (rtPy ? 0 : scriptPy) : scriptPy;
             /*
@@ -20011,30 +20035,35 @@ public class ApiServer {
              * 否则用户会在「重导演示→解密失败」之间反复打转（2026-12-13 用户真机）。
              */
             boolean guardBlocked = ownJarGap && !guardSupported && core.Jars.hasEncrypted();
-            if (guardBlocked) o.put("hostUnsupported", true);
+            if (guardBlocked) {
+                o.put("hostUnsupported", true);
+                o.put("hintDetail", "这个仓的站点都在它自带的加密源包里，而本端不支持加密源包"
+                        + "（需要 Android ELF / 子进程），切过去同样是 0 站");
+            }
             java.util.List<String> gaps = new java.util.ArrayList<>();
-            if (needNode > 0) gaps.add(needNode + " 站要先装「Node 运行时」组件");
-            if (needPy > 0) gaps.add(needPy + " 站要先装「Python 运行时」组件");
-            if (!gaps.isEmpty()) {
-                // 缺组件 ≠ 仓坏了：先给能用的数字，再给可执行的指引
-                String gap = String.join("；还有 ", gaps);
-                o.put("hint", usable > 0 ? ("能用 " + usable + " 站；还有 " + gap)
-                        : ("整仓站点都要先装组件：" + gap));
-            } else if (known == null && csp > 0 && dir == 0 && script == 0 && park == 0 && hgx == 0) {
-                o.put("hint", "装上这个仓的源包后才能判断能加载几站");
-            } else if (usable == 0) {
-                // 有自带源包的仓：别再说"一个都加载不了"（切过去就是另一套包）
-                o.put("hint", ownJarGap
-                        ? (guardBlocked
-                           ? "按现在的源包 0 站能用；本端不支持加密源包（需要 Android ELF / 子进程），切过去也一样"
-                           : "按现在的源包，这个仓 0 站能用")
-                        : "这个仓的站点现在一个都加载不了");
-            } else if (usable < 5) {
-                o.put("hint", ownJarGap
-                        ? ("按现在的源包只有 " + usable + " 站能用")
-                        : ("只有 " + usable + " 站能用"));
+            if (needNode > 0) gaps.add(needNode + " 站缺 Node 运行时");
+            if (needPy > 0) gaps.add(needPy + " 站缺 Python 运行时");
+            boolean nothingKnown = known == null && csp > 0
+                    && dir == 0 && script == 0 && park == 0 && hgx == 0;
+            if (nothingKnown) {
+                // 本机没有内置 jar，也没有任何能直接判定的站：老实说"不知道"
+                o.put("hint", "判断不了（缺源包）");
+                o.put("evidence", "装上这个仓的源包后才能判断能加载几站");
+            } else if (usable > 0) {
+                o.put("hint", usable >= 5
+                        ? ("能用 " + usable + " 站")
+                        : (ownJarGap ? ("按现在的源包只有 " + usable + " 站能用") : ("只有 " + usable + " 站能用")));
+                if (!gaps.isEmpty()) o.put("evidence", String.join(" · ", gaps));
+            } else if (guardBlocked) {
+                o.put("hint", "0 站能用 · 本端不支持加密源包");
+            } else if (ownJarGap) {
+                o.put("hint", "按现在的源包 0 站能用");
+            } else if (!gaps.isEmpty()) {
+                // 缺组件 ≠ 仓坏了：别再说"一个都加载不了"，那会把用户推去换仓
+                o.put("hint", "0 站能用");
+                o.put("evidence", String.join(" · ", gaps));
             } else {
-                o.put("hint", "能用 " + usable + " 站");
+                o.put("hint", "这个仓一个都加载不了");
             }
             return o;
         } catch (Throwable t) {

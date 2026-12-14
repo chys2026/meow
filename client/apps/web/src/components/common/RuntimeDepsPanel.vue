@@ -349,7 +349,9 @@ onBeforeUnmount(() => {
       <p
         v-if="iosPyError"
         class="ml-3.5 mt-0.5 whitespace-pre-wrap break-all text-[length:var(--fs-mini)]"
-        :class="iosPyState === 'pending' ? 'text-ink-3' : 'text-hot/90'"
+        :class="
+          iosPyState === 'pending' || iosPyState === 'disabled' ? 'text-ink-3' : 'text-hot/90'
+        "
       >
         {{ iosPyError }}
       </p>
