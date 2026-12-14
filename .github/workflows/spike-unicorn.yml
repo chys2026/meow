@@ -2,10 +2,14 @@ name: spike-unicorn
 
 # 一次性探针：回答「Unicorn 能不能在 iOS（无 JIT）上编出来、跑起来」。
 #
+# 背景：iOS 第三方 App 拿不到 com.apple.security.cs.allow-jit，任何 JIT 型模拟器
+# 都只能退到解释执行。Unicorn 上游是 TCG JIT；这里用带 CONFIG_TCG_INTERPRETER
+# 的 fork（1rhino2/unicorn-tci，CMake 开关 UNICORN_INTERPRETER=ON），它把
+# 代码缓存映射成只读+可写、永不 PROT_EXEC —— 正好满足 iOS 的 W^X。
+#
 # 只做两件可证伪的事：
-#   1) 用 TCI（CONFIG_TCG_INTERPRETER，不需要可执行内存）在 macOS arm64 上编出
-#      libunicorn，并真跑一条 ARM64 指令（mov x0,#42; ret）—— 证明"没有 JIT 也能用"；
-#   2) 同一份源码交叉编 iOS arm64 静态库，打印 file / nm 结果 —— 证明能进主程序。
+#   1) macOS arm64 上用解释模式编出 libunicorn，并真跑一条 ARM64 指令；
+#   2) 同一份源码交叉编 iOS arm64 静态库，打印 file / nm。
 #
 # 结论只用于决策，不进发版链路。删掉本文件 + 删分支即回收。
 on:
@@ -16,10 +20,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # 仓库根下是 Rust crate，unicorn 源码在 crate 目录里（qemu/ + include/ + CMakeLists.txt）
+  UC_SRC: uni/unicorn-engine-sys-tci
+
 jobs:
   probe:
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -27,24 +35,26 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/1rhino2/unicorn-tci.git uni
-          cd uni
-          echo "== commit =="
-          git log -1 --oneline
-          echo "== TCI 相关开关 =="
-          grep -rIl "TCG_INTERPRETER" . | head -20 || true
-          echo "== 顶层文件 =="
-          ls
+          cd uni && git log -1 --oneline
+          echo "== 源码目录 =="
+          ls "$UC_SRC" | head -20
+          echo "== 解释模式开关 =="
+          grep -n "UNICORN_INTERPRETER\|UNICORN_ARCH \|enable-interpreter" "$UC_SRC/CMakeLists.txt" | head -10
 
-      - name: 建 macOS arm64（TCI，无 JIT）
+      - name: 建 macOS arm64（UNICORN_INTERPRETER=ON，无 JIT）
         run: |
           set -euo pipefail
-          cmake -S uni -B build-mac \
+          cmake -S "$UC_SRC" -B build-mac \
             -DCMAKE_BUILD_TYPE=Release \
-            -DUNICORN_ARCHS=aarch64 \
-            -DUNICORN_BUILD_TESTS=OFF
+            -DUNICORN_ARCH=aarch64 \
+            -DUNICORN_INTERPRETER=ON \
+            -DUNICORN_BUILD_TESTS=OFF \
+            -DUNICORN_INSTALL=OFF
           cmake --build build-mac -j "$(sysctl -n hw.ncpu)"
           echo "== 产物 =="
-          find build-mac -maxdepth 3 -name 'libunicorn*' -print
+          find build-mac -maxdepth 2 -name 'libunicorn*' -print
+          echo "== 是否残留可执行映射（应只在 tci，不应有 tcg 代码缓存） =="
+          grep -c "CONFIG_TCG_INTERPRETER" build-mac/config-host.mak build-mac/config-host.h || true
 
       - name: 冒烟：无 JIT 执行一条 ARM64 指令
         run: |
@@ -60,8 +70,8 @@ jobs:
                   printf("SMOKE_FAIL uc_open\n");
                   return 1;
               }
-              const uint64_t addr = 0x1000, size = 0x1000;
-              if (uc_mem_map(uc, addr, size, UC_PROT_ALL) != UC_ERR_OK) {
+              const uint64_t addr = 0x1000;
+              if (uc_mem_map(uc, addr, 0x1000, UC_PROT_ALL) != UC_ERR_OK) {
                   printf("SMOKE_FAIL uc_mem_map\n");
                   return 2;
               }
@@ -83,35 +93,32 @@ jobs:
               return x0 == 42 ? 0 : 5;
           }
           EOF
-          cc -O2 smoke.c -I uni/include -L build-mac -lunicorn -o smoke
-          ./smoke
-          echo "SMOKE_OK: TCI（无 JIT）能跑 ARM64 指令"
+          cc -O2 smoke.c -I "$UC_SRC/include" -L build-mac -lunicorn -o smoke
+          ./smoke && echo "SMOKE_OK: 解释模式能执行 ARM64 指令"
 
       - name: 交叉编 iOS arm64 静态库
         continue-on-error: true
         run: |
           set -euo pipefail
-          cmake -S uni -B build-ios \
+          cmake -S "$UC_SRC" -B build-ios \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DUNICORN_ARCHS=aarch64 \
-            -DUNICORN_BUILD_TESTS=OFF
+            -DUNICORN_ARCH=aarch64 \
+            -DUNICORN_INTERPRETER=ON \
+            -DUNICORN_BUILD_TESTS=OFF \
+            -DUNICORN_INSTALL=OFF
           cmake --build build-ios -j "$(sysctl -n hw.ncpu)"
           echo "== 产物 =="
-          find build-ios -maxdepth 3 -name 'libunicorn*' -print | tee out.txt
-          while read -r f; do
-            file "$f" || true
-            lipo -info "$f" || true
-          done < out.txt
+          find build-ios -maxdepth 2 -name 'libunicorn*' -print | tee out.txt
+          while read -r f; do file "$f" || true; lipo -info "$f" || true; done < out.txt
           echo "== 关键符号 =="
           nm -gU "$(head -1 out.txt)" 2>/dev/null | grep -E ' _uc_(open|emu_start|mem_map|mem_write|reg_read)$' || true
 
       - name: 汇总
         if: always()
         run: |
-          echo "本次只回答两问："
-          echo "1) 无 JIT（TCI）能否执行 ARM64 —— 看 SMOKE_RESULT / SMOKE_FAIL"
-          echo "2) 能否交叉编出 iOS arm64 静态库 —— 看 file/lipo/nm 输出与上面的报错"
+          echo "问题 1（无 JIT 能否执行 ARM64）：SMOKE_RESULT / SMOKE_FAIL"
+          echo "问题 2（能否交叉编 iOS arm64 静态库）：file / lipo / nm 输出"
