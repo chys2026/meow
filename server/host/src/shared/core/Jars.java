@@ -786,6 +786,19 @@ public final class Jars {
 
     /** 供 ApiServer 在 newInstance 之前调用；命中原生加密源返回 true。 */
     public static boolean initGuardPayload(Class<?> c) {
+        /*
+         * iOS 端内没有 companion 子进程，seed 必须自己做：InitOrigin.init(Context)
+         * + 远程配置（见 GuardLocal.initPayload 的说明）。JVM 端仍交给 jvm.GuardShell
+         * 的轻量 seed —— 真正的初始化在 companion 里。
+         */
+        if (Transcode.isIos()) {
+            try {
+                return core.GuardLocal.initPayload(c == null ? null : c.getClassLoader());
+            } catch (Throwable t) {
+                LogBuffer.warn("jar", "端内 Guard seed 失败：" + t);
+                return false;
+            }
+        }
         Class<?> g = guardClass();
         if (g == null || c == null) return false;
         try {

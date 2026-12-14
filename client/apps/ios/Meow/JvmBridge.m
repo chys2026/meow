@@ -435,7 +435,24 @@ static jstring meowNativeGuardDecrypt(JNIEnv *env, jclass cls, jstring jso, jstr
                 @"-Xmx512m",
                 @"-Xss2m",
                 @"-XX:+UseSerialGC",
-                @"-XX:CompressedClassSpaceSize=128m"
+                @"-XX:CompressedClassSpaceSize=128m",
+                /*
+                 * ★ 与 PC/Docker/fnos/TV 端保持一致：关掉外部 class 的字节码校验。
+                 *
+                 * dex2jar 产物有两类非法字节码，靠法律化修不干净（DexJvmFix 只覆盖
+                 * "直接父类是 Object" 的 new 缺陷，间接父类仍报
+                 * `Call to wrong <init> method`；stackmap 也不完整，默认校验报
+                 * `Expecting a stackmap frame at branch target N`）。PC 端一直是
+                 * `-XX:-BytecodeVerificationRemote` 跑着的 —— 这就是"JVM 端能解、能出内容"
+                 * 与我们这边"解出来但一搜就空"的最后一道差。
+                 *
+                 * 此前踩的坑只跟 `-XX:+UnlockDiagnosticVMOptions` 有关（Zero 构建里
+                 * 诊断选项走 fatal）。这两个是 **product 选项**，不需要 Unlock；
+                 * 万一这版 Zero 没编进去，args.ignoreUnrecognized 会静默忽略，
+                 * 行为退回原状，不会崩。
+                 */
+                @"-XX:-BytecodeVerificationRemote",
+                @"-XX:-BytecodeVerificationLocal"
             ];
 
             JavaVMOption rawOptions[32] = {0};
