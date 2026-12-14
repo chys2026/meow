@@ -47,10 +47,12 @@ const EXEMPT: Record<string, string> = {
   rate: '播放态，不是配置项；设置页也没有 UI',
   // 设置页本身没有 UI
   cacheDays: '设置页没有暴露，属历史遗留字段',
-  // TV 专属：AC3/DTS 无声时切原生播放器，手机推给 TV 没有意义
-  nativeOnSilent: 'TV 壳专属行为（设备 Dolby 解码），手机侧推送无意义',
-  // 设备能力记忆：点过提示条按钮才写，设置页不暴露（换设备应重新问）
-  silentAction: '设备能力记忆（原生/转码），设置页没有 UI，换设备应重新询问',
+  /*
+   * 2026-12-14 移出 nativeOnSilent / silentAction：
+   * 这两项是 **TV 设置页**的控件（tvMode 才显示 / 播放区常驻），而手机页
+   * 推送的目标就是 TV —— 原来写"手机侧推送无意义"是判断错了：用户在手机上
+   * 改不了，只能拿遥控器在电视上翻。手机页已补上对应控件。
+   */
 }
 
 function settingsFields(): Set<string> {
@@ -60,6 +62,9 @@ function settingsFields(): Set<string> {
   for (const m of src.matchAll(/update\('([a-zA-Z]+)'/g)) out.add(m[1])
   // 密度三键由 setDanmakuDensity 联写，模板里不出现 update()
   for (const k of ['danmakuDensity', 'danmakuDuration', 'danmakuArea']) out.add(k)
+  // 直播源「多源合并」走 setLiveMerge() → savePrefs({liveMerge})，
+  // 不是 update()（2026-12-14 手机页补了这个开关，提取器也要认）
+  out.add('liveMerge')
   // AI 配置走 persistLlm() → saveLlmConfig()（ai/llm.ts 里 setPref），
   // 不经过 update()。字段名与 llm.ts 的映射见 saveLlmConfig。
   for (const k of [
@@ -268,8 +273,8 @@ describe('扫码弹层清单与手机页分组一致', () => {
 
     // 组数是"源码结构还能被解析出来"的哨兵：数字对不上说明解析规则失效或
     // 手机页被改坏了。加新分组时同步改这里（2026-11-05 加了「直播源」，2026-11-11 加了「维护」，
-    // 2026-12-04 把「搜索行为」从「搜索与源」拆成独立分组）。
-    expect(phone.size, '解析手机页失败（源码结构变了？）').toBe(12)
+    // 2026-12-04 把「搜索行为」从「搜索与源」拆成独立分组，2026-12-14 加了「日志」）。
+    expect(phone.size, '解析手机页失败（源码结构变了？）').toBe(13)
     for (const [group, items] of dialog) {
       const real = phone.get(group)
       expect(real, `手机页没有「${group}」这一组`).toBeTruthy()
@@ -323,5 +328,42 @@ describe('扫码推送的访问令牌', () => {
   it('TV 弹层单独显示令牌（手输地址时要用）', () => {
     expect(SETTINGS_SRC, '弹层没显示令牌').toContain('scanDialog.token')
     expect(SETTINGS_SRC, '没从桥取令牌').toContain('pushToken')
+  })
+})
+
+/**
+ * 地址推送链路（2026-12-14 用户报障「手机填了源链接，推送没效果」）。
+ *
+ * 根因是 TvBridge 的回调 `if (url == null || url.isEmpty()) return;`：
+ * 只推配置地址（源链接）时整段被丢弃，SP 里没有 config_url，设置页输入框
+ * 也不读 SP —— 三个环节都不给反馈，用户只能判断"坏了"。
+ */
+describe('地址推送：两项各自独立、推完能看见', () => {
+  const SETTINGS_SRC = readFileSync(SETTINGS, 'utf8')
+  const PUSH_SRC = readFileSync(PUSH, 'utf8')
+  const TVBRIDGE = readFileSync(
+    join(ROOT, 'client', 'apps', 'tv', 'app', 'src', 'main', 'java', 'com', 'meow', 'tv', 'TvBridge.java'),
+    'utf8',
+  )
+
+  it('只推配置地址时不能被 url 空判据丢掉', () => {
+    expect(
+      TVBRIDGE,
+      'url 为空就 return 会把同时推来的配置地址一起丢掉',
+    ).not.toMatch(/if \(url == null \|\| url\.isEmpty\(\)\) return;/)
+    // 两项各自落盘
+    expect(TVBRIDGE, '没写 K_CONFIG').toContain('putString(MainActivity.K_CONFIG, c)')
+    expect(TVBRIDGE, '空值判断要覆盖两项').toMatch(/u\.isEmpty\(\) && c\.isEmpty\(\)/)
+  })
+
+  it('推送后回填前端（设置页输入框是 ref，不读壳的 SP）', () => {
+    expect(TVBRIDGE, '没调 __meowConnPush').toContain('__meowConnPush')
+    expect(SETTINGS_SRC, '设置页没消费 pending').toContain('meow.conn.push')
+    expect(SETTINGS_SRC, '设置页没监听实时事件').toContain("'meow:connpush'")
+  })
+
+  it('手机页把地址计入发送计数（否则显示「已发送 0 项」）', () => {
+    expect(PUSH_SRC, '响应没有 addr 计数').toContain('\\"addr\\":')
+    expect(PUSH_SRC, '手机页提示没用 addr').toContain('res.addr')
   })
 })

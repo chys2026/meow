@@ -222,6 +222,61 @@ function installPrefsBridge() {
   }
 
   /**
+   * 扫码推送的「后端地址 / 配置地址」回填（TvBridge 调用）。
+   *
+   * 壳已经把它们写进自己的 SharedPreferences，这里补上**页面侧**：
+   *  - 存进 localStorage 的 pending 键：设置页可能没挂载（用户停在首页），
+   *    挂载时再消费；地址变化触发的重载之后也不会丢。
+   *  - 已挂载时派发 `meow:connpush`，设置页监听它把值填进输入框。
+   *
+   * 为什么地址不能只写壳的 prefs：设置页的「配置地址」输入框是页面里的
+   * ref（cfgUrl），不读 K_CONFIG —— 只写 SP 用户回填不了，也就点不到
+   * 「读取 / 导入到本机」，看起来就是"推送没效果"（.77 实测）。
+   */
+  w.__meowConnPush = (api: string, config: string, mode: string) => {
+    try {
+      const patch: { api?: string; config?: string; mode?: string } = {}
+      const u = String(api || '').trim()
+      const c = String(config || '').trim()
+      const m = String(mode || '').trim()
+      if (u) patch.api = u
+      if (c) patch.config = c
+      // 导入方式只有两个合法值：手机页的下拉推上来，设置页预选它，
+      // 用户点「读取」时预览就按这个方式算 diff（否则手机页改的"并入"
+      // 会被设置页的默认"切换"覆盖，控件等于白改）。
+      if (m === 'merge' || m === 'replace') patch.mode = m
+      if (!patch.api && !patch.config && !patch.mode) return 0
+      try {
+        localStorage.setItem('meow.conn.push', JSON.stringify(patch))
+      } catch {
+        /* 配额满不影响事件派发 */
+      }
+      window.dispatchEvent(new CustomEvent('meow:connpush', { detail: patch }))
+      return (patch.api ? 1 : 0) + (patch.config ? 1 : 0)
+    } catch {
+      return 0
+    }
+  }
+
+  /**
+   * 直播源变更（手机页增删成功，壳通过 notifyLivesChanged 调进来）。
+   *
+   * 为什么不直接调页面函数：LiveView 可能没挂载（用户在别的页面）。
+   * 事件在这里统一派发 —— 页面挂载时自己拉一次，已挂载时监听刷新，
+   * 两条路都不依赖"页面正好开着"。
+   */
+  w.__meowLivesChanged = () => {
+    try {
+      // 复用设置页增删直播源后的同一个事件：LiveView 已监听它
+      // （invalidateLiveCache + load(true)），不再另造一个事件名。
+      window.dispatchEvent(new CustomEvent('meow:lives-changed'))
+      return 1
+    } catch {
+      return 0
+    }
+  }
+
+  /**
    * WebDAV 配置（存在 `meow.webdav`，**不在** prefs 里）。
    *
    * 为什么单独一个桥：WebDAV 有密码，且有自己的开关组（历史/设置/搜索词/

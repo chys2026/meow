@@ -626,7 +626,7 @@ const SCAN_PUSH_ITEMS: Array<{ group: string; items: string[] }> = [
   { group: '连接', items: ['后端地址'] },
   {
     group: '搜索与源',
-    items: ['配置地址', '导入方式', '检查源更新', '清空搜索缓存', '重置源健康'],
+    items: ['配置地址', '导入方式', '检查源更新', '清空搜索缓存', '重置源健康', '导入进度'],
   },
   {
     // 「换源」与「搜索怎么跑」是两件事：手机屏窄，混在一节要滚很久才能找到
@@ -645,7 +645,7 @@ const SCAN_PUSH_ITEMS: Array<{ group: string; items: string[] }> = [
       '结果展示',
     ],
   },
-  { group: '直播源', items: ['名称', '播放列表'] },
+  { group: '直播源', items: ['名称', '播放列表', '多源合并'] },
   {
     group: '播放',
     items: [
@@ -660,6 +660,8 @@ const SCAN_PUSH_ITEMS: Array<{ group: string; items: string[] }> = [
       '底部迷你进度条',
       '缓冲策略',
       '慢时自动降清晰度',
+      '无声自动用原生播放',
+      '音轨解不了时',
     ],
   },
   {
@@ -683,8 +685,13 @@ const SCAN_PUSH_ITEMS: Array<{ group: string; items: string[] }> = [
     ],
   },
   { group: 'AI', items: ['启用', '接口地址', '模型', 'API Key', '上下文轮数', '超时', '最大输出'] },
-  { group: '网络与加速', items: ['安全 DNS', 'DNS 服务商'] },
+  {
+    group: '网络与加速',
+    items: ['GitHub 加速', '直连优先', '当前线路', '安全 DNS', 'DNS 服务商'],
+  },
   { group: '应用更新', items: ['更新源', '备用源', '访问令牌', '自动检查壳', '自动检查模块', '自动检查插件', '自动检查 fnOS'] },
+  // 日志面板（2026-12-14）：手机上看电视端日志、可复制/导出
+  { group: '日志', items: ['级别', '条数', '模块筛选', '包含落盘文件', '操作'] },
 ]
 
 let connPoll: number | undefined
@@ -3039,6 +3046,110 @@ const cfgBusy = ref(false)
 const cfgReadPhase = ref('')
 const cfgMsg = ref('')
 const cfgMsgOk = ref(false)
+
+/**
+ * 消费手机扫码推送的地址（壳写进 localStorage 的 `meow.conn.push`）。
+ *
+ * 为什么要有它：壳把地址写进自己的 SharedPreferences 之后，设置页的
+ * 输入框是页面里的 ref，不会自己变。不消费的话用户扫码推完回到设置页
+ * 看到的还是空框 —— 表现就是"推送没效果"（.77 实测原样复现）。
+ *
+ * 只回填、不自动导入：导入是整表替换，必须让用户在电视上看过预览再确认
+ * （口径同文档：配置本身仍要在电视上点「读取 / 导入到本机」才生效）。
+ */
+function consumeConnPush(patch?: { api?: string; config?: string; mode?: string }): boolean {
+  let p = patch
+  if (!p) {
+    try {
+      const raw = localStorage.getItem('meow.conn.push')
+      p = raw ? (JSON.parse(raw) as { api?: string; config?: string; mode?: string }) : undefined
+    } catch {
+      p = undefined
+    }
+  }
+  if (!p) return false
+  if (p.config) {
+    cfgUrl.value = p.config
+    cfgUrlDirty.value = true
+    // 换了地址，旧的预览面板不再对应当前地址（与 onCfgUrlInput 同口径）
+    cfgPreview.value = null
+    cfgMsg.value = '已收到手机推送的配置地址，点「读取」看预览、再「确认导入」生效'
+    cfgMsgOk.value = true
+  }
+  if (p.api) apiUrl.value = p.api
+  // 导入方式一起预选：手机页那个下拉否则永远不生效（默认值和设置页一致，
+  // 用户改成「并入」时才会看出差别）。
+  if (p.mode === 'merge' || p.mode === 'replace') importMode.value = p.mode
+  try {
+    localStorage.removeItem('meow.conn.push')
+  } catch {
+    /* 忽略 */
+  }
+  return true
+}
+
+/**
+ * 从壳里预填「配置地址」（设置页每次挂载都做）。
+ *
+ * 为什么需要：cfgUrl 是页面 ref，不读壳的 K_CONFIG；推送的实时回填只在
+ * 事件到达那一刻有效 —— 页面重载 / 应用重启后输入框又变空，用户看不到
+ * "当前配置是哪份"，也点不了导入（空地址会被拦）。
+ *
+ * 壳里没有值（web 壳 / 从未配置）时留空，走 placeholder。
+ */
+function prefillCfgFromShell() {
+  if (cfgUrl.value.trim()) return
+  const b = bridge()
+  if (!b || typeof b.connState !== 'function') return
+  try {
+    const s = JSON.parse(b.connState())
+    if (s && s.config) {
+      cfgUrl.value = s.config
+      cfgUrlDirty.value = true
+    }
+  } catch {
+    /* 读不到就留空，用户手填 */
+  }
+}
+
+/** 壳通过 `__meowConnPush` 派发的实时回填（页面已挂载时） */
+function onConnPushEvent(e: Event) {
+  const d = (e as CustomEvent).detail as { api?: string; config?: string } | undefined
+  if (!d) return
+  consumeConnPush(d)
+  // 扫码弹层还开着时给一句可见反馈：手机点完发送，用户眼睛在电视上，
+  // 不提示的话只能靠"回设置页看看"来确认。
+  if (scanDialog.open) scanDialog.msg = '已收到手机推送，地址已填入「连接」区'
+}
+
+/**
+ * 直播源变更 → 刷新本页列表。
+ *
+ * <p>手机页增删成功时由壳调 `__meowLivesChanged` 派发；本页自己增删后
+ * 也会派发（notifyLivesChanged），所以这里多拉一次 /api/lives —— 它很轻
+ * （只读 config.lives），重复一次比维护"谁派发的不刷新"简单得多。
+ */
+function onLivesChangedRefresh() {
+  // 注意别在 onMounted 路径上直接调 refreshLives（update-center-ui 门禁：
+  // 直播源要进分区才拉，挂载即拉会拖慢首屏）。事件触发时拉一次是允许的。
+  refreshLives().catch(() => {})
+}
+
+/*
+ * 挂载时先消费一次 pending：用户可能在首页时扫码（设置页还没挂载），
+ * 之后靠事件接住页面开着时的推送。
+ *
+ * 监听清理放在下面那个统一的 onBeforeUnmount 里（settings-flash 门禁
+ * 断言「第一个 onBeforeUnmount 块里有 clearFlash」，这里再起一个会抢位）。
+ */
+onMounted(() => {
+  // 有 pending（刚扫码推过）就以它为准；否则从壳的 SP 预填，避免重启后空框
+  if (!consumeConnPush()) prefillCfgFromShell()
+  window.addEventListener('meow:connpush', onConnPushEvent)
+  // 直播源在手机页被增删后，本页列表也要刷新 —— 否则用户回到设置页
+  // 看到的还是旧列表，以为手机上加的没生效（2026-12-14）
+  window.addEventListener('meow:lives-changed', onLivesChangedRefresh)
+})
 const cfgSkipped = ref<ConfigSkippedSite[]>([])
 const cfgSummary = ref<{
   sites: number
@@ -7354,6 +7465,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 扫码推送的实时回填 / 直播源变更监听：离页后不该再收
+  window.removeEventListener('meow:connpush', onConnPushEvent)
+  window.removeEventListener('meow:lives-changed', onLivesChangedRefresh)
   // 必须清：否则别的页面会继承"按返回回左导航"这个设置页专属行为
   const w = window as unknown as {
     __meowTvPageBack?: () => boolean

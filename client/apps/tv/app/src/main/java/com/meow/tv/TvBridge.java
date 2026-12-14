@@ -840,20 +840,66 @@ public class TvBridge {
             // 地址不能也走 prefs：它是壳自己的 SharedPreferences（K_API），
             // 前端读的是 localStorage['meow.api']，由 onResume 的注入补上。
             //
-            // importMode 这条路径用不上：设置页的导入是前端直接调
-            // /api/config/import，导入方式由页面上的选择器决定。手机页那个
-            // 下拉只影响**配置页**（SetupActivity）那条路，因为那里是壳自己
-            // 发起导入的。两条路各管一段，不互相覆盖。
-            if (url == null || url.isEmpty()) return;
-            String u = url.trim();
+            // importMode：设置页导入时前端自己调 /api/config/import，但手机页
+            // 选的方式要能带过去 —— 否则用户手机上选「并入」、设置页仍是默认
+            // 「切换」，那个下拉等于白改。这里随地址一起回填，设置页用它预选
+            // 导入方式（真正导入仍要用户点「读取 → 确认导入」）。
+            // 配置页（SetupActivity）那条路各管一段：那边的 pendingImportMode
+            // 默认「追加」，空串表示没选，不覆盖。
+            //
+            // ★ 2026-12-14：两个地址必须**各自独立**落盘。
+            //   原来 `url` 为空就整段 return，于是"只推配置地址（源链接）"
+            //   被静默丢弃（.77 实测：POST /push 返回 ok，SP 里没有
+            //   config_url，设置页输入框也没变 —— 用户看到的就是"推送没效果"）。
+            String u = url == null ? "" : url.trim();
             while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+            if (!u.isEmpty() && !u.startsWith("http")) u = "http://" + u;
+            String c = config == null ? "" : config.trim();
+            if (u.isEmpty() && c.isEmpty()) return;
+
             android.content.SharedPreferences sp = activity.getSharedPreferences(
                     MainActivity.PREF, android.content.Context.MODE_PRIVATE);
-            sp.edit()
-                    .putString(MainActivity.K_API, u)
-                    .putString(MainActivity.K_URL, u)
-                    .putString(MainActivity.K_CONFIG, config == null ? "" : config.trim())
-                    .apply();
+            String oldApi = sp.getString(MainActivity.K_API, "");
+            android.content.SharedPreferences.Editor ed = sp.edit();
+            if (!u.isEmpty()) {
+                ed.putString(MainActivity.K_API, u)
+                        .putString(MainActivity.K_URL, u)
+                        // 形态跟着地址走（与 saveConn 同口径）：填 127.0.0.1:9978
+                        // 就是本机，下次启动要自动拉起网关。
+                        .putString(MainActivity.K_MODE,
+                                MainActivity.isLocalGateway(u) ? "local" : "remote");
+            }
+            if (!c.isEmpty()) ed.putString(MainActivity.K_CONFIG, c);
+            ed.apply();
+
+            /*
+             * 回填前端 + 留一条可见提示。
+             *
+             * 为什么不只写 SP：设置页的「配置地址」输入框是页面里的 ref
+             * （cfgUrl），不读 K_CONFIG —— 只写 SP 的话用户回设置页看到的
+             * 还是空框，自然判断"推送没生效"。__meowConnPush 把值存进
+             * localStorage 的 pending 键（设置页未挂载时也不丢），已挂载时
+             * 直接派发事件回填输入框。
+             *
+             * 地址真的变了才重载：K_API 变了必须让壳重新注入
+             * localStorage['meow.api']，否则页面还在用旧后端。只推配置地址
+             * 时不能重载 —— 用户正在设置页上操作，重载等于把他踢回首页。
+             *
+             * 重载必须等 JS 执行完（evaluateJavascript 是异步入队的，
+             * 立刻 reload 会被导航抢掉），否则 pending 没写进去，
+             * 重载后设置页仍是空的，表现和没修一样。
+             */
+            String js = "(window.__meowConnPush?window.__meowConnPush(" + q(u) + ","
+                    + q(c) + "," + q(importMode) + "):0)";
+            boolean apiChanged = !u.isEmpty() && !u.equals(oldApi);
+            if (activity instanceof MainActivity) {
+                MainActivity ma = (MainActivity) activity;
+                if (apiChanged) {
+                    ma.evalJsThen(js, () -> ma.runOnUiThread(ma::reloadWithSavedBackend));
+                } else {
+                    ma.evalJsForPower(js);
+                }
+            }
         });
         return ok ? PushServer.pushUrl() : "";
     }

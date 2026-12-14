@@ -623,6 +623,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 执行 JS 并在其真正执行完后回调（主线程）。
+     *
+     * <p>为什么需要回调：`evaluateJavascript` 是异步入队的，紧接着 `reload()`
+     * 会让导航抢掉这次执行（同类坑见 applyApiBase 的注释）。扫码推送回填
+     * 前端后要重载页面时，必须等 JS 落地 —— 否则 pending 键没写进去，
+     * 重载后设置页仍是空的，表现和"没修"一样。
+     */
+    void evalJsThen(String js, Runnable after) {
+        runOnUiThread(() -> {
+            WebView w = web;
+            if (w == null) {
+                if (after != null) after.run();
+                return;
+            }
+            try {
+                w.evaluateJavascript(js, v -> {
+                    if (after != null) after.run();
+                });
+            } catch (Throwable t) {
+                if (after != null) after.run();
+            }
+        });
+    }
+
     private static String jsonStr(String s) {
         return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
@@ -2362,6 +2387,18 @@ public class MainActivity extends Activity {
                 }
             }
             return 0;
+        }
+
+        /**
+         * 手机页增删直播源成功 → 前端刷新列表。
+         *
+         * <p>发的是事件而不是直接调页面函数：LiveView 可能没挂载（用户在别的
+         * 页面），事件由 main.ts 的 __meowLivesChanged 派发，页面挂载时自己
+         * 拉一次、已挂载时监听刷新 —— 两条路都不依赖"页面正好开着"。
+         */
+        @Override
+        public void notifyLivesChanged() {
+            evalJsForPower("window.__meowLivesChanged&&window.__meowLivesChanged()");
         }
 
         /** 调 `window.__meowXxxApply(json)`，返回写入项数。 */
