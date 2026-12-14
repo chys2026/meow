@@ -55,8 +55,12 @@ jobs:
           cmake --build build-mac -j "$(sysctl -n hw.ncpu)"
           echo "== 产物 =="
           find build-mac -maxdepth 2 -name 'libunicorn*' -print
-          echo "== 是否残留可执行映射（应只在 tci，不应有 tcg 代码缓存） =="
-          grep -c "CONFIG_TCG_INTERPRETER" build-mac/config-host.mak build-mac/config-host.h || true
+          echo "== 后端判定（CONFIG_TCG_INTERPRETER=y 才算真无 JIT） =="
+          MAK="$(find build-mac -name 'config-host.mak' -print -quit)"
+          echo "mak=$MAK"
+          grep -E 'CONFIG_TCG_INTERPRETER|CONFIG_TCG=|CONFIG_TCI' "$MAK" || true
+          echo "TB 入口符号（解释器执行入口）："
+          nm -g build-mac/libunicorn.a 2>/dev/null | grep -c ' _tcg_qemu_tb_exec' || true
 
       - name: 冒烟：无 JIT 执行一条 ARM64 指令
         run: |
@@ -78,13 +82,13 @@ jobs:
                   printf("SMOKE_FAIL uc_mem_map\n");
                   return 2;
               }
-              /* movz x0, #42 ; ret */
-              uint32_t code[2] = { 0xD2800540u, 0xD65F03C0u };
+              /* movz x0, #42 —— 只跑这 1 条（不用 ret，X30=0 会跳到未映射地址） */
+              uint32_t code[1] = { 0xD2800540u };
               if (uc_mem_write(uc, addr, code, sizeof code) != UC_ERR_OK) {
                   printf("SMOKE_FAIL uc_mem_write\n");
                   return 3;
               }
-              uc_err err = uc_emu_start(uc, addr, addr + sizeof code, 0, 0);
+              uc_err err = uc_emu_start(uc, addr, addr + sizeof code, 0, 1);
               if (err != UC_ERR_OK) {
                   printf("SMOKE_FAIL uc_emu_start: %s\n", uc_strerror(err));
                   return 4;
