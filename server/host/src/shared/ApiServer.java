@@ -555,7 +555,29 @@ public class ApiServer {
      * <p><b>必须定义在所有用它的线程工厂之前</b>：静态字段按文件顺序初始化，
      * 放到后面拿到的是 0（`Thread` 会当成"用默认栈"），静默失效。
      */
-    private static final long SEARCH_STACK_BYTES = 512L * 1024L;
+    private static final long SEARCH_STACK_BYTES = searchStackBytes();
+
+    /**
+     * 搜索线程栈大小（字节）：默认 512KB，可用 {@code -Dmeow.stackKB=N} 覆盖。
+     *
+     * <p>为什么要能配（2026-12-14 真机「一搜索就闪退」）：512KB 是给 32 位 Android
+     * 省地址空间定的预算，所以这些线程**显式**请求 512KB，把 {@code -Xss} 顶掉。
+     * 但 iOS 端内跑的是 Zero 解释器（{@code -Xint}），它的栈帧比 HotSpot 模板解释器/
+     * JIT 大得多，dex2jar 出来的混淆代码（Guard 载荷）调用链又深 —— 512KB 上
+     * 一旦踩到栈保护页，进程是被**原生 SIGSEGV 直接带走**的：没有 StackOverflowError、
+     * 没有 hs_err、没有 Java 栈，jvm.log 只会原地截断。iOS 宿主因此用
+     * {@code -Dmeow.stackKB=8192} 放到 8MB（64 位虚拟地址不要钱）。
+     */
+    static long searchStackBytes() {
+        int kb = 512;
+        try {
+            kb = Integer.parseInt(System.getProperty("meow.stackKB", "512").trim());
+        } catch (Throwable ignored) {
+        }
+        if (kb < 128) kb = 128;
+        if (kb > 65536) kb = 65536;
+        return kb * 1024L;
+    }
 
     /**
      * 单源超时控制用的**共享**池。
@@ -2533,6 +2555,23 @@ public class ApiServer {
                 handleJvmLog(ex);
                 return;
             }
+            /*
+             * 搜索面包屑（2026-12-14「一搜索就闪退」）：进程被原生信号/系统直接
+             * 收走时 jvm.log 只会截断，唯一剩下的证据是 fsync 到盘上的最后几行。
+             * 这个端点让排障不用再从「文件」App 手动取文件。
+             */
+            if ("/api/debug/trace".equals(path)) {
+                String text = core.SearchTrace.tail(262144);
+                sendJson(ex, 200, new JSONObject()
+                        .put("ok", true)
+                        .put("text", text)
+                        .put("verbose", core.SearchTrace.verbose())
+                        .put("stackKB", SEARCH_STACK_BYTES / 1024L)
+                        .put("xss", System.getProperty("java.vm.name", "") + " "
+                                + System.getProperty("meow.stackKB", "512"))
+                        .toString());
+                return;
+            }
             if ("/api/logs".equals(path)) {
                 routes.LogRoutes.handle(ex);
                 return;
@@ -3822,8 +3861,20 @@ public class ApiServer {
      */
     private static String call(String site, String action, String body) throws Exception {
         core.SiteCtx.set(site, packOf(site));
+        /*
+         * 面包屑（2026-12-14「一搜索就闪退」）：进程被原生信号/系统收走时
+         * jvm.log 只会截断，这里是唯一能证明「最后跑到哪个站点哪一步」的证据。
+         * 默认只在进入/异常两处写盘，{@code -Dmeow.trace=2} 时连正常返回也写。
+         */
+        core.SearchTrace.mark("call " + site + "." + action);
         try {
-            return callInner(site, action, body);
+            String out = callInner(site, action, body);
+            if (core.SearchTrace.verbose()) core.SearchTrace.mark("call-ok " + site + "." + action);
+            return out;
+        } catch (Throwable t) {
+            core.SearchTrace.mark("call-throw " + site + "." + action + " " + t);
+            if (t instanceof Exception) throw (Exception) t;
+            throw (Error) t;
         } finally {
             core.SiteCtx.clear();
         }
@@ -9340,6 +9391,15 @@ public class ApiServer {
                                 return "";
                             } catch (Throwable t) {
                                 inner.cancel(true);
+                                /*
+                                 * 之前这里是纯静默 return "" —— 源里抛 Error
+                                 * （StackOverflowError / NoClassDefFoundError / d2j 的
+                                 * VerifyError）时，日志里一个字都没有，看起来就像
+                                 * "这个源没结果"。排「一搜索就闪退」时正是被这条蒙住：
+                                 * Error 被吞掉的同时还可能把进程带走，两件事分不开。
+                                 */
+                                System.err.println("[search] site " + s + " threw "
+                                        + t.getClass().getName() + ": " + t.getMessage());
                                 // 非超时的异常不算"慢源"：清零计时器，让源站恢复时能回来
                                 routes.HealthRoutes.recordTimeout(s, false);
                                 if (task != null && !task.traceId.isEmpty()) {
@@ -9350,6 +9410,8 @@ public class ApiServer {
                                 return "";
                             }
                         } catch (Throwable t) {
+                            System.err.println("[search] site " + s + " outer threw "
+                                    + t.getClass().getName() + ": " + t.getMessage());
                             return "";
                         } finally {
                             long cost = System.currentTimeMillis() - t0;

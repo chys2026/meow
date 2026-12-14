@@ -433,7 +433,19 @@ static jstring meowNativeGuardDecrypt(JNIEnv *env, jclass cls, jstring jso, jstr
                 @"-Xint",
                 @"-Xms64m",
                 @"-Xmx512m",
-                @"-Xss2m",
+                @"-Xss4m",
+                /*
+                 * 搜索/单源线程的栈（ApiServer.SEARCH_STACK_BYTES）。
+                 *
+                 * 默认 512KB 是给 32 位 Android 省地址空间的预算，这些线程用
+                 * `new Thread(..., 512KB)` **显式**请求，把 -Xss 顶掉了。
+                 * 但端内是 Zero 解释器：栈帧比 HotSpot 大得多，Guard 载荷
+                 * （dex2jar 出来的混淆代码）调用链又深 —— 512KB 一旦踩到栈保护页，
+                 * 进程是被原生 SIGSEGV 直接带走的（没有 StackOverflowError、
+                 * 没有 hs_err、jvm.log 原地截断），这就是"一搜索就闪退"的形态。
+                 * 64 位虚拟地址不要钱，放到 8MB。
+                 */
+                @"-Dmeow.stackKB=8192",
                 @"-XX:+UseSerialGC",
                 @"-XX:CompressedClassSpaceSize=128m",
                 /*
