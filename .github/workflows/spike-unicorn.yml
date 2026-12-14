@@ -96,8 +96,11 @@ jobs:
               return x0 == 42 ? 0 : 5;
           }
           EOF
-          cc -O2 /tmp/uc_smoke.c -I "$UC_SRC/include" -L build-mac -lunicorn -o /tmp/uc_smoke
-          /tmp/uc_smoke && echo "SMOKE_OK: 解释模式能执行 ARM64 指令"
+          LIB="$(find build-mac -name 'libunicorn.a' -print -quit || true)"
+          if [ -z "$LIB" ]; then LIB="$(find build-mac -name 'libunicorn*.dylib' -print -quit)"; fi
+          echo "link against: $LIB"
+          cc -O2 /tmp/uc_smoke.c -I "$UC_SRC/include" "$LIB" -o /tmp/uc_smoke -lpthread -lm
+          DYLD_LIBRARY_PATH="$PWD/build-mac" /tmp/uc_smoke && echo "SMOKE_OK: 解释模式能执行 ARM64 指令"
 
       - name: 交叉编 iOS arm64 静态库
         continue-on-error: true
