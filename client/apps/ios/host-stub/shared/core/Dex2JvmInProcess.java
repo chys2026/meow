@@ -47,11 +47,11 @@ public final class Dex2JvmInProcess {
             byte[] bytes = Files.readAllBytes(src.toPath());
             try {
                 translate(bytes, out.toPath());
-                return null;
+                return patch(out);
             } catch (IOException e) {
                 if (e.getMessage() != null && e.getMessage().contains("zipfs")) {
                     translateToDir(bytes, out.toPath());
-                    return null;
+                    return patch(out);
                 }
                 throw e;
             }
@@ -59,6 +59,23 @@ public final class Dex2JvmInProcess {
             String msg = t.getMessage();
             return t.getClass().getSimpleName() + (msg == null ? "" : ": " + msg);
         }
+    }
+
+    /**
+     * 补 d2j 的 {@code new Object} 缺陷（见 {@link DexJvmFix}）。
+     *
+     * <p>这一步以前只在 PC 路径跑，端内产物是原样的 —— 于是 {@code merge/l/h.d}
+     * 里"new Object + putfield 写 19 个字段"的越界写一直存在，Zero 下踩坏堆、
+     * 搜索时 {@code resolve_invokevirtual} 崩。修补失败不影响转换结果。
+     */
+    private static String patch(File out) {
+        try {
+            DexJvmFix.Result r = DexJvmFix.patchJar(out);
+            System.out.println("[dex2jvm] 修补 new Object：" + (r == null ? "jar 不可读写，保持原样" : r.toString()));
+        } catch (Throwable t) {
+            System.out.println("[dex2jvm] 修补 new Object 异常：" + t);
+        }
+        return null;
     }
 
     private static void translate(byte[] dex, Path out) throws IOException {

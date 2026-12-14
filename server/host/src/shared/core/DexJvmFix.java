@@ -5,6 +5,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -55,6 +56,12 @@ import java.util.zip.ZipOutputStream;
  * {@code invokevirtual/invokeinterface}（owner 就是真实类）。用 ASM 的数据流
  * 给每个 {@code new Object} 打标记，顺着栈/局部变量传播，第一次被当接收者调用时
  * 就记下真实类。
+ *
+ * <p>只看 invoke 不够：iOS 端（2026-12-14）崩的那批是 {@code merge/l/h.d} 这种
+ * 「{@code new Object} 之后直接 {@code putfield} 写自己的字段、一个 invoke 都没有」，
+ * 所以 {@code putfield/getfield/putstatic} 的 owner 与 {@code checkcast} 的目标类型
+ * 也当成真实类的来源。越界 {@code putfield} 正是把堆踩坏、进而在 Zero 上
+ * {@code LinkResolver::resolve_invokevirtual} 崩掉的根因。
  *
  * <p><b>为什么是"改字节"而不是 ASM 重写 class</b>：实测 ASM 的 ClassNode 往返
  * 会改掉 StackMapTable 的形态（d2j 产物本来就靠 {@code -XX:-BytecodeVerificationRemote}
@@ -116,7 +123,9 @@ public final class DexJvmFix {
             }
             if (changed.isEmpty()) return result;
 
-            Path tmp = Files.createTempFile(jar.getParentFile().toPath(), jar.getName() + ".", ".fix");
+            // 相对路径（"x.jar"）时 getParentFile() 是 null，用绝对路径取父目录
+            Path tmp = Files.createTempFile(jar.getAbsoluteFile().toPath().getParent(),
+                    jar.getName() + ".", ".fix");
             try {
                 writeAll(entries, tmp.toFile());
                 try {
@@ -284,9 +293,36 @@ public final class DexJvmFix {
         @Override
         public BasicValue unaryOperation(AbstractInsnNode insn, BasicValue value)
                 throws org.objectweb.asm.tree.analysis.AnalyzerException {
+            /*
+             * 只当接收者调用不足以覆盖全部点位：iOS 崩溃那批（merge/l/h.d 等）是
+             * 「先 new Object，紧接着 getstatic + putfield 写自己的字段」，一次
+             * invoke 都没有。字段访问的 owner 同样是真实类，一样能反推。
+             */
+            if (value instanceof Uninit) {
+                if (insn.getOpcode() == Opcodes.GETFIELD || insn.getOpcode() == Opcodes.PUTSTATIC) {
+                    FieldInsnNode fi = (FieldInsnNode) insn;
+                    if (!"java/lang/Object".equals(fi.owner)) {
+                        out.put(((Uninit) value).offset, fi.owner);
+                    }
+                } else if (insn.getOpcode() == Opcodes.CHECKCAST) {
+                    out.put(((Uninit) value).offset, ((TypeInsnNode) insn).desc);
+                }
+            }
             BasicValue r = super.unaryOperation(insn, value);
             if (value instanceof Uninit && r == value) return BasicValue.REFERENCE_VALUE;
             return r;
+        }
+
+        @Override
+        public BasicValue binaryOperation(AbstractInsnNode insn, BasicValue value1, BasicValue value2)
+                throws org.objectweb.asm.tree.analysis.AnalyzerException {
+            if (insn.getOpcode() == Opcodes.PUTFIELD && value1 instanceof Uninit) {
+                FieldInsnNode fi = (FieldInsnNode) insn;
+                if (!"java/lang/Object".equals(fi.owner)) {
+                    out.put(((Uninit) value1).offset, fi.owner);
+                }
+            }
+            return super.binaryOperation(insn, value1, value2);
         }
 
         @Override
