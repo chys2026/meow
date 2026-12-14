@@ -18679,7 +18679,7 @@ public class ApiServer {
      */
     private static void runDeferredConversion() {
         String base = importJobConfigBase == null ? "" : importJobConfigBase;
-        importJobPhase = "转换源 jar（后台，1~2 分钟）";
+        importJobPhase = "解密并转换源 jar（约 1 分钟）";
         importJarPending = true;
         long t0 = System.currentTimeMillis();
         try {
@@ -18691,7 +18691,12 @@ public class ApiServer {
                 if (!core.DataPaths.write("config.sites.json", cfg.toString())) {
                     throw new java.io.IOException("cannot write config.sites.json");
                 }
-                core.Jars.reload();
+                /*
+                 * awaitGuard=true：导入是用户在等结果的后台任务（进度条在转），
+                 * iOS 端这一等就把加密源的 dex→class 转换（实测 60s）一起做掉，
+                 * 导入完成时源直接可用 —— 与 JVM 端一次到位对齐。
+                 */
+                core.Jars.reload(true);
                 rebuildSites();
             }
             d2j.put("ms", System.currentTimeMillis() - t0);
@@ -21334,6 +21339,11 @@ public class ApiServer {
             /*
              * 导入换了 jar 地址要立刻重新挂载：否则用户看到的是
              * "导入成功、站还在，但跑的还是旧实现（或直接 ClassNotFound）"。
+             *
+             * 这里**不等**加密源转换：本方法既被导入第一步（写配置）调用，
+             * 也被删包/回滚等轻量操作调用，插着 60 秒的 dex→class 会让人以为卡死。
+             * 该等的地方是导入任务的第二阶段（runDeferredConversion），那里的
+             * reload(true) 会把这一步起的后台转换一起收尾。
              */
             core.Jars.reload();
             core.Jars.pinProxyPort(port);

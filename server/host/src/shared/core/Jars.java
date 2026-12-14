@@ -372,24 +372,42 @@ public final class Jars {
         }
     }
 
+    /**
+     * 本次 reload 要不要**等**加密源的 dex→class 转换完成。
+     *
+     * <p>iOS 上转换实测 60 秒（Zero 解释执行），启动路径绝对不能等（卡开屏）；
+     * 用户主动导入/读取时反过来必须等 —— 否则就成了"点了读取，源还是不可用，
+     * 得等几十秒再点一次"，跟 JVM 端一次到位的体验不一致。
+     */
+    private static final ThreadLocal<Boolean> AWAIT_GUARD = new ThreadLocal<>();
+
     public static synchronized void reload() {
+        reload(false);
+    }
+
+    public static synchronized void reload(boolean awaitGuard) {
         if (!isJvm()) return;   // Android 走 LocalSpiderHost 的 DexClassLoader，别插手
-        closeAll();
-        /*
-         * 代次自增：ApiServer 的「类名是否存在」缓存靠它失效。
-         *
-         * 为什么要缓存：未命中的 Class.forName 会逐个 jar 扫一遍 zip 目录 ——
-         * 桌面 JIT 下几毫秒，iOS 的 Zero 解释执行下一次几十到几百毫秒。
-         * /api/health 与 /api/sites 对每个站点都问一次，59 个站 × 每次几十次
-         * 未命中，能把整个网关拖成"像挂了"（2026-11-24 真机现象：
-         * 导入后首页请求超时，服务端日志只有 [req] 没有下文）。
-         */
-        GENERATION.incrementAndGet();
-        synchronized (Jars.class) {
-            STATUS.clear();
+        AWAIT_GUARD.set(awaitGuard);
+        try {
+            closeAll();
+            /*
+             * 代次自增：ApiServer 的「类名是否存在」缓存靠它失效。
+             *
+             * 为什么要缓存：未命中的 Class.forName 会逐个 jar 扫一遍 zip 目录 ——
+             * 桌面 JIT 下几毫秒，iOS 的 Zero 解释执行下一次几十到几百毫秒。
+             * /api/health 与 /api/sites 对每个站点都问一次，59 个站 × 每次几十次
+             * 未命中，能把整个网关拖成"像挂了"（2026-11-24 真机现象：
+             * 导入后首页请求超时，服务端日志只有 [req] 没有下文）。
+             */
+            GENERATION.incrementAndGet();
+            synchronized (Jars.class) {
+                STATUS.clear();
+            }
+            mountAllPacks();
+            installHook();
+        } finally {
+            AWAIT_GUARD.remove();
         }
-        mountAllPacks();
-        installHook();
     }
 
     // ---------------------------------------------------------------- 多包挂载
@@ -852,7 +870,8 @@ public final class Jars {
          */
         if (Transcode.isIos()) {
             try {
-                return core.GuardLocal.materialize(f);
+                boolean await = Boolean.TRUE.equals(AWAIT_GUARD.get());
+                return core.GuardLocal.materialize(f, await ? core.GuardLocal.WAIT_MS : 0L);
             } catch (Throwable t) {
                 LogBuffer.warn("jar", "端内 Guard 解密调用失败：" + t);
                 return null;

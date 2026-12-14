@@ -11,8 +11,11 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.WeakHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -51,8 +54,11 @@ public final class GuardLocal {
      */
     private static final int VERSION = 2;
 
-    /** 正在后台转换的壳（按 md5），保证同一个壳只跑一份。 */
-    private static final Set<String> RUNNING = Collections.synchronizedSet(new HashSet<String>());
+    /** 正在转换的壳（按 md5）→ 完成门闩，保证同一个壳只跑一份。 */
+    private static final Map<String, CountDownLatch> RUNNING = new ConcurrentHashMap<>();
+
+    /** 首次转换实测 60.6s；用户主动读取时给它 5 倍余量。 */
+    public static final long WAIT_MS = 300000L;
 
     /** 已经做过 InitOrigin seed 的载荷 loader；重复 seed 会重复启动壳的线程池。 */
     private static final Set<ClassLoader> SEEDED =
@@ -73,17 +79,25 @@ public final class GuardLocal {
     /**
      * 壳 jar → 明文 class jar。
      *
-     * <p><b>为什么要分两段</b>：这条路径挂在 {@code Jars.mount()} 上，是**启动/重载的
-     * 同步路径**。其中"跑 Unicorn 解壳"只要 4 秒左右（实测 aiwex 3.8~4.2s），可以同步；
-     * 但"dex→class"是端内 dex2jar，Zero 是 {@code -Xint} 解释执行，翻 1000+ 个类是
-     * **分钟级** —— 放在这里同步跑就直接卡死在开屏页（2026-12-14 真机复现过一次）。
+     * <p><b>为什么要分两段</b>：这条路径挂在 {@code Jars.mount()} 上。其中"跑 Unicorn
+     * 解壳"实测 3.8~4.2 秒，可以同步；但"dex→class"是端内 dex2jar，Zero 是
+     * {@code -Xint} 解释执行，翻 1200 多个类实测 **60.6 秒** —— 挂在启动路径上同步跑，
+     * 开屏就会卡死（2026-12-14 真机复现过一次）。
      *
-     * <p>所以：解密同步做并落 payload 缓存，转换丢到后台线程，本次调用先返回 null
-     * （该源本次不可用），转换完成后写 {@code local-v*-<md5>.jar}，下次读取/重启即生效。
+     * <p>所以解壳同步做并落 payload 缓存，转换交给后台单实例任务：
+     * <ul>
+     *   <li>{@code waitMs <= 0}（启动/挂载）：立刻返回 null，转换在后台跑；</li>
+     *   <li>{@code waitMs > 0}（用户主动读取/导入）：等到转换完成再返回，
+     *       调用方一次点击就拿到可用 jar —— 与 JVM 端"导入完即生效"一致。</li>
+     * </ul>
      *
-     * @return 可直接挂载的 class jar；本次拿不到就返回 null（调用方按"解密失败"处理）
+     * @return 可直接挂载的 class jar；拿不到返回 null
      */
     public static File materialize(File shellJar) {
+        return materialize(shellJar, 0L);
+    }
+
+    public static File materialize(File shellJar, long waitMs) {
         if (shellJar == null || !shellJar.isFile()) return null;
         File dir = guardDir();
         String md5 = md5(shellJar);
@@ -102,41 +116,69 @@ public final class GuardLocal {
             LogBuffer.info("jar", "端内 Guard 复用已解出的明文包 " + payload.getName());
         }
 
-        /*
-         * 后台转换：同一个壳只跑一份，跑完写缓存。失败也清 cache 标记，下次读取可重试。
-         */
-        synchronized (RUNNING) {
-            if (RUNNING.contains(md5)) {
-                LogBuffer.info("jar", "端内 Guard：dex→class 正在后台转换（" + md5.substring(0, 8) + "），稍后重新读取即可");
-                return null;
-            }
-            RUNNING.add(md5);
+        CountDownLatch latch = ensureRunning(md5, payload, hit);
+        if (waitMs <= 0) {
+            LogBuffer.info("jar", "端内 Guard：明文包已就绪，dex→class 转后台（Zero 解释执行下约 60 秒）");
+            return null;
         }
-        LogBuffer.info("jar", "端内 Guard：明文包已就绪，dex→class 转后台（Zero 解释执行下需数十秒到数分钟）");
-        Thread worker = new Thread(() -> {
+
+        // 用户主动触发的路径：等转换完，期间每 15s 打一条进度（UI 侧是 loading 遮罩）
+        long t0 = System.currentTimeMillis();
+        long deadline = t0 + waitMs;
+        long nextTip = t0 + 15000L;
+        boolean done = false;
+        while (true) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
             try {
-                build(payload, hit);
-            } catch (Throwable t) {
-                LogBuffer.warn("jar", "端内 Guard 后台转换异常：" + t.getClass().getSimpleName());
-            } finally {
-                synchronized (RUNNING) {
-                    RUNNING.remove(md5);
-                }
+                done = latch.await(Math.min(left, 1000L), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
             }
-        }, "guard-build-" + md5.substring(0, 6));
-        worker.setDaemon(true);
-        worker.start();
+            if (done) break;
+            long now = System.currentTimeMillis();
+            if (now >= nextTip) {
+                nextTip = now + 15000L;
+                LogBuffer.info("jar", "端内 Guard：dex→class 转换中…已 "
+                        + ((now - t0) / 1000) + "s（首次约 60s）");
+            }
+        }
+        if (hit.isFile() && hit.length() > 0) {
+            LogBuffer.info("jar", "端内 Guard 转换完成 → " + hit.getName() + "（" + hit.length()
+                    + "B，等待 " + ((System.currentTimeMillis() - t0) / 1000) + "s）");
+            return hit;
+        }
+        if (!done) LogBuffer.warn("jar", "端内 Guard：等待转换超时（" + (waitMs / 1000) + "s），本次跳过该源");
         return null;
     }
 
-    /** 这个壳是否有后台转换在跑（调用方据此区分"转换中"与"真失败"）。 */
+    /** 这个壳是否有转换任务在跑（调用方据此区分"转换中"与"真失败"）。 */
     public static boolean pending(File shellJar) {
         if (shellJar == null) return false;
         String md5 = md5(shellJar);
         if (md5.isEmpty()) return false;
-        synchronized (RUNNING) {
-            return RUNNING.contains(md5);
-        }
+        return RUNNING.containsKey(md5);
+    }
+
+    /** 保证同一个壳只有一份转换任务，返回它的完成门闩。 */
+    private static CountDownLatch ensureRunning(String md5, File payload, File hit) {
+        CountDownLatch fresh = new CountDownLatch(1);
+        CountDownLatch existing = RUNNING.putIfAbsent(md5, fresh);
+        if (existing != null) return existing;
+        Thread worker = new Thread(() -> {
+            try {
+                build(payload, hit);
+            } catch (Throwable t) {
+                LogBuffer.warn("jar", "端内 Guard 转换任务异常：" + t.getClass().getSimpleName());
+            } finally {
+                RUNNING.remove(md5);
+                fresh.countDown();
+            }
+        }, "guard-build-" + md5.substring(0, 6));
+        worker.setDaemon(true);
+        worker.start();
+        return fresh;
     }
 
     /**
