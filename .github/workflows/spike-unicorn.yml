@@ -61,7 +61,8 @@ jobs:
       - name: 冒烟：无 JIT 执行一条 ARM64 指令
         run: |
           set -euo pipefail
-          cat > smoke.c <<'EOF'
+          # 仓库根已有一个 smoke/ 目录，产物必须放到仓库外，否则 ld 报 EISDIR
+          cat > /tmp/uc_smoke.c <<'EOF'
           #include <stdio.h>
           #include <stdint.h>
           #include <unicorn/unicorn.h>
@@ -95,8 +96,8 @@ jobs:
               return x0 == 42 ? 0 : 5;
           }
           EOF
-          cc -O2 smoke.c -I "$UC_SRC/include" -L build-mac -lunicorn -o smoke
-          ./smoke && echo "SMOKE_OK: 解释模式能执行 ARM64 指令"
+          cc -O2 /tmp/uc_smoke.c -I "$UC_SRC/include" -L build-mac -lunicorn -o /tmp/uc_smoke
+          /tmp/uc_smoke && echo "SMOKE_OK: 解释模式能执行 ARM64 指令"
 
       - name: 交叉编 iOS arm64 静态库
         continue-on-error: true
