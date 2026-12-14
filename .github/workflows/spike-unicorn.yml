@@ -124,8 +124,37 @@ jobs:
           echo "== 产物 =="
           find build-ios -maxdepth 2 -name 'libunicorn*' -print | tee out.txt
           while read -r f; do file "$f" || true; lipo -info "$f" || true; done < out.txt
+          echo "== iOS 侧后端判定（必须 CONFIG_TCG_INTERPRETER=y） =="
+          IOSMAK="$(find build-ios -name 'config-host.mak' -print -quit)"
+          grep -E 'CONFIG_TCG_INTERPRETER|CONFIG_TCG=' "$IOSMAK" || true
           echo "== 关键符号 =="
-          nm -gU "$(head -1 out.txt)" 2>/dev/null | grep -E ' _uc_(open|emu_start|mem_map|mem_write|reg_read)$' || true
+          nm -g build-ios/libunicorn.a 2>/dev/null | grep -E ' _uc_(open|emu_start|mem_map|mem_write|reg_read)$' || true
+          echo "== JIT 相关 API 引用（应为空：无 MAP_JIT / 写保护切换） =="
+          nm -u build-ios/libunicorn.a 2>/dev/null | grep -Ei 'jit|icache' || echo "(none)"
+          grep -rn "MAP_JIT\|pthread_jit_write_protect" "$UC_SRC/qemu/tcg" "$UC_SRC/uc.c" 2>/dev/null || echo "(source: none)"
+
+      - name: 静态链接闭包（iOS 可执行体能否链上）
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cat > /tmp/uc_link.c <<'EOF'
+          #include <unicorn/unicorn.h>
+          int probe(void) {
+              uc_engine *uc = 0;
+              if (uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) != UC_ERR_OK) return -1;
+              uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL);
+              uc_close(uc);
+              return 0;
+          }
+          int main(void) { return probe(); }
+          EOF
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=13.0 -O2 \
+            -I "$UC_SRC/include" -c /tmp/uc_link.c -o /tmp/uc_link.o
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=13.0 \
+            /tmp/uc_link.o build-ios/libunicorn.a -o /tmp/uc_link -lpthread -lm
+          file /tmp/uc_link
+          otool -L /tmp/uc_link | sed -n '1,10p'
+          echo "LINK_OK: iOS arm64 可执行体能静态链上 libunicorn.a"
 
       - name: 汇总
         if: always()
