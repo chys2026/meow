@@ -116,7 +116,8 @@ describe('多仓：探测提示只报站数，不重复解释换源包', () => {
     expect(server).toContain('o.put("hintDetail"')
     expect(server).toContain('"按现在的源包，这个仓 0 站能用"')
     expect(server).toContain('"按现在的源包只有 " + usable + " 站能用"')
-    expect(server).toContain('"整仓 " + script + " 站都要先装「Node 运行时」组件"')
+    // 2026-12-13：缺组件不再是"整仓 X 站"硬编码，统一走 gaps 列表（Node / Python 可同时缺）
+    expect(server).toContain('"整仓站点都要先装组件：" + gap')
     // 2026-12-10 用户口径：行内提示只报站数，"切过去会换源包"重复且多余
     expect(server, '行内提示不要再说换源包').not.toContain('切过去会换源包')
     expect(server, '不要再出现"跑不了"的旧口径').not.toContain('该壳只带 ARM 原生库')
@@ -267,5 +268,68 @@ describe('Guard 适配器：ext 必须一路传到 init', () => {
     ]) {
       expect(existsSync(join(REPO, rel)), `缺桩：${rel}`).toBe(true)
     }
+  })
+})
+
+/**
+ * 2026-12-13 iOS 真机三连（用户报障原文）：
+ *   ① 多仓里「Park源」显示"这个仓的站点现在一个都加载不了"，实际是统计没算 park:；
+ *   ② 切到 Park 源后真跑不了 —— `park:` 被送进 pyrt（只跑 .py、只转发 .js）；
+ *   ③ 设置页在 0 个 .py 站时把 CPython 的「按需未启动」显示成红字「不可用」。
+ */
+describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () => {
+  const server = readRepo('server/host/src/shared/ApiServer.java')
+  const jars = readRepo('server/host/src/shared/core/Jars.java')
+  const panel = read('src/components/common/RuntimeDepsPanel.vue')
+  const node = readRepo('client/apps/ios/Meow/NodeBridge.swift')
+  const supervisor = readRepo('client/apps/ios/Meow/RuntimeSupervisor.swift')
+
+  it('park: / hgx: 站进统计桶，不再"四个桶全 0 → 一个都加载不了"', () => {
+    expect(server).toContain('apiLow.startsWith("park:")')
+    expect(server).toContain('apiLow.startsWith("hgx:")')
+    expect(server).toContain('int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0;')
+    expect(server).toContain('int engineUsable = engineUp ? park + hgx : 0;')
+    expect(server).toContain('o.put("nodeEngine", (park + hgx) > 0')
+  })
+
+  it('Node 引擎判定不认 pyrt（否则整仓 park 站会被判成能用）', () => {
+    expect(server).toContain('private static boolean nodeEngineUsable()')
+    expect(server).toContain('return runtimeHealth(js) && !runtimeSupportsPy();')
+  })
+
+  it('park:/hgx: 路由先 drpy 再 jsRuntime（pyrt 跑不了 Node 引擎）', () => {
+    const parkRoute = server.slice(server.indexOf('String parkBase = ""'))
+    expect(parkRoute, 'park 必须先看 drpyRuntimeAddr').toContain('if (parkBase.isEmpty()) parkBase = drpyRuntimeAddr();')
+    expect(server).toContain('if (hgxBase.isEmpty()) hgxBase = drpyRuntimeAddr();')
+  })
+
+  it('iOS 壳把 drpy 地址写进 parkRuntimeAddr/hgxRuntimeAddr', () => {
+    expect(node).toContain('static func writeEngineRuntimes(url: String)')
+    expect(node).toContain('for key in ["parkRuntimeAddr", "hgxRuntimeAddr"]')
+    expect(node).toContain('writeEngineRuntimes(url: "http://127.0.0.1:\\(drpyPort)")')
+    expect(supervisor).toContain('NodeBridge.writeEngineRuntimes(')
+  })
+
+  it('CPython 按需未启动（disabled）不再显示成「不可用」', () => {
+    expect(panel).toContain("if (iosPyState.value === 'disabled' || iosPyState.value === 'pending') return 'idle'")
+    expect(panel).toContain("'未启动（当前配置无 .py 站）'")
+  })
+
+  it('加密源包在无解密能力的端上直说「本端不支持」，不再劝用户重导', () => {
+    expect(jars).toContain('public static boolean guardSupported()')
+    expect(jars).toContain('return !Transcode.isIos();')
+    expect(jars).toContain('"本端不支持加密源包"')
+    expect(server).toContain('if (core.Jars.guardSupported()) caps.put("guard");')
+  })
+
+  it('多仓缓存带运行时指纹，运行时变了不再冒充现状', () => {
+    expect(server).toContain('private static String depotRuntimeFingerprint()')
+    expect(server).toContain('.put("rtfp", depotRuntimeFingerprint())')
+    expect(server).toContain('boolean runtimeChanged = c.has("rtfp")')
+  })
+
+  it('/api/health 的 pyRuntimeAddr 跟实际路由一致（不再与 /api/policy 打架）', () => {
+    expect(server).toContain('if (pyAddr.isEmpty() && "running".equals(pyState))')
+    expect(server).toContain('o.put("pyRuntimeState", pyState);')
   })
 })

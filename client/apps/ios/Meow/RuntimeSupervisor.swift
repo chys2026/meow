@@ -146,6 +146,14 @@ final class RuntimeSupervisor {
         } else if drpy == .up || drpy == .busy {
             NodeBridge.writeJsRuntime(url: "http://127.0.0.1:\(NodeBridge.drpyPort)")
         }
+        /*
+         * park:/hgx: 引擎指针：只跟 drpy 走（pyrt 转发 .js，但没有 Node 引擎）。
+         * 与上面两个分支并列而不是二选一 —— jsRuntime 可能指向 pyrt，而
+         * parkRuntimeAddr 必须指向 drpy，两个键同时存在才是对的。
+         */
+        if drpy == .up || drpy == .busy {
+            NodeBridge.writeEngineRuntimes(url: "http://127.0.0.1:\(NodeBridge.drpyPort)")
+        }
 
         let line = "[rt] jvm=\(jvm.rawValue) py=\(py.rawValue) drpy=\(drpy.rawValue) danmu=\(danmu.rawValue)"
         if line != lastLine {

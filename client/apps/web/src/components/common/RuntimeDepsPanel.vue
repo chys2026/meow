@@ -70,6 +70,14 @@ const iosPyState = computed(() => iosInfo.value?.py?.state || '')
 const iosPy = computed(() => {
   if (iosPyState.value === 'running') return 'yes'
   if (iosPyState.value === 'failed' || iosPyState.value === 'unavailable') return 'no'
+  /*
+   * 按需未启动 / 等前台：**既不是可用也不是不可用**（2026-12-13 用户报障）。
+   * 壳在「配置里没有 .py 站点」时写 state=disabled（省 30–50MB，见
+   * PythonRuntime.startIfPossible），以前这里落到 caps 兜底：caps 取决于
+   * 探测那一刻 jsRuntime 指向谁（指向 drpy 就报 py:false），于是 0 个 py 站
+   * 的配置在设置页显示成红字「不可用」，用户以为坏了、去"装 Python"（装不了）。
+   */
+  if (iosPyState.value === 'disabled' || iosPyState.value === 'pending') return 'idle'
   // 没有 pyRuntime 记录时退回宿主 caps（首次调用 .py 后才有）
   if (iosInfo.value?.pyCap === 'yes') return 'yes'
   if (iosInfo.value?.pyCap === 'no') return 'no'
@@ -89,7 +97,8 @@ const iosSummary = computed(() => {
   if (!iosInfo.value) return ''
   const js = iosJsOk.value ? 'Node 可用' : 'Node 不可用'
   const py =
-    iosPy.value === 'yes' ? 'Python 可用' : iosPy.value === 'no' ? 'Python 不可用' : 'Python 未启用'
+    iosPy.value === 'yes' ? 'Python 可用' : iosPy.value === 'no' ? 'Python 不可用'
+      : iosPyState.value === 'disabled' ? 'Python 按需未启动' : 'Python 未启用'
   return iosInfo.value.url.includes('127.0.0.1:')
     ? `${js} · ${py}`
     : `${iosKind.value} · ${js} · ${py}`
@@ -328,9 +337,11 @@ onBeforeUnmount(() => {
                 ? '不可用'
                 : iosPyState === 'pending'
                   ? '等待前台启动…'
-                  : iosInfo.url.includes('19330')
-                    ? '未启用（回退 Node）'
-                    : '未知'
+                  : iosPyState === 'disabled'
+                    ? '未启动（当前配置无 .py 站）'
+                    : iosInfo.url.includes('19330')
+                      ? '未启用（回退 Node）'
+                      : '未知'
           }}
         </span>
         <span class="text-ink-3/70">· .py 源</span>

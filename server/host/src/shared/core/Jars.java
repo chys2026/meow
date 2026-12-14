@@ -513,6 +513,20 @@ public final class Jars {
         return l;
     }
 
+    /**
+     * 本端能不能解加密 Guard 壳。
+     *
+     * <p>只有"能起子进程 + 跑 Android ARM ELF"的宿主行：PC/Docker 的 amd64 JVM
+     * 靠 unidbg 跨架构模拟；Android/TV 根本不走这条路（ART + DexClassLoader 直接
+     * 加载 .so）。iOS 的 OpenJDK 两条都不具备，所以恒 false。
+     *
+     * <p>刻意不做"试着起一次进程"的活体探测：解密本身重（300s 超时、解出几百 KB），
+     * 让 /api/health、多仓探测这类廉价接口去触发它，等于每次刷新都在解包。
+     */
+    public static boolean guardSupported() {
+        return !Transcode.isIos();
+    }
+
     /** 挂载一个 jar（含 Guard 解密 / dex 转换），失败返回 null 并记 Status。 */
     private static URLClassLoader mount(String spec, ClassLoader parent, String packId) {
         Status st = new Status();
@@ -539,10 +553,24 @@ public final class Jars {
             if (guard) {
                 File payload = materializeGuard(f);
                 if (payload == null) {
-                    st.error = "加密源包解密失败";
-                    st.encryptedReason = "加密源包：解密失败，请重新导入或更新源包";
+                    /*
+                     * 文案分两种（2026-12-13 用户真机报障）：
+                     * iOS 上这条路径**永远**失败 —— 解密要起子进程再用 unidbg
+                     * 跑 Android ARM ELF，iOS 的 OpenJDK 两样都没有（首次
+                     * `pb.start()` 抛 "iOS is not a supported OS platform."，
+                     * 之后退化成 ProcessImpl 类初始化失败）。
+                     * 那时候还给"请重新导入或更新源包"，用户只会反复重导，
+                     * 而源包本身 md5 是好的：必须直接说是本端不支持。
+                     */
+                    boolean supported = guardSupported();
+                    st.error = supported ? "加密源包解密失败" : "本端不支持加密源包";
+                    st.encryptedReason = supported
+                            ? "加密源包：解密失败，请重新导入或更新源包"
+                            : "加密源包：本端不支持（iOS 无法启动解密子进程 / 加载 Android ELF）；"
+                              + "PC·TV 端可正常解密，换端导入即可";
                     addStatus(st);
-                    LogBuffer.warn("jar", "加密 Guard 壳解密失败，跳过 " + shortSpec(spec));
+                    LogBuffer.warn("jar", (supported ? "加密 Guard 壳解密失败，跳过 " : "本端不支持加密源包，跳过 ")
+                            + shortSpec(spec));
                     return null;
                 }
                 st.encryptedReason = "加密源包：已解密挂载，个别站点可能仍放不了";

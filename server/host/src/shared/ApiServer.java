@@ -2754,6 +2754,11 @@ public class ApiServer {
             caps.put("dns");
             caps.put("state");
             caps.put("parse");
+            /*
+             * 能不能解加密源包（2026-12-13）：iOS 恒 false，前端据此把
+             * 「本端不支持」和「源包坏了」分开说 —— 不然用户会一直重导。
+             */
+            if (core.Jars.guardSupported()) caps.put("guard");
             // 尚未实现的能力：live / multiDepot（前端据此隐藏 UI，别虚报）
 
             /*
@@ -2939,7 +2944,31 @@ public class ApiServer {
              * 空 = 回落 jsRuntime（pyrt 单地址 / iOS 端内单地址）。
              * 排障时一眼看出这台机器是"分开配"还是"单地址兼容"。
              */
-            o.put("pyRuntimeAddr", pyRuntimeAddr());
+            String pyAddr = pyRuntimeAddr();
+            String pyState = "";
+            try {
+                org.json.JSONObject pr = loadPolicy().optJSONObject("pyRuntime");
+                if (pr != null) pyState = pr.optString("state", "");
+            } catch (Throwable ignored) {
+                /* policy 读失败按"没状态"处理 */
+            }
+            /*
+             * 显示值跟实际路由走（2026-12-13 用户报障）：iOS 壳只写 jsRuntime
+             * 一个键、pyrt 启动结果写在 policy.pyRuntime，这里直接回
+             * `pyRuntimeAddr` 就是空串 —— 同一时刻 /api/policy 说 pyrt running，
+             * 两个接口互相矛盾，排查时不知道该信谁。独立键为空但 pyrt 活着，
+             * 说明 .py 走的就是 jsRuntime 那个地址，如实填上。
+             */
+            if (pyAddr.isEmpty() && "running".equals(pyState)) {
+                try {
+                    String jsr = loadPolicy().optString("jsRuntime", "").trim();
+                    if (!jsr.isEmpty()) pyAddr = jsr;
+                } catch (Throwable ignored) {
+                    /* policy 读失败保持空串 */
+                }
+            }
+            o.put("pyRuntimeAddr", pyAddr);
+            o.put("pyRuntimeState", pyState);
             /*
              * 进程内存（iOS 壳由 MemoryProbe 每 30s 写 gateway/mem.json）。
              * iOS 没有 /proc，Java 侧拿不到本进程 RSS；这两个数是判断
@@ -6569,6 +6598,34 @@ public class ApiServer {
     }
 
     /**
+     * Node（drpy）引擎在不在：`park:` / `hgx:` 站只有它跑得了。
+     *
+     * <p>**不能拿 jsRuntime 糊过去**（2026-12-13 用户真机）：iOS 的 jsRuntime 指向
+     * 端内 pyrt（19331），它只转发 `.js`、跑不了 Node 上的 park 引擎。要是把
+     * "jsRuntime 活着"当成"Node 可用"，多仓探测就会把整仓 park 站判成能用，
+     * 用户切过去才发现全废 —— 比现在报"0 站"更误导。
+     *
+     * <p>只认三条路：独立 `parkRuntimeAddr` / `drpyRuntimeAddr`（含 node 自己写的
+     * `gateway/drpy-runtime.json`）/ 一个**自己声明不支持 py 的** jsRuntime（PC 与
+     * Docker 的 jsRuntime 就是 drpy，`/health` 报 py:false）。
+     */
+    private static boolean nodeEngineUsable() {
+        String park = parkRuntimeAddr();
+        if (!park.isEmpty() && runtimeHealth(park)) return true;
+        String drpy = drpyRuntimeAddr();
+        if (!drpy.isEmpty() && runtimeHealth(drpy)) return true;
+        String js = "";
+        try {
+            js = loadPolicy().optString("jsRuntime", "").trim();
+        } catch (Throwable ignored) {
+            /* policy 读失败按没配处理 */
+        }
+        if (js.isEmpty() || isLocalQuickJsBase(js)) return false;
+        // 报 py:true 的那个是 pyrt（它转发 .js，但没有 park 引擎）
+        return runtimeHealth(js) && !runtimeSupportsPy();
+    }
+
+    /**
      * 当前运行时是否支持 .py（/health 的 caps.py）。
      *
      * <p>为什么需要：iOS 端内只有 drpy（只跑 .js）。用户配置里带 .py 源时，
@@ -7013,14 +7070,31 @@ public class ApiServer {
          * parkRuntimeAddr 仍保留：给"想拆独立引擎"的部署一个出口。
          */
         boolean isPark = api != null && api.trim().toLowerCase().startsWith("park:");
-        String parkBase = isPark && !parkRuntimeAddr().isEmpty() ? parkRuntimeAddr() : jsBase;
+        /*
+         * ★ 回落顺序是 jsRuntime **之前**先看 drpy（2026-12-13 用户真机）。
+         * iOS 的 jsRuntime 指向端内 pyrt（19331）：它只转发 `.js`、跑不了 park 引擎，
+         * `park:key` 进去会被当 py 脚本去 import，报的是 `unknown url type`。
+         * 端内 drpy 明明在 19330，只是没被选到。先认 drpy，才轮得到 jsRuntime。
+         */
+        String parkBase = "";
+        if (isPark) {
+            parkBase = parkRuntimeAddr();
+            if (parkBase.isEmpty()) parkBase = drpyRuntimeAddr();
+            if (parkBase.isEmpty()) parkBase = jsBase;
+        }
         /*
          * HGhubX 同样随 drpy 走；移动端把 hgxRuntimeAddr 指到 node 载荷（19332）。
          * 不配时回落 jsRuntime —— 但 QuickJS 跑不了带同步 HTTP 的包，所以
          * TV/iOS 的网关必须写这个键（见 GatewayServer.ensureParkRuntime）。
          */
         boolean isHgx = api != null && api.trim().toLowerCase().startsWith("hgx:");
-        String hgxBase = isHgx && !hgxRuntimeAddr().isEmpty() ? hgxRuntimeAddr() : jsBase;
+        // 同 park：先 drpy，再 jsRuntime（iOS 的 jsRuntime 是 pyrt，跑不了 hgx 引擎）
+        String hgxBase = "";
+        if (isHgx) {
+            hgxBase = hgxRuntimeAddr();
+            if (hgxBase.isEmpty()) hgxBase = drpyRuntimeAddr();
+            if (hgxBase.isEmpty()) hgxBase = jsBase;
+        }
         String pyBase = isPyApi(api) ? pyRuntimeAddr() : "";
         boolean usePy = !pyBase.isEmpty();
         boolean isJs = !isPark && !isHgx && !isPyApi(api);
@@ -7061,7 +7135,10 @@ public class ApiServer {
             return "{\"code\":-1,\"msg\":\"该源需要 Node 运行时（HGhubX 引擎）；请到 设置→本机插件 安装并启动 Node 运行时\"}";
         }
         if (base.isEmpty()) {
-            return "{\"code\":-1,\"msg\":\"jsRuntime 未配置：该源是 drpy 脚本，需要先启动 JS 运行时插件\"}";
+            // park:/hgx: 缺的是 Node 引擎，别让用户去翻 jsRuntime 配置
+            return (isPark || isHgx)
+                    ? "{\"code\":-1,\"msg\":\"该源需要 Node 运行时（Park/HGhubX 引擎）；请先启动 Node 运行时\"}"
+                    : "{\"code\":-1,\"msg\":\"jsRuntime 未配置：该源是 drpy 脚本，需要先启动 JS 运行时插件\"}";
         }
         // 走兼容路径（.py 但没有独立 Python 引擎）时，要求 jsRuntime 自己声明支持 py
         if (!usePy && isPyApi(api) && !runtimeSupportsPy()) {
@@ -19057,6 +19134,28 @@ public class ApiServer {
                 out.put("cached", false).put("entries", new JSONArray());
             } else {
                 long at = c.optLong("probedAt", 0);
+                /*
+                 * 运行时/源包指纹（2026-12-13 用户真机）：探测是**一瞬间**的判定，
+                 * 缓存却留 24 小时。iOS 上 pyrt 比 drpy 晚起几秒，探测时
+                 * jsRuntime 还指着 drpy（py:false），110 个 py 站就被写成
+                 * 「要先装 Python 运行时」；等 pyrt 起来实际能跑，列表还挂着那句话。
+                 * 这里每次读都和当前指纹比一次，变了就把旧结论标过期，
+                 * 不让它冒充现状（老缓存没有 rtfp 字段时按没变处理，不误伤）。
+                 */
+                String rtfp = depotRuntimeFingerprint();
+                boolean runtimeChanged = c.has("rtfp") && !rtfp.equals(c.optString("rtfp", ""));
+                JSONArray entries = c.optJSONArray("entries") == null
+                        ? new JSONArray() : c.optJSONArray("entries");
+                if (runtimeChanged) {
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject e = entries.optJSONObject(i);
+                        if (e == null) continue;
+                        e.put("staleRuntime", true);
+                        String h = e.optString("hint", "").trim();
+                        e.put("hint", (h.isEmpty() ? "" : h + "；")
+                                + "运行时已变化，点「重新检测」重算");
+                    }
+                }
                 out.put("cached", true)
                         .put("index", c.optString("index", ""))
                         .put("active", c.optString("active", ""))
@@ -19066,9 +19165,10 @@ public class ApiServer {
                         .put("probedAt", at)
                         // 已经换成别的源了：列表留着但前端不摆出来（见 depotMarkDetached）
                         .put("detached", c.optBoolean("detached", false))
-                        .put("stale", at > 0 && System.currentTimeMillis() - at > 24 * 3600_000L)
-                        .put("entries", c.optJSONArray("entries") == null
-                                ? new JSONArray() : c.optJSONArray("entries"));
+                        .put("runtimeChanged", runtimeChanged)
+                        .put("stale", (at > 0 && System.currentTimeMillis() - at > 24 * 3600_000L)
+                                || runtimeChanged)
+                        .put("entries", entries);
             }
             sendJson(ex, 200, out.toString());
             return;
@@ -19208,6 +19308,8 @@ public class ApiServer {
                 .put("active", active)
                 // 重新探测 = 用户主动要这份列表，之前的"已切走"标记作废
                 .put("detached", false)
+                // 这份结论是在什么运行时/源包状态下得出的（读缓存时比一次，见 GET 分支）
+                .put("rtfp", depotRuntimeFingerprint())
                 .put("entries", sorted);
         depotCacheWrite(cache);
         sendJson(ex, 200, new JSONObject().put("ok", true)
@@ -19417,6 +19519,36 @@ public class ApiServer {
     // ---------------------------------------------------------------- 多仓缓存
 
     private static final String DEPOT_CACHE = "config.depot.json";
+
+    /**
+     * 探测当时的「运行时 + 源包」指纹：用来判断缓存下来的结论还成不成立。
+     *
+     * <p>只放会改变结论的东西：jsRuntime / pyRuntimeAddr / pyrt 启动状态 /
+     * parkRuntimeAddr，以及每个已挂载 jar 的名字+md5+是否成功。IP、时间这类
+     * 噪声不放，否则每次读都"变化"，等于没有缓存。
+     */
+    private static String depotRuntimeFingerprint() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            JSONObject p = loadPolicy();
+            sb.append(p.optString("jsRuntime", "")).append('|')
+                    .append(p.optString("pyRuntimeAddr", "")).append('|')
+                    .append(p.optString("parkRuntimeAddr", "")).append('|');
+            JSONObject pr = p.optJSONObject("pyRuntime");
+            sb.append(pr == null ? "" : pr.optString("state", "")).append('|');
+        } catch (Throwable ignored) {
+            sb.append("|||");
+        }
+        JSONArray jars = jarsJsonSafe();
+        for (int i = 0; i < jars.length(); i++) {
+            JSONObject j = jars.optJSONObject(i);
+            if (j == null) continue;
+            sb.append(j.optString("name", "")).append(':')
+                    .append(j.optString("md5Actual", "")).append(':')
+                    .append(j.optBoolean("ok")).append(',');
+        }
+        return sb.toString();
+    }
 
     /** 读多仓缓存（不存在/坏了都返回 null，调用方按"没有"处理）。 */
     private static JSONObject depotCacheRead() {
@@ -19757,12 +19889,28 @@ public class ApiServer {
                     || !doc.optString("spiderJvm", "").trim().isEmpty();
             o.put("ownSpider", ownSpider);
             java.util.Set<String> known = jarSpiderClasses();
-            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0;
+            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0;
             for (int i = 0; i < sites.length(); i++) {
                 JSONObject s = sites.optJSONObject(i);
                 if (s == null) continue;
                 String api = s.optString("api", "").trim();
                 String apiLow = api.toLowerCase();
+                /*
+                 * Park / HGhubX 引擎源（2026-12-13 用户真机报障）。
+                 *
+                 * api 是「运行时里的源 key」（park:xxx），既不是类名、也不是脚本
+                 * 路径，以前落不进任何桶 → 四个计数全 0 → usable=0 → 前端输出
+                 * 「这个仓的站点现在一个都加载不了」。用户据此把整个 Park 源当坏仓。
+                 * 它们能不能用，只取决于端上有没有 Node 引擎（见 nodeEngineUsable）。
+                 */
+                if (apiLow.startsWith("park:")) {
+                    park++;
+                    continue;
+                }
+                if (apiLow.startsWith("hgx:")) {
+                    hgx++;
+                    continue;
+                }
                 if (apiLow.endsWith(".py")) {
                     script++;
                     scriptPy++;
@@ -19807,6 +19955,14 @@ public class ApiServer {
             o.put("direct", dir);
             o.put("script", script);
             o.put("scriptPy", scriptPy);
+            o.put("park", park);
+            o.put("hgx", hgx);
+            /*
+             * 本端能不能解加密源包：iOS 恒 false（见 Jars.guardSupported）。
+             * 前端/文案据此把「本端不支持」和「源包坏了」分开说。
+             */
+            boolean guardSupported = core.Jars.guardSupported();
+            o.put("guardSupported", guardSupported);
             boolean rtUp = script > 0 && scriptRuntimeUsable();
             /*
              * 活着 ≠ 能跑 py。TV 的内置 QuickJS / iOS 的 drpy 只跑 .js，
@@ -19821,14 +19977,22 @@ public class ApiServer {
              */
             boolean rtPy = rtUp && scriptPy > 0
                     && (runtimeSupportsPy() || pyRuntimeUsable());
+            /*
+             * park:/hgx: 只认 Node 引擎（判据见 nodeEngineUsable）。
+             * 以前这两类根本没进统计，摊上"四个桶全 0"就被读成"仓坏了"。
+             */
+            boolean engineUp = (park > 0 || hgx > 0) && nodeEngineUsable();
             o.put("runtime", rtUp ? "up" : (script > 0 ? "down" : "na"));
             o.put("runtimePy", rtUp ? (rtPy ? "yes" : "no") : "unknown");
+            o.put("nodeEngine", (park + hgx) > 0 ? (engineUp ? "up" : "down") : "na");
             int scriptUsable = rtUp ? (script - scriptPy) + (rtPy ? scriptPy : 0) : 0;
-            int usable = inJar + dir + scriptUsable;
+            int engineUsable = engineUp ? park + hgx : 0;
+            int usable = inJar + dir + scriptUsable + engineUsable;
             /*
              * 给人看的一句话。用户不需要知道 csp_ 是什么，只需要知道
              * "这个仓导进去有多少站真能用"。
              */
+            int needNode = (engineUp ? 0 : park + hgx) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
             int needPy = rtUp ? (rtPy ? 0 : scriptPy) : scriptPy;
             /*
              * 本机现用 jar 覆盖不到的类：切到这个仓会换成它自带的源包。
@@ -19841,21 +20005,29 @@ public class ApiServer {
                 o.put("hintDetail", "现在用的源包里没有这个仓的站点程序（覆盖 " + inJar + "/" + csp
                         + "）；切到这个仓会换成它自带的源包。个别站点可能仍放不了，以切后实际为准");
             }
-            if (rtUp && needPy > 0) {
-                // 有运行时但跑不了 py：说清楚是"缺组件"，不是"仓坏了"
-                o.put("hint", "能用 " + usable + " 站；还有 " + needPy
-                        + " 站要先装「Python 运行时」组件");
-            } else if (script > 0 && !rtUp) {
-                // 脚本仓 + 运行时没起：给可执行的指引，而不是一个像"坏仓"的数字
-                o.put("hint", usable > 0
-                        ? ("能用 " + usable + " 站；还有 " + script + " 站要先装「Node 运行时」组件")
-                        : ("整仓 " + script + " 站都要先装「Node 运行时」组件"));
-            } else if (known == null && csp > 0 && dir == 0 && script == 0) {
+            /*
+             * 端上已经有一份解不开的加密壳（iOS 实测），而这个仓的站点恰好又都在
+             * 它自带的源包里 —— 那"切过去"必然还是 0 站。必须说出来，
+             * 否则用户会在「重导演示→解密失败」之间反复打转（2026-12-13 用户真机）。
+             */
+            boolean guardBlocked = ownJarGap && !guardSupported && core.Jars.hasEncrypted();
+            if (guardBlocked) o.put("hostUnsupported", true);
+            java.util.List<String> gaps = new java.util.ArrayList<>();
+            if (needNode > 0) gaps.add(needNode + " 站要先装「Node 运行时」组件");
+            if (needPy > 0) gaps.add(needPy + " 站要先装「Python 运行时」组件");
+            if (!gaps.isEmpty()) {
+                // 缺组件 ≠ 仓坏了：先给能用的数字，再给可执行的指引
+                String gap = String.join("；还有 ", gaps);
+                o.put("hint", usable > 0 ? ("能用 " + usable + " 站；还有 " + gap)
+                        : ("整仓站点都要先装组件：" + gap));
+            } else if (known == null && csp > 0 && dir == 0 && script == 0 && park == 0 && hgx == 0) {
                 o.put("hint", "装上这个仓的源包后才能判断能加载几站");
             } else if (usable == 0) {
                 // 有自带源包的仓：别再说"一个都加载不了"（切过去就是另一套包）
                 o.put("hint", ownJarGap
-                        ? "按现在的源包，这个仓 0 站能用"
+                        ? (guardBlocked
+                           ? "按现在的源包 0 站能用；本端不支持加密源包（需要 Android ELF / 子进程），切过去也一样"
+                           : "按现在的源包，这个仓 0 站能用")
                         : "这个仓的站点现在一个都加载不了");
             } else if (usable < 5) {
                 o.put("hint", ownJarGap

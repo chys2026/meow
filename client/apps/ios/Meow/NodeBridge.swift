@@ -511,6 +511,58 @@ enum NodeBridge {
         }
     }
 
+    /// 读-改-写 `policy.json`：只让调用方改动自己那几个键，绝不整文件覆盖。
+    ///
+    /// <p>policy.json 里还有 authToken / corsOrigins / 缓存配额，任何一处整文件
+    /// 覆盖都会把它们抹掉（历史上踩过）。这里把"读 → 改 → 原子写"收成一处，
+    /// 新加指针键时不用再抄一遍。
+    private static func mutatePolicy(_ body: (inout [String: Any]) -> Bool) {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let f = docs.appendingPathComponent("gateway/policy.json")
+        var obj: [String: Any] = [:]
+        if let data = try? Data(contentsOf: f),
+           let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            obj = j
+        }
+        guard body(&obj) else { return }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: f, options: .atomic)
+        } catch {
+            LaunchLog.write("[node] write policy.json failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// 把 drpy 地址写进 `parkRuntimeAddr` / `hgxRuntimeAddr`（`park:`/`hgx:` 站的引擎）。
+    ///
+    /// <p>**为什么必须写**（2026-12-13 用户真机）：宿主路由 `park:` 时先看
+    /// parkRuntimeAddr，空了才回落 jsRuntime。iOS 的 jsRuntime 会被对齐到 pyrt
+    /// （19331）—— pyrt 只转发 `.js`、跑不了 park 引擎，`park:key` 进去被当 py
+    /// 脚本 import，报 `unknown url type`。端内 drpy 明明在 19330，只是没被选到。
+    ///
+    /// <p>规则同 writeJsRuntime：用户手配的非 loopback 地址保留，只动这两个键。
+    static func writeEngineRuntimes(url: String) {
+        var wrote: [String] = []
+        mutatePolicy { obj in
+            var changed = false
+            for key in ["parkRuntimeAddr", "hgxRuntimeAddr"] {
+                if let cur = obj[key] as? String {
+                    let t = cur.trimmingCharacters(in: .whitespaces)
+                    // 用户手配到别的机器：保留（网关不该覆盖它）
+                    if !t.isEmpty && !t.hasPrefix("http://127.0.0.1:") { continue }
+                    if t == url { continue }
+                }
+                obj[key] = url
+                wrote.append(key)
+                changed = true
+            }
+            return changed
+        }
+        if !wrote.isEmpty {
+            LaunchLog.write("[node] \(wrote.joined(separator: "+")) injected -> \(url)")
+        }
+    }
+
     /// 短探活：`GET 127.0.0.1:<port>/health` 返回 200 才算活着。
     ///
     /// 只用于「切换后端 / 回前台」这种低频对齐，别放进请求热路径。
@@ -546,6 +598,13 @@ enum NodeBridge {
                 drpy = endoRuntimeAlive(port: drpyPort)
             }
             let py = endoRuntimeAlive(port: PythonRuntime.port)
+            /*
+             * park/hgx 指针只认 drpy：pyrt 转发 .js 但跑不了 Node 引擎。
+             * 放在 jsRuntime 之前写，两件事互不覆盖（不同键）。
+             */
+            if drpy {
+                writeEngineRuntimes(url: "http://127.0.0.1:\(drpyPort)")
+            }
             if py {
                 LaunchLog.write("[node] align: jsRuntime -> pyrt (drpy=\(drpy))")
                 writeJsRuntime(url: "http://127.0.0.1:\(PythonRuntime.port)")
@@ -584,6 +643,8 @@ enum NodeBridge {
                  */
                 // 先写 drpy：JS 源立刻可用，不用等 Python 初始化
                 writeJsRuntime(url: "http://127.0.0.1:\(drpyPort)")
+                // park:/hgx: 的引擎也在 drpy 里，单独写指针（宿主不共用 jsRuntime）
+                writeEngineRuntimes(url: "http://127.0.0.1:\(drpyPort)")
                 #if !targetEnvironment(simulator)
                 PythonRuntime.startIfPossible()
                 if PythonRuntime.waitHealthy(timeout: 25) {
