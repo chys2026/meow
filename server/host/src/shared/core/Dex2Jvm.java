@@ -308,10 +308,17 @@ public final class Dex2Jvm {
                 return src;
             }
             if (info.hasSpiderClass || info.hasNative) return src;
-            File tool = resolveTool();
-            if (tool == null) return src;
+            /*
+             * ★ iOS 必须按 inproc 判：端上没有 d2j 可执行文件，resolveTool() 恒 null。
+             * 原来这里直接 `if (tool == null) return src` —— guard 解出来的 payload
+             * （只有 classes.dex，没有 class）就永远"转换失败"，站点全空。
+             * run() 里 tool==null 本来就表示"走端内 dex2jar"，这里要放行。
+             */
+            boolean inproc = inProcessAvailable();
+            File tool = inproc ? null : resolveTool();
+            if (!inproc && tool == null) return src;
             String sha = sha256(src);
-            String toolTag = toolTag(tool);
+            String toolTag = inproc ? "inproc" : toolTag(tool);
             File dir = DataPaths.dir("jars/converted").toFile();
             if (!dir.exists() && !dir.mkdirs()) return src;
             File out = new File(dir, sha + "-" + toolTag + "-jvm.jar");
