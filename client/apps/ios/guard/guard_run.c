@@ -960,12 +960,12 @@ static uint64_t jni_dispatch(int idx, uint64_t a0, uint64_t a1, uint64_t a2,
         case J_IsSameObject: return a1 == a2 ? 1 : 0;
         case J_IsAssignableFrom: return 1;
         case J_AllocObject: {
-            char *cls = handle_text(a1);
+            const char *cls = handle_text(a1);
             return object_new(cls, "", 0, 0);
         }
 
         case J_NewObject: {
-            char *cls = handle_text(a1);
+            const char *cls = handle_text(a1);
             HEnt *m = handle_get(a2);
             vlog("[jni] NewObject(%s) sig=%s", cls ? cls : "?", m && m->sig ? m->sig : "?");
             return object_new(cls, m ? m->sig : "", a3, a4);
@@ -986,7 +986,7 @@ static uint64_t jni_dispatch(int idx, uint64_t a0, uint64_t a1, uint64_t a2,
         }
 
         case J_GetMethodID: {
-            char *cls = handle_text(a1);
+            const char *cls = handle_text(a1);
             char *name = guest_str(a2);
             char *sig = guest_str(a3);
             vlog("[jni] GetMethodID(%s, %s, %s)", cls ? cls : "?", name ? name : "?", sig ? sig : "?");
@@ -996,7 +996,7 @@ static uint64_t jni_dispatch(int idx, uint64_t a0, uint64_t a1, uint64_t a2,
         }
 
         case J_GetStaticMethodID: {
-            char *cls = handle_text(a1);
+            const char *cls = handle_text(a1);
             char *name = guest_str(a2);
             char *sig = guest_str(a3);
             vlog("[jni] GetStaticMethodID(%s, %s, %s)", cls ? cls : "?", name ? name : "?", sig ? sig : "?");
@@ -1006,7 +1006,7 @@ static uint64_t jni_dispatch(int idx, uint64_t a0, uint64_t a1, uint64_t a2,
         }
 
         case J_GetFieldID: {
-            char *cls = handle_text(a1);
+            const char *cls = handle_text(a1);
             char *name = guest_str(a2);
             char *sig = guest_str(a3);
             uint64_t h = handle_method(cls, name, sig, 1);
@@ -1636,13 +1636,19 @@ static int find_payload(const char *cache, char *out, size_t cap)
 /*
  * meow_guard_decrypt
  * ------------------
- * so_path   : 壳自带的 ELF（assets/*guard_v8.so 解出来的绝对路径）
- * guard_path: assets/*shinidie.guard 的绝对路径
+ * so_path   : 壳自带的 ELF（assets/xxxguard_v8.so 解出来的绝对路径）
+ * guard_path: assets/xxxshinidie.guard 的绝对路径
  * workdir   : 空目录（壳会把 sharedb/ 写在这里）
  * out       : 解密产物落盘路径（payload zip）
  *
  * 返回 0 成功。失败时把原因写进 err。
  */
+/* runner 是否可用（编进了这个包就是 1；模拟器包不会编进来）。 */
+int meow_guard_available(void)
+{
+    return 1;
+}
+
 int meow_guard_decrypt(const char *so_path, const char *guard_path, const char *workdir,
                        const char *out, char *err, size_t errlen, int verbose)
 {

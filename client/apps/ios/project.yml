@@ -25,6 +25,11 @@ targets:
       - path: Meow
         excludes:
           - Info.plist
+      # 端内 Guard 解密 runner（纯 C，iOS/macOS 同一份）。guard_main.c 只是开发机
+      # 上的自检 CLI，不进包。
+      - path: guard
+        excludes:
+          - guard_main.c
       - path: build/web
         type: folder
         buildPhase: resources
@@ -94,10 +99,13 @@ targets:
           - "$(SRCROOT)/build/jni/include"
           - "$(SRCROOT)/build/jni/include/ios"
           - "$(SRCROOT)/build/python/Python.framework/Headers"
+          # Unicorn TCI（解释执行，不需要 JIT 权限）。CI 里从 1rhino2/unicorn-tci
+          # 用 CONFIG_TCG_INTERPRETER 编 iOS arm64 静态库，产物在这里。
+          - "$(SRCROOT)/build/unicorn/include"
         # F: 静态链 + 固定基址（-no_pie）
         # J: 把 __TEXT,__const 改到 __DATA,__const —— .ips 证明 NativeCallStack::EMPTY_STACK
         # 被放在只读的 __TEXT,__const 里，而它的构造函数要写这个对象（SIGBUS）。
-        OTHER_LDFLAGS: "$(inherited) -Wl,-all_load $(SRCROOT)/build/libOpenJDK.a -Wl,-rename_section,__TEXT,__const,__DATA,__const -lc++ -lz -liconv -framework Foundation -framework UIKit -framework WebKit -framework Network -framework Security"
+        OTHER_LDFLAGS: "$(inherited) -Wl,-all_load $(SRCROOT)/build/libOpenJDK.a $(SRCROOT)/build/unicorn/libunicorn.a -Wl,-rename_section,__TEXT,__const,__DATA,__const -lc++ -lz -liconv -framework Foundation -framework UIKit -framework WebKit -framework Network -framework Security"
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) MEOW_JVM_STATIC=1"
         # Xcode 默认 ENABLE_PIE=YES 会加 -pie，覆盖 OTHER_LDFLAGS 里的 -no_pie
         ENABLE_PIE: NO

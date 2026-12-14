@@ -22,4 +22,24 @@ public final class IosNative {
      * @return true = 成功且文件非空；失败返回 false，调用方回退 JVM 下载
      */
     public static native boolean download(String url, String destPath);
+
+    /**
+     * 端内 Guard 解密 runner 是否编进了这个包（{@code client/apps/ios/guard}）。
+     *
+     * <p>编进去了恒为 true；没编（模拟器包、老包）返回 false，让
+     * {@code Jars} 继续按"本端不支持"处理，不要假装能解。
+     */
+    public static native boolean guardAvailable();
+
+    /**
+     * 跑壳自带的 aarch64 {@code .so}，把 {@code .guard} 解成明文 zip。
+     *
+     * <p>语义等价于 JVM 端 unidbg 的 {@code DexNative.getLoader(Context)}：
+     * 壳会自己把 {@code sharedb/config.db}（明文 zip，含 {@code classes.dex}）
+     * 写到 {@code workDir/sharedb/} 下，runner 再拷到 {@code outZip}。
+     *
+     * @return null = 成功；否则是一句可直接进日志的失败原因
+     */
+    public static native String guardDecrypt(String soPath, String guardPath,
+                                             String workDir, String outZip);
 }

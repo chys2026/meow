@@ -524,7 +524,20 @@ public final class Jars {
      * 让 /api/health、多仓探测这类廉价接口去触发它，等于每次刷新都在解包。
      */
     public static boolean guardSupported() {
-        return !Transcode.isIos();
+        /*
+         * iOS 自 1.5.12 起也能解：不再起子进程跑 unidbg，而是端内 Unicorn TCI
+         * 跑壳自带的 aarch64 .so（core.GuardLocal，见该类的类注释）。
+         * 但这条能力是"编进包里才有"——模拟器包 / 关掉 runner 的包必须照旧说
+         * 本端不支持，不能让人以为能解然后必然失败。
+         */
+        if (Transcode.isIos()) {
+            try {
+                return core.GuardLocal.available();
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 挂载一个 jar（含 Guard 解密 / dex 转换），失败返回 null 并记 Status。 */
@@ -806,6 +819,19 @@ public final class Jars {
     }
 
     private static File materializeGuard(File f) {
+        /*
+         * iOS 走端内 runner（Unicorn TCI），不走 jvm.GuardShell 的 unidbg 子进程
+         * —— 那条路在 iOS 上恒失败：ProcessBuilder 抛 "iOS is not a supported OS
+         * platform."。两者产物经实测逐字节一致，所以上层无感。
+         */
+        if (Transcode.isIos()) {
+            try {
+                return core.GuardLocal.materialize(f);
+            } catch (Throwable t) {
+                LogBuffer.warn("jar", "端内 Guard 解密调用失败：" + t);
+                return null;
+            }
+        }
         Class<?> g = guardClass();
         if (g == null) return null;
         try {

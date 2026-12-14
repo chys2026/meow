@@ -150,6 +150,60 @@ static jboolean meowNativeDownload(JNIEnv *env, jclass cls, jstring jurl, jstrin
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/*
+ * 端内 Guard 解密（C 实现在 client/apps/ios/guard/guard_run.c）。
+ *
+ * 等价 JVM 端 unidbg：Unicorn TCI 跑壳自带的 aarch64 .so，调
+ * DexNative.getLoader(Context)，壳写出 sharedb/config.db 后 runner 拷到 outZip。
+ * 与 PC 端产物逐字节一致（aiwex payload md5 312012d3bbd0fc4ea8340b7bc19d0fa4）。
+ */
+extern int meow_guard_decrypt(const char *so_path, const char *guard_path, const char *workdir,
+                              const char *out, char *err, size_t errlen, int verbose);
+extern int meow_guard_available(void);
+
+static jboolean meowNativeGuardAvailable(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return meow_guard_available() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jstring meowNativeGuardDecrypt(JNIEnv *env, jclass cls, jstring jso, jstring jguard,
+                                      jstring jwork, jstring jout) {
+    (void)cls;
+    if (jso == NULL || jguard == NULL || jwork == NULL || jout == NULL) {
+        return (*env)->NewStringUTF(env, "参数为空");
+    }
+    const char *cso = (*env)->GetStringUTFChars(env, jso, NULL);
+    const char *cguard = (*env)->GetStringUTFChars(env, jguard, NULL);
+    const char *cwork = (*env)->GetStringUTFChars(env, jwork, NULL);
+    const char *cout = (*env)->GetStringUTFChars(env, jout, NULL);
+    jstring ret = NULL;
+    if (cso == NULL || cguard == NULL || cwork == NULL || cout == NULL) {
+        ret = (*env)->NewStringUTF(env, "路径转换失败");
+    } else {
+        char err[512];
+        err[0] = '\0';
+        /*
+         * verbose 跟随端内调试开关：JVM 起来时若开了远程调试就多打点，
+         * 否则一条 JNI 一行会把日志冲掉。
+         */
+        int verbose = 0;
+        int rc = meow_guard_decrypt(cso, cguard, cwork, cout, err, sizeof(err), verbose);
+        if (rc != 0) {
+            char buf[640];
+            snprintf(buf, sizeof(buf), "[meow-jvm] guard decrypt rc=%d: %s\n", rc,
+                     err[0] != '\0' ? err : "?");
+            jvmLogWrite(buf);
+            ret = (*env)->NewStringUTF(env,
+                    err[0] != '\0' ? err : "Guard 解密失败（详见运行日志）");
+        }
+    }
+    if (cso) (*env)->ReleaseStringUTFChars(env, jso, cso);
+    if (cguard) (*env)->ReleaseStringUTFChars(env, jguard, cguard);
+    if (cwork) (*env)->ReleaseStringUTFChars(env, jwork, cwork);
+    if (cout) (*env)->ReleaseStringUTFChars(env, jout, cout);
+    return ret;
+}
+
 #endif
 
 @implementation JvmBridge
@@ -451,13 +505,19 @@ static jboolean meowNativeDownload(JNIEnv *env, jclass cls, jstring jurl, jstrin
             {
                 jclass iosNative = (*env)->FindClass(env, "platform/IosNative");
                 if (iosNative != NULL) {
-                    JNINativeMethod methods[1];
+                    JNINativeMethod methods[3];
                     methods[0].name = (char *)"download";
                     methods[0].signature = (char *)"(Ljava/lang/String;Ljava/lang/String;)Z";
                     methods[0].fnPtr = (void *)meowNativeDownload;
-                    jint rc = (*env)->RegisterNatives(env, iosNative, methods, 1);
-                    jvmLogWrite(rc == JNI_OK ? "[meow-jvm] native download registered\n"
-                                             : "[meow-jvm] native download register FAILED\n");
+                    methods[1].name = (char *)"guardAvailable";
+                    methods[1].signature = (char *)"()Z";
+                    methods[1].fnPtr = (void *)meowNativeGuardAvailable;
+                    methods[2].name = (char *)"guardDecrypt";
+                    methods[2].signature = (char *)"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;";
+                    methods[2].fnPtr = (void *)meowNativeGuardDecrypt;
+                    jint rc = (*env)->RegisterNatives(env, iosNative, methods, 3);
+                    jvmLogWrite(rc == JNI_OK ? "[meow-jvm] native download/guard registered\n"
+                                             : "[meow-jvm] native download/guard register FAILED\n");
                     (*env)->DeleteLocalRef(env, iosNative);
                 } else {
                     (*env)->ExceptionClear(env);

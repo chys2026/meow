@@ -286,6 +286,71 @@ jobs:
           codesign --verify --strict "$P/pyext/_ssl.cpython-312-iphoneos.so"
           echo "[py] ad-hoc signed $(find "$P/pyext" -name '*.so' -type f | wc -l) extensions"
 
+      # 端内 Guard 解密：Unicorn TCI（CONFIG_TCG_INTERPRETER，代码页只读不执行）。
+      #
+      # 为什么要它：Guard 加密源包（assets/*guard_v*.so + assets/*shinidie.guard）
+      # 的解密逻辑在壳自带的 aarch64 .so 里。PC/Docker 用 unidbg 起子进程跑它，
+      # iOS 既不能 fork/exec 也拿不到 JIT，所以改用解释模式的 Unicorn 在进程内跑
+      # 同一套流程（client/apps/ios/guard/guard_run.c）。
+      #
+      # 上游是 TCG JIT；用的是带解释器开关的 fork（1rhino2/unicorn-tci）。固定 commit
+      # 保证可复现；只编 aarch64 一个架构（runner 只实现 AArch64 访客）。
+      # 产物：build/unicorn/libunicorn.a + build/unicorn/include/unicorn/*.h
+      - name: Cache Unicorn TCI (iOS arm64)
+        id: unicorn
+        uses: actions/cache@v4
+        with:
+          path: client/apps/ios/build/unicorn
+          key: ios-unicorn-tci-e3f075a62742913bb734a55a474aec65c9e5745e-v1
+
+      - name: Build Unicorn TCI (解释执行, iOS arm64)
+        if: steps.unicorn.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          UC_COMMIT=e3f075a62742913bb734a55a474aec65c9e5745e
+          rm -rf /tmp/uctci && mkdir -p /tmp/uctci && cd /tmp/uctci
+          git init -q .
+          git remote add origin https://github.com/1rhino2/unicorn-tci.git
+          git fetch -q --depth 1 origin "$UC_COMMIT"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+          SRC=unicorn-engine-sys-tci
+          # qemu 的 configure 依赖 pkg-config
+          command -v pkg-config >/dev/null || brew install pkg-config
+          cmake -S "$SRC" -B build-ios \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUNICORN_ARCH=aarch64 \
+            -DUNICORN_INTERPRETER=ON \
+            -DUNICORN_BUILD_TESTS=OFF \
+            -DUNICORN_INSTALL=OFF
+          cmake --build build-ios -j "$(sysctl -n hw.ncpu)"
+          OUT="$GITHUB_WORKSPACE/client/apps/ios/build/unicorn"
+          mkdir -p "$OUT/include"
+          cp build-ios/libunicorn.a "$OUT/libunicorn.a"
+          cp -R "$SRC/include/unicorn" "$OUT/include/unicorn"
+          echo "[unicorn] $(lipo -info "$OUT/libunicorn.a" 2>/dev/null || file "$OUT/libunicorn.a")"
+          echo "[unicorn] $(du -h "$OUT/libunicorn.a" | cut -f1)"
+
+      - name: Verify Unicorn staged
+        run: |
+          set -euo pipefail
+          LIB=client/apps/ios/build/unicorn/libunicorn.a
+          test -f "$LIB" || { echo "libunicorn.a missing"; exit 1; }
+          test -f client/apps/ios/build/unicorn/include/unicorn/unicorn.h || { echo "unicorn.h missing"; exit 1; }
+          # 必须是解释器模式，且不能引用任何 JIT/icache API（iOS 上会直接用不了）
+          MAK="$(find /tmp/uctci/build-ios -name config-host.mak -print -quit 2>/dev/null || true)"
+          if [ -n "$MAK" ]; then grep -q 'CONFIG_TCG_INTERPRETER=y' "$MAK" || { echo "::error::不是解释模式（CONFIG_TCG_INTERPRETER!=y）"; exit 1; }; fi
+          nm -u "$LIB" 2>/dev/null | grep -Ei 'jit|icache' && { echo "::error::引用了 JIT/icache API"; exit 1; } || echo "[unicorn] 无 JIT 依赖"
+          # 关键符号在不在（漏了就会在真机上 undefined symbol）
+          for s in _uc_open _uc_emu_start _uc_mem_map _uc_mem_write _uc_reg_read _uc_hook_add; do
+            nm -g "$LIB" 2>/dev/null | grep -q " $s$" || { echo "::error::缺符号 $s"; exit 1; }
+          done
+          echo "[unicorn] staged OK"
+
       - name: Generate Xcode project
         run: |
           set -euo pipefail
