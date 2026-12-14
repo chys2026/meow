@@ -35,11 +35,13 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/1rhino2/unicorn-tci.git uni
-          cd uni && git log -1 --oneline
+          # 注意：不要 cd 进 uni 后再用相对路径，否则后面的 $UC_SRC 会变成 uni/uni/...
+          git -C uni log -1 --oneline
           echo "== 源码目录 =="
-          ls "$UC_SRC" | head -20
+          ls "$UC_SRC" | sed -n '1,20p'
           echo "== 解释模式开关 =="
-          grep -n "UNICORN_INTERPRETER\|UNICORN_ARCH \|enable-interpreter" "$UC_SRC/CMakeLists.txt" | head -10
+          grep -n "UNICORN_INTERPRETER\|UNICORN_ARCH \|enable-interpreter" "$UC_SRC/CMakeLists.txt" \
+            | sed -n '1,10p' || true
 
       - name: 建 macOS arm64（UNICORN_INTERPRETER=ON，无 JIT）
         run: |
