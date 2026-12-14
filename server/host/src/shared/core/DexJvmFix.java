@@ -171,63 +171,64 @@ public final class DexJvmFix {
         for (MethodNode mn : cn.methods) {
             if (mn.instructions == null || mn.instructions.size() == 0) continue;
 
-            // 1) 候选点位（NEW java/lang/Object + DUP + Object.<init>），同时记下方法内 NEW 的先后顺序
-            List<TypeInsnNode> allNew = new ArrayList<>();
-            List<TypeInsnNode> hits = new ArrayList<>();
+            // 1) 方法内所有 NEW 的类型（ASM 侧，按字节码顺序）
+            List<TypeInsnNode> newSites = new ArrayList<>();
+            List<String> newTypes = new ArrayList<>();
             for (AbstractInsnNode ins = mn.instructions.getFirst(); ins != null; ins = ins.getNext()) {
                 if (!(ins instanceof TypeInsnNode) || ins.getOpcode() != Opcodes.NEW) continue;
-                TypeInsnNode tn = (TypeInsnNode) ins;
-                allNew.add(tn);
-                if (!"java/lang/Object".equals(tn.desc)) continue;
-                AbstractInsnNode n1 = nextReal(ins.getNext());
-                AbstractInsnNode n2 = n1 == null ? null : nextReal(n1.getNext());
-                if (n1 != null && n1.getOpcode() == Opcodes.DUP && n2 instanceof MethodInsnNode) {
-                    MethodInsnNode mi = (MethodInsnNode) n2;
-                    if (mi.getOpcode() == Opcodes.INVOKESPECIAL
-                            && "java/lang/Object".equals(mi.owner)
-                            && "<init>".equals(mi.name)
-                            && "()V".equals(mi.desc)) {
-                        hits.add(tn);
-                    }
-                }
+                newSites.add((TypeInsnNode) ins);
+                newTypes.add(((TypeInsnNode) ins).desc);
             }
-            if (hits.isEmpty()) continue;
+            if (newSites.isEmpty()) continue;
 
-            // 2) 真实类：dex 真值优先，推断兜底
+            /*
+             * d2j 的 NEW 分配类型是从 `<init>` 的 owner 反推的，源码里 `new-instance`
+             * 的具体类只要没被后续 invoke 咬住就会丢：merge.l.h 那种落成 Object，
+             * 枚举落成 java/lang/Enum（`new i1/a` + `Enum.<init>(String,int)`）。
+             * 这是"堆越界写"的唯一来源：分配出来的对象比随后 putfield 的字段布局小。
+             *
+             * <p>但不能照着 dex 逐位覆盖：d2j 自己会插造 dex 里没有的 NEW
+             * （字符串拼接的 StringBuilder 等），逐位对齐会整列错开一位，
+             * 把 A 的类型写到 B 上（实测这么干反而把结构错从 16 处拉到 134 处）。
+             * 所以先按"类型相等"做 LCS 锚点，只在锚点之间长度对得上时配对，
+             * 而且只改"d2j 把类型放宽了"的点位（Object / 枚举基类 / 真实父类）。
+             */
             List<String> dexTypes = dexNewTypes == null
                     ? null : dexNewTypes.get(cn.name + "#" + mn.name + mn.desc);
-            boolean dexAligned = dexTypes != null && dexTypes.size() == allNew.size();
+            int[] toDex = dexTypes == null ? null : align(dexTypes, newTypes);
+
+            // 2) 目标类型：dex 真值优先，推断兜底（推断只补"new Object + Object.<init>"）
             Map<Integer, String> byIndex = null;
-            List<String> targets = new ArrayList<>();
+            List<String> targets = new ArrayList<>(newTypes.size());
             boolean anyTarget = false;
-            for (TypeInsnNode tn : hits) {
+            for (int i = 0; i < newTypes.size(); i++) {
+                String cur = newTypes.get(i);
                 String real = null;
                 boolean fromDex = false;
-                if (dexAligned) {
-                    String t = dexTypes.get(allNew.indexOf(tn));
-                    if (t != null && !"java/lang/Object".equals(t)) {
+                int di = toDex == null ? -1 : toDex[i];
+                if (di >= 0) {
+                    String t = dexTypes.get(di);
+                    if (t != null && lostType(t, cur, superOf)) {
                         real = t;
                         fromDex = true;
                     }
-                }
-                if (real == null) {
+                } else if ("java/lang/Object".equals(cur) && plainObjectInit(newSites.get(i))) {
                     if (byIndex == null) byIndex = infer(cn.name, mn);
-                    String inf = byIndex.get(mn.instructions.indexOf(tn));
+                    String inf = byIndex.get(mn.instructions.indexOf(newSites.get(i)));
                     /*
                      * 推断只信"直接父类是 Object"的：那种点位保留原来的 Object.<init>
-                     * 仍是合法的 super 调用。dex 真值不受这个限制（dex 本来就是
-                     * new 具体类 + Object.<init>，父类链上一定包含 Object）。
+                     * 仍是合法的 super 调用。dex 真值不受这个限制。
                      */
                     if (inf != null && "java/lang/Object".equals(superOf.get(inf))) real = inf;
                 }
                 if (real == null) {
                     targets.add(null);
-                    result.unresolved++;
-                } else {
-                    targets.add(real);
-                    anyTarget = true;
-                    if (fromDex) result.dexSites++;
+                    if ("java/lang/Object".equals(cur)) result.unresolved++;
+                    continue;
                 }
+                targets.add(real);
+                anyTarget = true;
+                if (fromDex) result.dexSites++;
             }
             if (!anyTarget) continue;
 
@@ -237,14 +238,14 @@ public final class DexJvmFix {
                 cpIndex.add(real == null ? -1 : cf.ensureClass(real));
             }
 
-            // 4) 字节级定位：按顺序把 new java/lang/Object 的常量池索引换掉
+            // 4) 字节级定位：按顺序把每处 NEW 的常量池索引换掉
             ClassFile.MethodCode code = cf.code(mn.name, mn.desc);
             if (code == null) {
                 for (String t : targets) if (t != null) result.unresolved++;
                 continue;
             }
             List<Integer> newOffsets = new ArrayList<>();
-            cf.collectNewObjectOffsets(code, newOffsets);
+            cf.collectNewOffsets(code, newOffsets);
             if (newOffsets.size() != targets.size()) {
                 // 字节视角与 ASM 视角对不上：整方法不动，避免错位改坏
                 for (String t : targets) if (t != null) result.unresolved++;
@@ -270,6 +271,86 @@ public final class DexJvmFix {
     }
 
     // ---------------------------------------------------------------- 数据流推断
+
+    /**
+     * d2j 是不是把类型放宽了：{@code byteType} 是 {@code dexType} 的祖先
+     * （或常见基类）。只有这种点位才允许按 dex 真值改 —— 反过来说，
+     * d2j 写出更具体的类型时（它自己造的 StringBuilder 之类）一律不动。
+     */
+    private static boolean lostType(String dexType, String byteType, Map<String, String> superOf) {
+        if (dexType == null || dexType.equals(byteType)) return false;
+        if ("java/lang/Object".equals(byteType)) return true;
+        String s = dexType;
+        for (int k = 0; k < 16 && s != null; k++) {
+            s = superOf.get(s);
+            if (byteType.equals(s)) return true;
+        }
+        return "java/lang/Enum".equals(byteType)
+                || "java/lang/Exception".equals(byteType)
+                || "java/lang/RuntimeException".equals(byteType)
+                || "java/lang/Throwable".equals(byteType)
+                || "java/lang/Error".equals(byteType);
+    }
+
+    /**
+     * 按"类型相等"做 LCS 锚点，把 dex 的 new-instance 序列映射到 d2j 的 NEW 序列。
+     * 锚点之间长度相等才配对，长度不等（d2j 插了/丢了）整段放弃。
+     *
+     * @return 长度 = {@code bytes.size()} 的数组，元素是 dex 下标，-1 表示对不上
+     */
+    private static int[] align(List<String> dex, List<String> bytes) {
+        int n = dex.size(), m = bytes.size();
+        int[] map = new int[m];
+        java.util.Arrays.fill(map, -1);
+        if (n == 0 || m == 0) return map;
+        int[][] lcs = new int[n + 1][m + 1];
+        for (int i = n - 1; i >= 0; i--) {
+            for (int j = m - 1; j >= 0; j--) {
+                lcs[i][j] = dex.get(i).equals(bytes.get(j))
+                        ? lcs[i + 1][j + 1] + 1
+                        : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+            }
+        }
+        List<int[]> anchors = new ArrayList<>();
+        int i = 0, j = 0;
+        while (i < n && j < m) {
+            if (dex.get(i).equals(bytes.get(j))) {
+                anchors.add(new int[]{i, j});
+                i++;
+                j++;
+            } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+                i++;
+            } else {
+                j++;
+            }
+        }
+        int pi = 0, pj = 0;
+        for (int[] a : anchors) {
+            fillGap(map, pi, a[0], pj, a[1]);
+            map[a[1]] = a[0];
+            pi = a[0] + 1;
+            pj = a[1] + 1;
+        }
+        fillGap(map, pi, n, pj, m);
+        return map;
+    }
+
+    private static void fillGap(int[] map, int dFrom, int dTo, int bFrom, int bTo) {
+        if (dTo - dFrom != bTo - bFrom) return;
+        for (int k = 0; k < dTo - dFrom; k++) map[bFrom + k] = dFrom + k;
+    }
+
+    /** 该 NEW 后面紧跟的是不是 "DUP + Object.<init>()V"，即没有类型线索的最小构造。 */
+    private static boolean plainObjectInit(TypeInsnNode tn) {
+        AbstractInsnNode n1 = nextReal(tn.getNext());
+        AbstractInsnNode n2 = n1 == null ? null : nextReal(n1.getNext());
+        if (n1 == null || n1.getOpcode() != Opcodes.DUP || !(n2 instanceof MethodInsnNode)) return false;
+        MethodInsnNode mi = (MethodInsnNode) n2;
+        return mi.getOpcode() == Opcodes.INVOKESPECIAL
+                && "java/lang/Object".equals(mi.owner)
+                && "<init>".equals(mi.name)
+                && "()V".equals(mi.desc);
+    }
 
     /**
      * 数据流推断：给每个 {@code NEW java/lang/Object} 找真实类。
@@ -566,17 +647,13 @@ public final class DexJvmFix {
         }
 
         /** 顺序扫出该方法的 {@code new java/lang/Object} 指令偏移。 */
-        void collectNewObjectOffsets(MethodCode mc, List<Integer> out) {
+        void collectNewOffsets(MethodCode mc, List<Integer> out) {
             int end = mc.codeOffset + mc.codeLength;
             int p = mc.codeOffset;
             while (p < end) {
                 int op = bytes[p] & 0xFF;
                 if (op == 0xBB) {
-                    int idx = ((bytes[p + 1] & 0xFF) << 8) | (bytes[p + 2] & 0xFF);
-                    if (idx > 0 && idx < cpCount && tag[idx] == 7
-                            && "java/lang/Object".equals(utf8[a[idx]])) {
-                        out.add(p);
-                    }
+                    out.add(p);
                     p += 3;
                     continue;
                 }

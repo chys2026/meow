@@ -73,11 +73,18 @@ public final class Dex2JvmInProcess {
      * 遇到 {@code new x3/i} 却按抽象父类 {@code x3/o} 调用的情况就推不出来。
      */
     private static String patch(File out, byte[] srcDex) {
+        String line;
         try {
             DexJvmFix.Result r = DexJvmFix.patchJar(out, DexNewTypes.of(srcDex));
-            System.out.println("[dex2jvm] 修补 new Object：" + (r == null ? "jar 不可读写，保持原样" : r.toString()));
+            line = "[dex2jvm] 修补 new Object：" + (r == null ? "jar 不可读写，保持原样" : r.toString());
         } catch (Throwable t) {
-            System.out.println("[dex2jvm] 修补 new Object 异常：" + t);
+            line = "[dex2jvm] 修补 new Object 异常：" + t;
+        }
+        // 真机上 stdout 基本看不到，走 LogBuffer 才会进 /api/logs 和日志文件
+        System.out.println(line);
+        try {
+            LogBuffer.info("jar", line);
+        } catch (Throwable ignored) {
         }
         return null;
     }

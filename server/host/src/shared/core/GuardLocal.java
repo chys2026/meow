@@ -51,8 +51,9 @@ public final class GuardLocal {
     /**
      * 缓存版本：改 {@code guard_run.c} 的产物语义、或改 dex→class 修补、或改缓存布局时
      * 必须 +1，否则会复用旧缓存。v2：明文 payload 单独缓存 + dex→class 走后台线程。
+     * v3：dex→class 之后接上 {@code DexJvmFix}（new Object / dex 真值），旧缓存必须作废。
      */
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     /** 正在转换的壳（按 md5）→ 完成门闩，保证同一个壳只跑一份。 */
     private static final Map<String, CountDownLatch> RUNNING = new ConcurrentHashMap<>();
