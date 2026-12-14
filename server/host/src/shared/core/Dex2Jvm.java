@@ -309,16 +309,16 @@ public final class Dex2Jvm {
             }
             if (info.hasSpiderClass || info.hasNative) return src;
             /*
-             * ★ iOS 必须按 inproc 判：端上没有 d2j 可执行文件，resolveTool() 恒 null。
-             * 原来这里直接 `if (tool == null) return src` —— guard 解出来的 payload
-             * （只有 classes.dex，没有 class）就永远"转换失败"，站点全空。
-             * run() 里 tool==null 本来就表示"走端内 dex2jar"，这里要放行。
+             * ★ inproc 放行（"tool==null 就走端内 dex2jar"）曾经加过，真机上直接
+             * 卡死在开屏页：这条路径在启动/挂载阶段被每个 dex jar 调用一次，而
+             * Zero 是 -Xint 解释执行，d2j 翻 1000+ 个类是分钟级，且是一次性同步
+             * 阻塞。所以这里**保持原样**：端上没有 d2j 可执行文件就跳过转换。
+             * guard 载荷要走端内转换，得单独做（不能挂在启动路径上）。
              */
-            boolean inproc = inProcessAvailable();
-            File tool = inproc ? null : resolveTool();
-            if (!inproc && tool == null) return src;
+            File tool = resolveTool();
+            if (tool == null) return src;
             String sha = sha256(src);
-            String toolTag = inproc ? "inproc" : toolTag(tool);
+            String toolTag = toolTag(tool);
             File dir = DataPaths.dir("jars/converted").toFile();
             if (!dir.exists() && !dir.mkdirs()) return src;
             File out = new File(dir, sha + "-" + toolTag + "-jvm.jar");
