@@ -496,13 +496,22 @@ static jstring meowNativeGuardDecrypt(JNIEnv *env, jclass cls, jstring jso, jstr
                         env, systemClass, "setProperty",
                         "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
                     if (setProperty != NULL) {
-                        jstring key = (*env)->NewStringUTF(env, "meow.dex2jar.inprocess");
-                        jstring value = (*env)->NewStringUTF(env, "true");
-                        jobject ignored = (*env)->CallStaticObjectMethod(
-                            env, systemClass, setProperty, key, value);
-                        if (ignored) (*env)->DeleteLocalRef(env, ignored);
-                        (*env)->DeleteLocalRef(env, key);
-                        (*env)->DeleteLocalRef(env, value);
+                        /*
+                         * meow.jvmLog：把 stdout/stderr 那个文件的路径交给 Java 侧，
+                         * 让 /api/debug/jvm-log 能读回崩溃现场（iOS 上 JVM fatal 会连
+                         * 进程一起带走，内存日志没了，只剩这个文件）。
+                         */
+                        const char *keys[2] = {"meow.dex2jar.inprocess", "meow.jvmLog"};
+                        const char *vals[2] = {"true", logPath.UTF8String};
+                        for (int i = 0; i < 2; i++) {
+                            jstring key = (*env)->NewStringUTF(env, keys[i]);
+                            jstring value = (*env)->NewStringUTF(env, vals[i] ? vals[i] : "");
+                            jobject ignored = (*env)->CallStaticObjectMethod(
+                                env, systemClass, setProperty, key, value);
+                            if (ignored) (*env)->DeleteLocalRef(env, ignored);
+                            (*env)->DeleteLocalRef(env, key);
+                            (*env)->DeleteLocalRef(env, value);
+                        }
                     }
                     (*env)->DeleteLocalRef(env, systemClass);
                 }

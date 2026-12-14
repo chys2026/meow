@@ -2522,6 +2522,17 @@ public class ApiServer {
             // 运行日志：网页「日志」页签读这里。
             // 必须写在显式路由表里——落到 /api/{site}/{action} 兜底会被
             // 当成站点名 logs 去加载类，报 ClassNotFoundException（信息误导人）。
+            /*
+             * 端内 jvm.log 的尾巴。为什么必须有这个端点：iOS 上 JVM 一旦 fatal
+             * （SIGSEGV/SIGABRT），整个进程死，内存里的 LogBuffer 一起没了 ——
+             * 崩溃现场只剩 Documents/jvm.log（JvmBridge 启动前把 stdout/stderr
+             * 都 dup2 到它，还装了信号处理器写"FATAL signal N"）。
+             * 之前每次"一搜索就闪退"都只能让用户从「文件」App 手动取，慢且容易截断。
+             */
+            if ("/api/debug/jvm-log".equals(path)) {
+                handleJvmLog(ex);
+                return;
+            }
             if ("/api/logs".equals(path)) {
                 routes.LogRoutes.handle(ex);
                 return;
@@ -21746,6 +21757,35 @@ public class ApiServer {
 
     private static void sendJson(HttpExchange ex, int code, String body) throws IOException {
         sendText(ex, code, body, "application/json; charset=utf-8");
+    }
+
+    /**
+     * 返回端内 jvm.log 的尾部（默认末 256KB），诊断 JVM fatal 崩溃用。
+     *
+     * <p>路径由 {@code Meow/JvmBridge.m} 以系统属性 {@code meow.jvmLog} 传入
+     * （它把 stdout/stderr 都 dup2 到这个文件，所以信号导致的死也会留在里面）。
+     * 崩溃后重启，本端点读到的就是**上一次**崩溃的现场 —— 因为文件是 append。
+     */
+    private static void handleJvmLog(HttpExchange ex) throws Exception {
+        String p = System.getProperty("meow.jvmLog", "");
+        java.io.File f = p.isEmpty() ? null : new java.io.File(p);
+        if (f == null || !f.isFile()) {
+            sendJson(ex, 404, "{\"ok\":false,\"msg\":\"jvm.log not found\"}");
+            return;
+        }
+        long len = f.length();
+        long from = Math.max(0L, len - 262144L);
+        byte[] buf = new byte[(int) (len - from)];
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+            raf.seek(from);
+            raf.readFully(buf);
+        }
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("size", len);
+        o.put("from", from);
+        o.put("text", new String(buf, StandardCharsets.UTF_8));
+        sendJson(ex, 200, o.toString());
     }
 
     private static void sendText(HttpExchange ex, int code, String body, String type) throws IOException {
