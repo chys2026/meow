@@ -21,17 +21,17 @@
 > **⚠️ AI end-to-end development notice**
 > Code, documentation, tests and releases in this project are developed with AI end-to-end involvement and may contain changes that were not reviewed line by line by a human. Evaluate upgrade risks yourself: back up data, verify in a test environment, and only then use it in production.
 
-A cross-platform media client: **phone, desktop, TV and NAS share the same sources and playback progress**, with danmaku, live TV and a personal media library.
+A cross-platform media client: **phone, desktop, TV and NAS share the same sources and playback progress**, with danmaku, live TV, a personal media library, in-app casting and DLNA casting.
 
-One JVM host plus one spider jar serves the browser, the Windows desktop app and Android TV at the same time. The backend loads third-party content sources, aggregates search and danmaku, and proxies playback; all three clients share the same Vue frontend.
+One JVM host plus one spider jar serves the browser, Windows / macOS desktop, iOS and Android TV at the same time. The backend loads third-party content sources, aggregates search and danmaku, and proxies playback; all clients share the same Vue frontend.
 
 > **This project ships no content sources. You are responsible for the compliance of what you import.**
 > Media, site configs and danmaku all come from third parties and are imported by you; this project only provides playback and loading capabilities.
 
 ```
-Web  ─┐
-PC   ─┼─→ one JVM host + one spider jar + one set of config semantics
-TV   ─┘
+Browser / PC / TV / phone / NAS ──→ one JVM host + one spider jar + one set of config semantics
+                │
+                └─→ all clients share the same Vue frontend (features and styling)
 ```
 
 The version number is in [`client/package.json`](client/package.json).
