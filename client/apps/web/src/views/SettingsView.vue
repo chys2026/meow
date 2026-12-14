@@ -9336,12 +9336,13 @@ onBeforeUnmount(() => {
           class="rounded-md px-2.5 py-1.5"
           :class="e.ok === false ? 'bg-field/50' : 'bg-field'"
         >
-          <div class="flex flex-wrap items-center gap-2">
-            <!--
-              竖屏不截断仓名（2026-12-10 用户报「多仓源显示看不全名字」）：
-              原来 truncate + flex-1，窄屏上仓名/地址会被省略号吃掉，手机上又
-              没有 hover 看不到 title。改成可换行，整行高度让给完整名字。
-            -->
+          <!--
+            两行制（2026-12-14 用户：「脚本源的提示还是长，把子仓名字都挤成一条了」）：
+            第一行只放仓名 / 当前标记 / 切仓按钮，第二行放结论胶囊 + 补充信息。
+            以前三者一条 flex 行里抢宽度，胶囊一长就把"脚本源"压成竖排单字；
+            现在结论行独占，长句只在自己行里折行，仓名永远不会被挤。
+          -->
+          <div class="flex items-center gap-2">
             <span
               class="min-w-0 flex-1 break-words text-xs"
               :class="e.ok === false ? 'text-ink-3' : 'text-ink'"
@@ -9357,15 +9358,24 @@ onBeforeUnmount(() => {
             >
               当前
             </span>
-            <!--
-              结论胶囊（2026-12-14 用户：提示超长被顶出卡片、时灰时绿）。
-              ① 色调只按"能加载几站"分（见 depotToneClass），不再看 jarKnown；
-              ② min-w-0 + break-words 让长句子在胶囊里折行，不越出卡片右边界；
-              ③ 缺组件之类的补充信息挪到下一行（evidence），不再全塞进胶囊。
-            -->
+            <button
+              v-if="e.ok !== false && !sameRepoUrl(depotActive, e.url)"
+              class="shrink-0 rounded-md bg-card-hover px-2.5 py-1 text-[11px] transition hover:bg-accent/20 hover:text-accent disabled:opacity-40"
+              :disabled="cfgBusy || !!depotSwitchUrl"
+              @click="importDepotEntry(e)"
+            >
+              {{ depotSwitchUrl === e.url ? '切换中…' : '切到这个仓' }}
+            </button>
+          </div>
+          <!--
+            第二行：结论。色调只按"能加载几站"分（见 depotToneClass），
+            不再是"没内置 jar 就涂灰"；胶囊 min-w-0 + break-words 自己折行；
+            缺组件（evidence）跟在胶囊后面，放不下就换行，不再塞进胶囊里。
+          -->
+          <div class="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <span
               v-if="e.ok"
-              class="min-w-0 max-w-full shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"
+              class="min-w-0 max-w-full rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"
               :class="depotToneClass(e)"
               :title="
                 e.hintDetail ||
@@ -9378,28 +9388,17 @@ onBeforeUnmount(() => {
             </span>
             <span
               v-else-if="e.ok === false"
-              class="min-w-0 shrink-0 break-words text-[10px]"
+              class="min-w-0 break-words text-[10px]"
               :class="e.timeout ? 'text-warn' : 'text-ink-3'"
               :title="e.url"
             >{{ e.timeout ? '探测超时（仓可能只是慢）' : e.error || '不可用' }}</span>
             <!-- 缓存里"直接导入索引"生成的条目还没探测过：允许先切，数字等刷新探测 -->
-            <span v-else class="shrink-0 text-[10px] text-ink-3">未探测</span>
-            <button
-              v-if="e.ok !== false && !sameRepoUrl(depotActive, e.url)"
-              class="shrink-0 rounded-md bg-card-hover px-2.5 py-1 text-[11px] transition hover:bg-accent/20 hover:text-accent disabled:opacity-40"
-              :disabled="cfgBusy || !!depotSwitchUrl"
-              @click="importDepotEntry(e)"
-            >
-              {{ depotSwitchUrl === e.url ? '切换中…' : '切到这个仓' }}
-            </button>
+            <span v-else class="text-[10px] text-ink-3">未探测</span>
+            <span
+              v-if="e.ok && e.evidence"
+              class="min-w-0 break-words text-[10px] leading-snug text-ink-3"
+            >{{ e.evidence }}</span>
           </div>
-          <!-- 缺哪个运行时 / 要换源包：单独一行，放得下就一行，放不下自己折行 -->
-          <p
-            v-if="e.ok && e.evidence"
-            class="mt-0.5 break-words text-[10px] leading-snug text-ink-3"
-          >
-            {{ e.evidence }}
-          </p>
         </div>
         <p class="text-[11px] leading-relaxed text-ink-3">
           探测数的是「按现在的源包能带起来多少站」，不代表今天一定能搜到片。

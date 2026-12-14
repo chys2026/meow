@@ -369,9 +369,19 @@ describe('多仓探测列表：旧口径提示收口 + 胶囊色调 + 切仓 loa
     )
   })
 
-  it('长提示不再顶出卡片：胶囊可折行，补充信息单独一行', () => {
-    expect(settings).toContain('class="min-w-0 max-w-full shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"')
+  it('仓名不会被长提示挤成竖排：结论独占第二行', () => {
+    // 第一行只有仓名 / 当前 / 切仓按钮
+    expect(settings).toContain('class="flex items-center gap-2"')
+    // 第二行才是胶囊 + evidence，各自 break-words 折行
+    expect(settings).toContain(
+      'class="min-w-0 max-w-full rounded-full px-2 py-0.5 text-[10px] leading-snug break-words"',
+    )
     expect(settings).toContain('v-if="e.ok && e.evidence"')
+    // 2026-12-14 用户：「脚本源的提示还是长，把子仓名字都挤成一条了」
+    // 仓名/胶囊/按钮不能再挤在同一条 flex 行里
+    expect(settings, '旧的一条行写法要清掉').not.toContain(
+      'class="min-w-[4.5rem] flex-1 break-words text-xs"',
+    )
     expect(api).toContain('evidence?: string')
   })
 
