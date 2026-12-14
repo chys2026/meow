@@ -3157,6 +3157,8 @@ const cfgSummary = ref<{
   url: string
   /** A4：这次导入来自多仓里的哪个仓（单仓导入为空） */
   repoName?: string
+  /** JVM 转换摘要：partial>0 = 有坏类被剔除，但产物仍可用 */
+  dex2jvm?: ConfigImportResult['dex2jvm']
 } | null>(null)
 /** 导入后的可行动结论（「已写入 N 站，当前只有 M 站可用」） */
 const cfgHint = ref('')
@@ -4274,6 +4276,7 @@ async function doImportConfig() {
       total: r.totalSites || 0,
       url,
       repoName: pendingRepoName.value || undefined,
+      dex2jvm: r.dex2jvm,
     }
     cfgSkipped.value = r.skipped || []
     cfgHint.value = r.hint || ''
@@ -9144,6 +9147,9 @@ onBeforeUnmount(() => {
         </template>{{ cfgSummary.sites }}/{{ cfgSummary.total }} 站
         <span v-if="cfgSummary.url" class="ml-1 break-all font-mono opacity-70">
           {{ cfgSummary.url }}
+        </span>
+        <span v-if="cfgSummary.dex2jvm?.partial" class="ml-1 text-warn">
+          · JVM 部分转换：剔除 {{ cfgSummary.dex2jvm.removedClasses || 0 }} 个坏类（其余站可用）
         </span>
       </p>
       <!--
