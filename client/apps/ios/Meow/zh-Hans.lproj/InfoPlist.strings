@@ -1,0 +1,3 @@
+/* 桌面显示名（中文）。主 Info.plist 里的 CFBundleDisplayName 必须是 ASCII，
+   否则 SideStore/AltStore 新建 App ID 时会被 Apple 拒（appIdName 只收 ASCII）。 */
+"CFBundleDisplayName" = "猫窝";

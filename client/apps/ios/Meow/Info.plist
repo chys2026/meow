@@ -4,8 +4,13 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
+    <!--
+      必须是 ASCII：SideStore / AltStore 这类工具新建 App ID 时会把这个值当作
+      appIdName 提交，Apple 只收 ASCII，中文会被拒（issue #26）。中文名放在
+      zh-Hans.lproj/InfoPlist.strings 里，桌面照样显示「猫窝」。
+    -->
     <key>CFBundleDisplayName</key>
-    <string>猫窝</string>
+    <string>Meow</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
