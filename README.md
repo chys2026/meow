@@ -97,19 +97,51 @@ meow/
 
 ---
 
-## 参考项目
+## 致谢与上游
 
-以下项目只作协议、契约与交互参考，不作为运行时依赖：
+本项目站在这些开源项目的肩膀上。按使用方式分三类，各自的许可与署名归原作者所有。
+
+### A. 代码派生 / 嵌入组件
+
+以下项目的代码或其产物直接进入本项目（部分受 Copyleft 约束，衍生分发时须遵守其许可）：
+
+| 项目 | 用途 | 许可 |
+|---|---|---|
+| [Fongmi/TV](https://github.com/Fongmi/TV) | `com/github/catvod/` 派生源码与 QuickJS wrapper，TV 端契约（`/config.json` 九字段、`spider;md5` 语义） | GPL-3.0 |
+| [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | 弹幕聚合协议与二进制载荷、两段式取弹幕 | AGPL-3.0 |
+| [FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider) | spider jar 的 class 结构与 `Class.forName` 动态加载模型参考 | — |
+| [pxb1988/dex2jar](https://github.com/pxb1988/dex2jar) | dex→class 转换，用于 JVM 加载外部源包（`Dex2Jvm` 与插件内 tools） | Apache-2.0 |
+
+### B. 随包分发的第三方运行时
+
+以下运行时的二进制件随各端安装包分发（来自上游 Release 或按上游脚本构建），本项目不修改其授权条款：
+
+| 项目 | 用途 | 许可 |
+|---|---|---|
+| [Oct4Pie/lib-openjdk-9-ios](https://github.com/Oct4Pie/lib-openjdk-9-ios) | iOS 端 JVM（OpenJDK 9 Zero 静态库），fork 自 openjdk/mobile | GPLv2+CPE |
+| [openjdk/mobile](https://github.com/openjdk/mobile) | 上述 JVM 的上游源 | 双重许可 |
+| [nodejs-mobile/nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile) | TV `:node` 进程与 iOS drpy / 弹幕运行时 | MIT |
+| [beeware/Python-Apple-support](https://github.com/beeware/Python-Apple-support) | iOS / TV 端 CPython 预编译件（`.py` 扩展源） | PSF |
+| [videolan/vlc](https://github.com/videolan/vlc) | iOS 原生播放器 MobileVLCKit | LGPL |
+
+> 各端随包运行时的完整许可与声明见 `client/apps/ios/THIRD-PARTY-NOTICES.md`。
+
+### C. 只读参考
+
+以下项目只作协议、契约与交互参考，不作为运行时依赖，公开库不包含其源码：
 
 | 项目 | 参考了什么 |
 |---|---|
-| [Fongmi/TV](https://github.com/Fongmi/TV) | TV 端契约、`/config.json` 九字段、`spider;md5` 语义 |
-| [Fongmi/CatVodSpider](https://github.com/Fongmi/CatVodSpider) | spider jar 的 class 结构与动态加载模型 |
-| [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | 弹幕聚合协议与两段式取弹幕 |
+| [xyoye/DanDanPlayForAndroid](https://github.com/xyoye/DanDanPlayForAndroid) | 弹幕轨道调度与密度控制 |
 | [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) | 选线规则与季数感知过滤思路 |
 | [MoonTechLab/LunaTV](https://github.com/MoonTechLab/LunaTV) | 用户态存储接口化思路 |
+| [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) | TV 返回键三层语义、长按连发、控制条显隐 |
+| [l429609201/misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server) | 弹幕服务协议差异对比 |
+| [motao123/webtv](https://github.com/motao123/webtv) | Android 客户端源管理、直播、drpy 支持机制对照 |
+| [Nwflower/Reims-Go](https://github.com/Nwflower/Reims-Go) | macOS 虚拟构建机方案 |
+| [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) | QQ 群答疑 bot 方案（bot 独立部署，不入库） |
 
-> 以上项目提供了创作思路与方向，还有一些提供参考的未标注项目，感谢他们的开源！
+> 感谢以上所有项目，以及众多提供参考但未逐一标注的开源工作。
 
 ---
 
