@@ -223,8 +223,10 @@ describe('远程调试并入维护', () => {
     expect(maintAt, '找不到维护区').toBeGreaterThan(-1)
     expect(src.slice(maintAt), '维护区里没有远程调试').toContain('远程调试')
     const debugAt = src.indexOf('远程调试', maintAt)
-    const backupAt = src.indexOf('备份与诊断', maintAt)
-    expect(debugAt, '远程调试不在备份与诊断上方').toBeLessThan(backupAt)
+    // 2026-12-15 拆行：「备份与诊断」拆成「备份」「排障」两行（导出/导入 vs 复制诊断/重载界面）
+    const backupAt = src.indexOf('>备份</span>', maintAt)
+    expect(backupAt, '维护区里没有「备份」分组').toBeGreaterThan(maintAt)
+    expect(debugAt, '远程调试不在备份行上方').toBeLessThan(backupAt)
   })
 })
 

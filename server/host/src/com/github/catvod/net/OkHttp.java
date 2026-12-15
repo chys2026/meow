@@ -104,6 +104,11 @@ public class OkHttp {
     }
 
     private static Dns safeDns() {
-        return Dns.SYSTEM;
+        /*
+         * 原来直接 Dns.SYSTEM。系统 DNS 半死时 getAllByName 能挂 25~30s，
+         * 而 OkHttp 的 connectTimeout 不覆盖解析阶段 —— 站点首页就卡在这。
+         * core.SafeDns 给系统解析套了超时预算，失败再走 DoH（ali 纯 IP）。
+         */
+        return core.SafeDns.INSTANCE;
     }
 }

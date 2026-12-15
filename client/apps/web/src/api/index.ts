@@ -443,7 +443,12 @@ export async function initBackend(
       // 结果是首页显示"后端未连接"（实测踩过）。
       const nowManual = readManualForDesktop()
       if (nowManual && !isLoopbackUrl(nowManual)) return info
-      const backend = info.plugins.find((p) => p.required)
+      /*
+       * 只认**已安装**的 required 插件。残留目录（如 `apiserver.bak-158`）
+       * 里同样有完整的 required/manifest，2026-12-15 实测它会让这里误判
+       * 「后端存在但还没起来」，把启动页硬生生卡满 60 秒。
+       */
+      const backend = info.plugins.find((p) => p.required && p.installed)
       // ★ 完全没装后端插件：立刻返回。
       //   否则会在这里死等 60 秒（界面卡在"正在启动后端…"），
       //   而用户真正该做的是去设置页下载插件。

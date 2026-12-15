@@ -83,6 +83,8 @@ server/host/src/shared/core/ConfigText.java
 server/host/src/shared/core/DataPaths.java
 server/host/src/shared/core/Dex2Jvm.java
 server/host/src/shared/core/DexJvmFix.java
+server/host/src/shared/core/DexStub.java
+server/host/src/shared/core/SafeDns.java
 server/host/src/shared/core/Doh.java
 server/host/src/shared/core/EgressStats.java
 server/host/src/shared/core/EgressObserver.java

@@ -403,6 +403,20 @@ public final class Dex2Jvm {
          * 只看「有 spider 类」会把它当好的继续用。
          */
         File marker = new File(f.getParentFile(), f.getName() + CLEAN_MARKER);
+        /*
+         * ★ 2026-12-15：作废"只删不补"的旧缓存。
+         *
+         * 旧版本 sanitize 只把坏类删掉、不补占位实现。这种 jar 会被判为"有 spider
+         * 类、可校验"从而一直命中缓存，于是「初忆」源那 40 个 PySite 站点永远全空，
+         * 换多少版客户端都没用（缓存不在安装包里）。标记里没有 stub= 就说明是旧口径，
+         * 直接当无效，让它重新转换一遍（顺带走新的补占位逻辑）。
+         */
+        if (marker.isFile() && isLegacyCleanMarker(marker)) {
+            f.delete();
+            marker.delete();
+            LogBuffer.info("dex2jvm", "旧缓存只删坏类未补占位，作废重转: " + f.getName());
+            return null;
+        }
         if (!marker.isFile()) {
             SanitizeResult clean = sanitizeJar(f);
             if (clean.removed > 0 && validate(f) != null) return null;
@@ -418,12 +432,22 @@ public final class Dex2Jvm {
         if (jar == null || clean == null || !clean.ok) return;
         File marker = new File(jar.getParentFile(), jar.getName() + CLEAN_MARKER);
         String note = clean.removed > 0
-                ? "removed=" + clean.removed + ":" + clean.names
-                : "ok";
+                ? "removed=" + clean.removed + ":stub=" + clean.stub + ":" + clean.names
+                : "ok:stub=" + clean.stub;
         try {
             Files.write(marker.toPath(), note.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable ignored) {
             // 缓存目录不可写：下次再扫一遍，不影响正确性
+        }
+    }
+
+    /** 旧口径的 clean 标记：剔除过坏类，但没有记 stub=（只删不补）。 */
+    private static boolean isLegacyCleanMarker(File marker) {
+        try {
+            String s = new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8);
+            return s.startsWith("removed=") && !s.contains("stub=");
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -516,9 +540,21 @@ public final class Dex2Jvm {
         }
         int shown = Math.min(5, bad.size());
         String names = String.join(", ", bad.subList(0, shown));
+        /*
+         * ★ 2026-12-15：剔除之后必须补占位（见 DexStub）。
+         *
+         * 只删不补的后果实测过一次：「初忆」源（66 站）在 JVM 端站点全空 ——
+         * 被删的 bean/bili/<混淆名> 是字符串解码器，PySite 的静态块调它解 UA，
+         * 类没了就 ExceptionInInitializerError，40 个 PySite 子类跟着
+         * NoClassDefFoundError。补一个签名一致的壳之后，PySite 能起来，
+         * 只有真正用到解码结果的方法降级。
+         */
+        DexStub.Result stub = DexStub.fill(jar, bad);
         LogBuffer.warn("dex2jvm", "剔除 " + bad.size()
-                + " 个无法校验的类（ClassFormatError）: " + names);
-        return new SanitizeResult(bad.size(), names);
+                + " 个无法校验的类（ClassFormatError）: " + names
+                + (stub.classes > 0 ? "；已补 " + stub : ""));
+        String detail = stub.classes > 0 ? names + "（占位 " + stub.classes + " 类）" : names;
+        return new SanitizeResult(bad.size(), detail, true, stub.classes);
     }
 
     private static boolean isFormatError(Throwable t) {
@@ -857,15 +893,22 @@ public final class Dex2Jvm {
         final int removed;
         final String names;
         final boolean ok;
+        /** 补上的占位类个数（0 = 只删没补或没有坏类）。 */
+        final int stub;
 
         SanitizeResult(int removed, String names) {
-            this(removed, names, true);
+            this(removed, names, true, 0);
         }
 
         SanitizeResult(int removed, String names, boolean ok) {
+            this(removed, names, ok, 0);
+        }
+
+        SanitizeResult(int removed, String names, boolean ok, int stub) {
             this.removed = removed;
             this.names = names == null ? "" : names;
             this.ok = ok;
+            this.stub = stub;
         }
     }
 

@@ -147,6 +147,19 @@ fn is_tool(m: &Manifest) -> bool {
     m.args.iter().any(|a| a.contains("{script}"))
 }
 
+/// 是否为"不该出现在插件列表里"的残留目录。
+///
+/// 2026-12-15 实测：`plugins/apiserver.bak-158`、`apiserver.bak-159` 这种
+/// 带版本后缀的旧目录，只判 `ends_with(".bak")` 会漏掉 —— 插件列表里出现
+/// 三份「影视后端」，而卸载按 `plugins/{id}` 删目录，用户点「卸载」毫无反应。
+/// 所以标记词命中即跳过，不要求出现在结尾。
+fn is_residual_dir(name: &str) -> bool {
+    const MARKERS: [&str; 3] = [".bak", ".tmp", ".old"];
+    name.starts_with('.')
+        || name == "download-cache"
+        || MARKERS.iter().any(|m| name.contains(m))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Inject {
     pub target: String,
@@ -257,14 +270,11 @@ impl PluginManager {
          *
          * 判据放在"是不是目录"之后、"有没有 manifest"之前：
          * 这些名字本来就不该被当成插件，不该依赖里面有没有 manifest。
+         *
+         * 2026-12-15 补充：带版本后缀的残留（`apiserver.bak-158`）也算，
+         * 判据见 `is_residual_dir`。
          */
-        let skip = |name: &str| -> bool {
-            name.ends_with(".bak")
-                || name.ends_with(".tmp")
-                || name.ends_with(".old")
-                || name.starts_with('.')
-                || name == "download-cache"
-        };
+        let skip = is_residual_dir;
         for entry in entries.flatten() {
             let dir = entry.path();
             if !dir.is_dir() {
@@ -1031,7 +1041,7 @@ fn inject_value(target: &Path, key: &str, value: &str, force: bool) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{exe_under, inject_value};
+    use super::{exe_under, inject_value, is_residual_dir};
     use std::path::PathBuf;
 
     /// 注入语义（2026-11-28 中期分层后）：
@@ -1124,5 +1134,27 @@ mod tests {
     #[test]
     fn exe_under_rejects_empty_dir() {
         assert!(!exe_under(r"C:\x\java.exe", ""));
+    }
+
+    /// 升级残留目录不能当成插件列出来。
+    ///
+    /// 实测现场（2026-12-15）：`plugins/apiserver.bak-158` 与 `-159` 各带
+    /// 一份完整 manifest，列表里出现三份「影视后端」，且哪份都删不掉。
+    #[test]
+    fn residual_dirs_are_skipped() {
+        for name in [
+            "apiserver.bak-158",
+            "apiserver.bak-159",
+            "apiserver.bak",
+            "drpy.tmp",
+            "node.old",
+            "download-cache",
+            ".hidden",
+        ] {
+            assert!(is_residual_dir(name), "{name} 应被跳过");
+        }
+        for name in ["apiserver", "danmu-api", "drpy", "node", "pyrt", "ffmpeg"] {
+            assert!(!is_residual_dir(name), "{name} 是正常插件目录，不该跳过");
+        }
     }
 }

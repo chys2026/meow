@@ -2482,6 +2482,11 @@ public class ApiServer {
                 routes.PanRoutes.handleCookie(ex);
                 return;
             }
+            // 账号密码登录（123 云盘）：服务端直连 login.123pan.com 换 Token
+            if ("/api/pan/login".equals(path)) {
+                routes.PanRoutes.handleLogin(ex);
+                return;
+            }
             if ("/api/webdav".equals(path)) {
                 routes.LibraryRoutes.handleWebdav(ex);
                 return;

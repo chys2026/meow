@@ -143,12 +143,19 @@ describe('插件列表不显示重复（.bak 等残留目录）', () => {
     const start = rs.indexOf('pub fn discover(')
     expect(start).toBeGreaterThan(-1)
     const body = rs.slice(start, start + 3000)
-    expect(body).toContain('.ends_with(".bak")')
-    expect(body).toContain('.ends_with(".tmp")')
-    const skipIdx = body.indexOf('.ends_with(".bak")')
+    /*
+     * 2026-12-15 改判据：残留目录带版本后缀（`apiserver.bak-158`），
+     * 只判 `ends_with(".bak")` 会漏 → 插件列表出现三份「影视后端」且删不掉。
+     * 现在判据抽成 `is_residual_dir`（标记词 contains），discover 只调它；
+     * 标记词本身由 Rust 侧单测 `residual_dirs_are_skipped` 守。
+     */
+    expect(body).toContain('is_residual_dir')
+    const skipIdx = body.indexOf('is_residual_dir')
     const mfIdx = body.indexOf('dir.join("manifest.json")')
     expect(skipIdx).toBeGreaterThan(-1)
     expect(mfIdx).toBeGreaterThan(-1)
     expect(skipIdx).toBeLessThan(mfIdx)
+    expect(rs).toContain('fn is_residual_dir')
+    expect(rs).toContain('name.contains(m)')
   })
 })

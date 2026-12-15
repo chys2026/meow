@@ -12,7 +12,7 @@ import { THEME_MODES, THEME_STYLES, resolveMode } from '@/stores/theme'
 import { currentShell, isIosShell, iosShellInfo } from '@/compat/shell'
 import { uaText } from '@/compat/ua'
 import { fetchServerLogs } from '@/api/logs'
-import { fetchPanStatus } from '@/api/pan'
+import { fetchPanStatus, type PanSiteStatus } from '@/api/pan'
 import { detectFpkShell } from '@/api/fpkUpgrade'
 import type { TileAction } from '@/components/common/tile'
 import {
@@ -1988,24 +1988,38 @@ watch(
   { immediate: true },
 )
 
-// ---------------------------------------------------------------- 网盘扫码登录（PC/Web）
-/** 夸克等网盘源的登录态。null = 还没查（不显示"未登录"，避免闪一下） */
+// ---------------------------------------------------------------- 网盘登录（PC/Web/iOS）
+/** 各网盘登录态。null = 还没查（不显示"未登录"，避免闪一下） */
 const panLoginOpen = ref(false)
-const panLoggedIn = ref<boolean | null>(null)
+const panSites = ref<PanSiteStatus[] | null>(null)
 /**
- * TV 壳不显示这个入口：它的 jar 扫码弹窗是 Android 原生 AlertDialog，
+ * TV 壳不显示这个入口：它的 jar 登录界面是 Android 原生 AlertDialog，
  * 本来就弹得出来；再给一个 Web 弹层只会让用户不知道点哪个。
  * 手机跑 TV 壳（isTvShell）同样按 TV 处理。
  */
 const panLoginSupported = currentShell() !== 'tv'
+/** 播放区摘要：登录了几个 / 共几个可登录的（天翼这类做不了的单独排除） */
+const panLoggedCount = computed(
+  () => (panSites.value || []).filter((s) => s.loggedIn && s.kind !== 'unsupported').length,
+)
+const panLoginableCount = computed(
+  () => (panSites.value || []).filter((s) => s.kind !== 'unsupported').length,
+)
+const panSummary = computed(() => {
+  if (panSites.value === null) return ''
+  if (!panLoginableCount.value) return ''
+  if (!panLoggedCount.value) return '都未登录'
+  if (panLoggedCount.value === panLoginableCount.value) return `${panLoggedCount.value} 个已登录`
+  return `${panLoggedCount.value}/${panLoginableCount.value} 已登录`
+})
 
 async function refreshPanStatus(): Promise<void> {
   try {
     const r = await fetchPanStatus()
-    panLoggedIn.value = !!r.sites?.find((s) => s.id === 'quark')?.loggedIn
+    panSites.value = r.sites || []
   } catch {
     // 老后端 / 后端离线：不显示状态，入口仍然保留（点开时再报错）
-    panLoggedIn.value = null
+    panSites.value = null
   }
 }
 
@@ -6869,6 +6883,25 @@ watch(activeSec, (id) => {
 /** 手动点击后短暂锁住滚动监听，避免平滑滚动过程中高亮来回跳 */
 let navLock = 0
 /**
+ * 导航序号：每次"跳分区"自增，延迟任务发现序号变了就放弃。
+ *
+ * 2026-12-15 录屏实测：`jumpToEl` 会在 0/rAF/260/700/1200ms 各写一次 scrollTop，
+ * 连续点两个分类时，上一次点击的 700/1200ms 写入会把容器再拽回上一个分类，
+ * 两次点击的校正互相拉扯 —— 表现为「播放↔弹幕」来回跳 3 次、每次约 350px，
+ * 左栏高亮也跟着翻。加令牌后只有最后一次点击的校正会执行。
+ */
+let navSeq = 0
+/** 导航的一次性定时器：新导航或用户手动滚动时统一清掉，避免遗留写入 */
+const navTimers: number[] = []
+function clearNavTimers() {
+  for (const t of navTimers) window.clearTimeout(t)
+  navTimers.length = 0
+}
+/** 统一的导航定时器入口：新导航/离页时一次清空 */
+function scheduleNav(fn: () => void, ms: number) {
+  navTimers.push(window.setTimeout(fn, ms))
+}
+/**
  * 遥控器移焦点引起的滚动，在此刻之前不算"用户在浏览"。
  *
  * 与 {@link navLock} 分开：navLock 是"点击左导航后等滚动落定"，
@@ -7202,10 +7235,15 @@ async function gotoSet(h: SetHit) {
 async function scrollToSec(id: string) {
   const el = document.querySelector<HTMLElement>(`section[data-sec="${id}"]`)
   if (!el) return
+  // 这一次导航的身份：后续所有延迟任务都要核对它
+  const seq = ++navSeq
+  clearNavTimers()
   activeSec.value = id
   lastNavSec.value = id
   // 所有分区都已挂载（不再懒挂载），只需等一帧让 DOM 稳定再算落点
   await nextTick()
+  // 等 DOM 这一帧里可能又点了别的分类：直接放弃，别闪错目标
+  if (seq !== navSeq) return
   // 进"数据与维护"时刷新一次缓存统计：数字是文案的一部分，
   // 不刷新会一直显示上次打开时的旧值
   if (id === 'maint') void loadSearchCacheStats()
@@ -7220,10 +7258,13 @@ async function scrollToSec(id: string) {
   navLock = Date.now() + 1200
   // 立刻闪：目标是"确认落点"，早一点开始用户才不会觉得"点了没反应"
   flashSection(el)
-  jumpToEl(el)
+  jumpToEl(el, seq)
   // 校正结束后把高亮/选中钉回目标（防止 spy 抢写）
   for (const at of [350, 800]) {
-    window.setTimeout(() => {
+    scheduleNav(() => {
+      // 旧点击的定时器不许再改高亮：navLock 会被新点击延长，
+      // 只判时间的话上一次点击仍能通过（2026-12-15 录屏：高亮 06→05 回跳）
+      if (seq !== navSeq) return
       if (Date.now() < navLock) {
         activeSec.value = id
         lastNavSec.value = id
@@ -7244,7 +7285,7 @@ async function scrollToSec(id: string) {
  * 正确关系：目标在容器内容坐标里的位置
  *   = 当前容器滚动量 + (目标视口位置 - 容器视口位置)
  */
-function jumpToEl(el: HTMLElement) {
+function jumpToEl(el: HTMLElement, seq = navSeq) {
   const offset = stickyTopOffset()
   /*
    * ★ 用**瞬时滚动**，不用 smooth（2026-11-26 真机：点胶囊滚动到一半又被
@@ -7256,6 +7297,8 @@ function jumpToEl(el: HTMLElement) {
    *   微量修正（顶栏/胶囊条高度、异步内容把目标推移）。
    */
   const apply = () => {
+    // 已经换成别的导航（或用户手动滚动）就别再写了，否则会把页面拽回去
+    if (seq !== navSeq) return
     const c = contentRef.value
     const useContainer = !!c && c.scrollHeight > c.clientHeight + 1
     if (useContainer) {
@@ -7273,14 +7316,17 @@ function jumpToEl(el: HTMLElement) {
   }
   apply()
   requestAnimationFrame(apply)
-  window.setTimeout(apply, 260)
+  scheduleNav(apply, 260)
   /*
    * 再补两次：分区内容第一次挂载（visitedSec）会把上方分区撑高，
    * 目标被顶到胶囊下面。只到 260ms 时部分异步内容（统计/列表）还没渲染完，
    * 落点会偏；这两次只做位置校正，不重新闪框。
+   *
+   * ★ 2026-12-15：这三次延迟写入统一走 scheduleNav，由 navSeq 判活；
+   *   连续点两个分类时旧定时器会自动放弃，不再互相拉扯。
    */
-  window.setTimeout(apply, 700)
-  window.setTimeout(apply, 1200)
+  scheduleNav(apply, 700)
+  scheduleNav(apply, 1200)
 }
 
 /**
@@ -7328,6 +7374,9 @@ function stickyTopOffset(): number {
 async function gotoSelector(sel: string) {
   const el = document.querySelector<HTMLElement>(sel)
   if (!el) return
+  // 与点左导航共用同一套令牌：跨区跳转也不能被上一次点击的校正拉回去
+  const seq = ++navSeq
+  clearNavTimers()
   const sec = el.closest<HTMLElement>('section[data-sec]')
   const id = sec?.dataset.sec
   if (id) {
@@ -7335,9 +7384,10 @@ async function gotoSelector(sel: string) {
     lastNavSec.value = id
   }
   await nextTick()
+  if (seq !== navSeq) return
   navLock = Date.now() + 1200
   flashSection(el)
-  jumpToEl(el)
+  jumpToEl(el, seq)
   /*
    * TV：跳转后必须把焦点一起交过去。
    *
@@ -7550,7 +7600,9 @@ onMounted(() => {
   // 只挂 window 时，容器内滚动不会冒泡到 window（scroll 不冒泡），
   // 用 capture 虽然能收到，但事件 target 判断容易出错，直接挂更稳。
   const c = contentRef.value
-  if (c) c.addEventListener('scroll', onScrollSpy, { passive: true })
+  if (c) {
+    c.addEventListener('scroll', onScrollSpy, { passive: true })
+  }
   window.addEventListener('scroll', onScrollSpy, { passive: true })
   window.addEventListener('meow:tv-focus', onTvFocus)
   window.addEventListener('meow:prefs', onPrefsChanged)
@@ -7593,6 +7645,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('meow:sync-pull-error', onPullErrorChanged)
   window.removeEventListener('scroll', onScrollSpy)
   contentRef.value?.removeEventListener('scroll', onScrollSpy)
+  // 离页后遗留的导航定时器不该再写滚动/高亮
+  clearNavTimers()
 })
 </script>
 
@@ -8915,33 +8969,8 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ── 网盘登录 ──
-        PC/Web 的扫码入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有
-        UI 层，播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、
-        前端显示并轮询，登录结果写回 jar 的 cookie 读取链。
-        TV 壳不显示：它有 jar 的原生扫码弹窗，多一个入口只会让用户困惑。 -->
-      <template v-if="panLoginSupported">
-        <div class="set-sub mt-3 border-t border-line pt-3">
-          <span class="font-medium text-ink-2">网盘登录</span>
-          <span>夸克等网盘源需要登录后才能取到播放地址</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            class="rounded-md border border-line bg-field px-2.5 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover"
-            title="用手机夸克 APP 扫码，完成后自动保存登录状态"
-            @click="panLoginOpen = true"
-          >
-            登录夸克网盘
-          </button>
-          <span
-            v-if="panLoggedIn !== null"
-            class="text-[11px]"
-            :class="panLoggedIn ? 'text-ok' : 'text-ink-3'"
-          >
-            {{ panLoggedIn ? '已登录' : '未登录' }}
-          </span>
-        </div>
-      </template>
+      <!-- 网盘登录已挪到「播放」区（2026-12-15）：扫码只为取播放直链，
+           与配源不是一件事，放在源列表下面会被当成配源步骤。 -->
 
       <p v-if="depotMsg && !depotDetached" class="mt-1.5 text-[11px] text-ink-3">{{ depotMsg }}</p>
 
@@ -9934,6 +9963,36 @@ onBeforeUnmount(() => {
         <h2 class="set-title">播放</h2>
         <span class="set-hint">画面适配 · 连播 · 片头片尾</span>
       </div>
+
+      <!-- ── 网盘登录 ──
+        2026-12-15 用户口径：这块原来挂在「搜索与源」里，语义不对 —— 扫码登录
+        只服务"取播放直链"，跟配置源是两件事，放在源列表下面会让人以为它是配源步骤。
+        现在挪进「播放」，紧挨画面/连播这些播放相关开关。
+
+        PC/Web 专属入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有 UI 层，
+        播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、前端显示并轮询，
+        登录结果写回 jar 的 cookie 读取链。TV 壳不显示：它有 jar 的原生扫码弹窗。 -->
+      <template v-if="panLoginSupported">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">网盘登录</span>
+          <span>夸克、UC、百度、阿里、123 等网盘源要先登录，取播放地址才不会报「未登录」</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            tabindex="0"
+            class="rounded-md border border-line bg-field px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
+            title="按网盘分别登录：夸克扫码，其余粘贴 Cookie/Token 或账号密码"
+            @click="panLoginOpen = true"
+          >
+            登录网盘
+          </button>
+          <span v-if="panSummary" class="text-[11px]" :class="panLoggedCount ? 'text-ok' : 'text-ink-3'">
+            {{ panSummary }}
+          </span>
+          <span class="text-[11px] text-ink-3">播放页遇到未登录也会自动弹出对应的登录框</span>
+        </div>
+      </template>
 
       <div class="set-grid">
         <TileSelect
@@ -11406,7 +11465,7 @@ onBeforeUnmount(() => {
           <template v-else-if="debugPlatform === 'ios'">
             开关关闭时网关只接受本机请求；打开后局域网 PC 用上面的地址直连（非本机请求
             都要带令牌），每次开启都会生成新令牌。App 切后台会被系统挂起，调试期间请保持前台。
-            「图片全碎 / 按钮没反应」先试「备份与诊断」里的「重载界面」。
+            「图片全碎 / 按钮没反应」先试「维护」里的「重载界面」。
           </template>
           <template v-else>
             只监听 127.0.0.1，不对外网开放。
@@ -11526,35 +11585,28 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      <!--
+        2026-12-15 用户：原来「备份与诊断」一行塞了导出/导入/复制诊断/重载界面四
+        个按钮，功能不是一类 —— 备份是"搬走设置"，另外两个是"现场坏了先救一下"。
+        拆成两行：备份（导出/导入）+ 排障（复制诊断/重载界面，仅 iOS）。
+      -->
       <div class="set-sub mt-3 border-t border-line pt-3">
-        <span class="font-medium text-ink-2">备份与诊断</span>
-        <span>备份可搬走；日志与重置用来排障</span>
+        <span class="font-medium text-ink-2">备份</span>
+        <span>导出成文件带走，换机或重装后导回来</span>
         <span class="flex-1" />
-        <div class="flex items-center gap-1">
-          <!-- iOS 排障：诊断信息与重载入口从「调试」区移到这里（TV 没有这两项，
-               调试区保持两端一致：状态 / 开关 / 地址 / 令牌） -->
+        <div class="flex items-center gap-1.5">
           <button
-            v-if="ios"
-            class="rounded-md px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
-            @click="copyIosDiagnostics()"
-          >
-            复制诊断
-          </button>
-          <button
-            v-if="ios"
-            class="rounded-md px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
-            @click="reloadWebView()"
-          >
-            重载界面
-          </button>
-          <button
-            class="rounded-md px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
+            type="button"
+            tabindex="0"
+            class="rounded-md border border-line px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
             @click="exportBackup"
           >
             导出备份
           </button>
           <button
-            class="rounded-md px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
+            type="button"
+            tabindex="0"
+            class="rounded-md border border-line px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
             @click="pickImport"
           >
             导入备份
@@ -11564,6 +11616,37 @@ onBeforeUnmount(() => {
           <input ref="fileInput" type="file" accept=".json,application/json" class="hidden" @change="onImportFile" />
         </div>
       </div>
+
+      <template v-if="ios">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">排障</span>
+          <span>界面错乱/图片全碎先「重载界面」；要给开发报障就「复制诊断」</span>
+          <span class="flex-1" />
+          <div class="flex items-center gap-1.5">
+            <!-- iOS 排障：诊断信息与重载入口从「调试」区移到这里（TV 没有这两项，
+                 调试区保持两端一致：状态 / 开关 / 地址 / 令牌）。
+                 2026-12-15 用户：这几个按钮原来是 px-2 py-1 text-[11px] 的灰字，
+                 和同页其它按钮明显两套样式，TV 方向键也不好停 → 统一成表单区
+                 同款次级按钮（px-3 py-1.5 text-xs + 边框），并显式给 tabindex。 -->
+            <button
+              type="button"
+              tabindex="0"
+              class="rounded-md border border-line px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
+              @click="copyIosDiagnostics()"
+            >
+              复制诊断
+            </button>
+            <button
+              type="button"
+              tabindex="0"
+              class="rounded-md border border-line px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
+              @click="reloadWebView()"
+            >
+              重载界面
+            </button>
+          </div>
+        </div>
+      </template>
 
       <TilePanel :items="maintTiles" :cols="3" class="mt-2 shrink-0" />
 
@@ -11586,6 +11669,34 @@ onBeforeUnmount(() => {
           <div class="flex flex-wrap items-center gap-2.5 text-xs">
             <span class="text-ink-3">当前版本</span>
             <span class="font-medium text-ink">v{{ appVersion }}</span>
+            <!--
+              本版更新（2026-12-04，2026-12-15 修位置/箭头）：
+              折叠开关必须和「当前版本」同一行 —— 原来按钮排在展开区后面，
+              展开后按钮被挤到列表下方，看着像"列表属于按钮的上文"。
+              箭头语义：收起=向下（还有内容可展开），展开=向上（可收起）。
+              数据取版本历史里与当前版本号一致的那条；TV 上可聚焦，
+              展开区带 data-tv-scroll 可用方向键滚动。
+            -->
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1 rounded-md border border-line bg-field px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
+              :aria-expanded="aboutNotesOpen"
+              title="当前版本的升级内容"
+              @click="toggleAboutNotes"
+            >
+              <svg
+                class="h-3 w-3 shrink-0 transition-transform"
+                :class="aboutNotesOpen ? 'rotate-180' : ''"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                aria-hidden="true"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+              本版更新
+            </button>
             <span class="flex-1" />
             <button
               class="rounded-md bg-card px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover"
@@ -11619,31 +11730,6 @@ onBeforeUnmount(() => {
               </li>
             </ul>
           </div>
-          <!--
-            本版更新（2026-12-04）：短按钮放在「当前版本」同一行，默认折叠；
-            数据取版本历史里与当前版本号一致的那条。TV 上按钮可聚焦、
-            展开区带 data-tv-scroll 可用方向键滚动。
-          -->
-          <button
-            type="button"
-            class="flex shrink-0 items-center gap-1 rounded-md border border-line bg-field px-2 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-ink"
-            :aria-expanded="aboutNotesOpen"
-            title="当前版本的升级内容"
-            @click="toggleAboutNotes"
-          >
-            <svg
-              class="h-3 w-3 shrink-0 transition-transform"
-              :class="aboutNotesOpen ? 'rotate-90' : ''"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"
-              aria-hidden="true"
-            >
-              <path d="m9 18 6-6-6-6" />
-            </svg>
-            本版更新
-          </button>
         </template>
       </section>
 
@@ -11689,7 +11775,6 @@ onBeforeUnmount(() => {
     <!-- 网盘扫码登录（PC/Web）。Android 壳走 jar 原生弹窗，不经过这里 -->
     <PanLoginDialog
       :open="panLoginOpen"
-      site="quark"
       @close="panLoginOpen = false"
       @success="refreshPanStatus()"
     />

@@ -11,7 +11,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { apiBase } from '@/api'
+import { apiBase, getLastConfigImport } from '@/api'
 import { listTraces, type TraceRecord } from '@/trace'
 import { meowDoctor, type DoctorCheck } from '@/ai/traceTools'
 import { readClientLogs, readEvents } from '@/api/logs'
@@ -192,10 +192,107 @@ async function runDoctor(): Promise<void> {
   doctorBusy.value = true
   try {
     const r = await meowDoctor()
-    checks.value = (r.data?.checks || []) as DoctorCheck[]
+    const base = (r.data?.checks || []) as DoctorCheck[]
+    // 源健康是本地口径（/api/sites + 上次导入的 dex2jvm 摘要），
+    // 后端 meowDoctor 不查这两个端点，所以在这里合并进同一张表。
+    checks.value = [...base, ...(await sourceHealthChecks())]
   } finally {
     doctorBusy.value = false
   }
+}
+
+/**
+ * 「源健康」两项体检：站点可用性 + JVM 转换降级。
+ *
+ * <p>为什么必须加：2026-12-15 的 20623（初忆 kstore）源导入后 66 站全空，
+ * 根因是 dex2jar 写坏了混淆类的常量池，坏类又是字符串解码器，被剔掉后
+ * 40 多个站全 NoClassDefFoundError。这种"导入成功、站点全空"在旧体检里
+ * 一路绿灯 —— 因为旧体检只问"后端活没活、网通不通"，不问"源还能不能用"。
+ */
+async function sourceHealthChecks(): Promise<DoctorCheck[]> {
+  const out: DoctorCheck[] = []
+  type SiteRow = {
+    key?: string
+    name?: string
+    health?: { ok?: number; fail?: number; degraded?: boolean; disabled?: boolean; unsupported?: boolean }
+  }
+  try {
+    const r = await fetch(`${apiBase()}/api/sites`)
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+    const j = (await r.json()) as { sites?: SiteRow[] }
+    const rows = j.sites || []
+    const degraded: string[] = []
+    const disabled: string[] = []
+    let unsupported = 0
+    let usable = 0
+    for (const s of rows) {
+      const h = s.health
+      const label = s.name || s.key || '?'
+      if (!h) {
+        // 从没跑过 = 视为未知，不算可用也不算坏（新鲜装的用户不该被红点吓到）
+        continue
+      }
+      if (h.disabled) disabled.push(label)
+      if (h.degraded) degraded.push(label)
+      if (h.unsupported) unsupported++
+      if ((h.ok || 0) > 0 && !h.disabled && !h.unsupported) usable++
+    }
+    if (!rows.length) {
+      out.push({ id: 'sites', title: '源可用性', ok: false, detail: '一个源都没有：先去设置页导入配置（或本机插件指向后端）' })
+    } else if (!usable && rows.length) {
+      out.push({
+        id: 'sites',
+        title: '源可用性',
+        ok: false,
+        detail: `${rows.length} 个源没有一个成功返回过内容${disabled.length ? `（${disabled.length} 个已停用）` : ''}，先看「运行日志」里的站点报错`,
+      })
+    } else {
+      out.push({
+        id: 'sites',
+        title: '源可用性',
+        ok: degraded.length === 0,
+        detail:
+          `${rows.length} 个源，${usable} 个正常` +
+          (degraded.length ? `，${degraded.length} 个降级（${degraded.slice(0, 3).join('、')}${degraded.length > 3 ? ' 等' : ''}）：连续失败被暂时跳过` : '') +
+          (disabled.length ? `，${disabled.length} 个已停用` : '') +
+          (unsupported ? `，${unsupported} 个不支持` : ''),
+      })
+    }
+  } catch (e) {
+    /*
+     * 读不到 ≠ 源有问题：自建/远端后端版本较旧时没有 /api/sites 或鉴权被拒，
+     * 这里给「未知」而不是红点，否则老后端用户一进体检就满屏异常。
+     */
+    out.push({ id: 'sites', title: '源可用性', ok: true, detail: `读不到源列表（后端版本可能较旧）：${e instanceof Error ? e.message : String(e)}` })
+  }
+
+  /*
+   * JVM 转换降级：removedClasses > 0 = d2j 剔过坏类。
+   * 现在坏类会被 DexStub 补上占位（XOR 解码器/守卫计数器按引用方反推），
+   * 所以剔了不等于挂；但它是"这个 jar 踩过 d2j 缺陷"的唯一痕迹，必须露出来，
+   * 否则下次换个源再挂，用户还是只能看到"站点全空"。
+   */
+  try {
+    const last = await getLastConfigImport()
+    const d = last?.dex2jvm
+    if (!d) {
+      out.push({ id: 'dex2jvm', title: 'JVM 转换', ok: true, detail: '还没有导入过 dex 包（或后端不支持 dex2jvm 摘要）' })
+    } else if (d.removedClasses && d.removedClasses > 0) {
+      out.push({
+        id: 'dex2jvm',
+        title: 'JVM 转换',
+        ok: true,
+        detail: `本次导入有 ${d.removedClasses} 个类 d2j 转坏，已用占位实现补回（XOR 解码器/守卫计数按调用方反推）；若这批站点仍打不开，先在「运行日志」搜 NoClassDefFoundError`,
+      })
+    } else if (d.partial || d.failed) {
+      out.push({ id: 'dex2jvm', title: 'JVM 转换', ok: false, detail: `转换不完整（partial=${d.partial || 0} failed=${d.failed || 0}）${d.lastError ? `：${d.lastError}` : ''}` })
+    } else {
+      out.push({ id: 'dex2jvm', title: 'JVM 转换', ok: true, detail: `上次导入转换正常（converted=${d.converted || 0}，无坏类）` })
+    }
+  } catch {
+    out.push({ id: 'dex2jvm', title: 'JVM 转换', ok: true, detail: '读不到导入摘要（不影响其它体检项）' })
+  }
+  return out
 }
 
 /** 诊断包下载：带写令牌（自部署设了 authToken 时 GET 也要带）。 */
@@ -311,6 +408,25 @@ interface NetProbe {
 }
 
 const netProbes = ref<NetProbe[]>([])
+
+/**
+ * 后端 `system` 字段的容错。
+ *
+ * 2026-12-15 实测：老构建把 IP 列表序列化成字符串 `"[198.18.0.104]"`，
+ * 而模板按数组调 `.join()` —— 渲染时抛 TypeError，整页直接空白。
+ * 新后端已改成 JSON 数组，这里再兜一层，避免旧包把页面打没。
+ */
+function asIpList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(String)
+  if (typeof v === 'string') {
+    return v
+      .replace(/^\[|\]$/g, '')
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  }
+  return []
+}
 const netBusy = ref(false)
 const netBlocked = ref(0)
 const netPolicy = ref<{ safeDns: boolean; dnsProvider: string }>({ safeDns: false, dnsProvider: '' })
@@ -524,7 +640,11 @@ async function loadNet(): Promise<void> {
           `${apiBase()}/api/dns/resolve?detail=1&host=${encodeURIComponent(h)}`,
           { signal: ctl.signal },
         )
-        if (r.ok) out.push((await r.json()) as NetProbe)
+        if (r.ok) {
+          // system 可能是数组、"[a, b]" 字符串或缺省：一律归一成数组再进模板
+          const j = (await r.json()) as Omit<NetProbe, 'system'> & { system?: unknown }
+          out.push({ ...j, system: asIpList(j.system) })
+        }
       } catch {
         /* 超时/不可达：这一项不展示，结论里会体现 */
       } finally {

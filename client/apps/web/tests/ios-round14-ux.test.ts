@@ -33,7 +33,7 @@ describe('设置页胶囊跳转', () => {
     expect(fn).toContain("behavior: 'auto'")
     expect(fn).not.toContain("behavior: 'smooth'")
     expect(fn).toContain('requestAnimationFrame(apply)')
-    expect(fn).toContain('window.setTimeout(apply, 260)')
+    expect(fn).toContain('scheduleNav(apply, 260)')
     // 让位高度按**实际遮挡底边**算（顶栏 / 吸顶胶囊 rect），不再用 CSS 变量相加；
     // 竖屏真机上「--header-h + 胶囊高度」量出来仍偏低，标题会被盖住。
     expect(settings).toContain('return Math.max(headerBottom, navBottom) + 24')

@@ -137,6 +137,9 @@ describe('设置页左侧导航与右侧分区一一对应', () => {
  * 用户的问题只有一个："某部剧搜不到 / 我想换个源"。所以顺序必须是
  * 换源 → 源更新 → 站点与健康（含出站体检入口）→ 运行时 → 搜索行为；
  * 把技术项（运行时/缓存）夹在换源前面，用户会以为设置页在讲别的事。
+ *
+ * 2026-12-15：网盘扫码登录搬去「播放」区（它只为取播放直链，不是配源步骤），
+ * 所以这份列表里不再有「网盘登录」，改由下面那条用例守住它的新位置。
  */
 describe('「搜索与源」分组顺序', () => {
   it('分组标题按 换源→源更新→站点明细与源健康→运行时与过滤→搜索行为 排列', () => {
@@ -152,12 +155,21 @@ describe('「搜索与源」分组顺序', () => {
     expect(groups).toEqual([
       '换源',
       '源更新',
-      '网盘登录',
       '源包与导出',
       '站点明细与源健康',
       '运行时与过滤',
       '搜索行为',
     ])
+  })
+
+  it('网盘登录在「播放」区，不在「搜索与源」区', () => {
+    const src = readSettings()
+    const tpl = src.slice(src.indexOf('<template>'))
+    const source = tpl.slice(tpl.indexOf('data-sec="source"'), tpl.indexOf('data-sec="live"'))
+    expect(source, '网盘登录不该留在搜索与源').not.toContain('登录网盘')
+    const play = tpl.slice(tpl.indexOf('data-sec="play"'), tpl.indexOf('data-sec="danmaku"'))
+    expect(play.indexOf('data-sec="play"'), '找不到 play 分区').toBeGreaterThan(-1)
+    expect(play, '网盘登录应落在播放区').toContain('登录网盘')
   })
 
   it('出站体检有从源侧直达的入口（面板仍在维护区，不重复实现）', () => {

@@ -137,8 +137,8 @@ describe('设置页落点与横向溢出', () => {
   it('跳转让位按实际遮挡底边算（顶栏/胶囊 rect），并多校正两次', () => {
     expect(settings).toContain('const headerEl = document.querySelector<HTMLElement>(\'.app-header\')')
     expect(settings).toContain('return Math.max(headerBottom, navBottom) + 24')
-    expect(settings).toContain('window.setTimeout(apply, 700)')
-    expect(settings).toContain('window.setTimeout(apply, 1200)')
+    expect(settings).toContain('scheduleNav(apply, 700)')
+    expect(settings).toContain('scheduleNav(apply, 1200)')
   })
 
   it('TV 遥控器移焦也把吸顶胶囊算进顶部遮挡', () => {

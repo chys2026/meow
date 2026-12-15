@@ -442,13 +442,31 @@ const player = ref<InstanceType<typeof VideoPlayer>>()
 /** 加载态文案：解析比普通取地址慢，需要告诉用户现在在干什么 */
 const loadingText = ref('正在获取播放地址…')
 /**
- * 网盘未登录：PC/Web 的 jar 扫码弹窗是 Android AlertDialog，JVM 弹不出来。
- * 检测到「未登录夸克」时打开扫码弹层；同一集只自动弹一次，避免失败重试
- * 把弹窗反复顶出来。登录成功后重试当前线路。
+ * 网盘未登录：PC/Web/iOS 的 jar 登录界面是 Android AlertDialog，JVM 弹不出来。
+ * 检测到「未登录XX」时打开登录弹层，并把它指向报错的那个网盘；
+ * 同一集只自动弹一次，避免失败重试把弹窗反复顶出来。登录成功后重试当前线路。
  */
 const panLoginOpen = ref(false)
 const panLoginReason = ref('')
+const panLoginSite = ref('quark')
 let panAutoShownKey = ''
+/**
+ * 从 jar 的「还未登录XX账号,请前往【配置中心】登录」里认出是哪个网盘。
+ *
+ * <p>为什么不只认夸克：jar 里同一套文案覆盖 8 家（见 PanRoutes.PANS），
+ * 只按夸克开弹层会让阿里/百度/UC 的用户看到一个"扫码登夸克"的框，越帮越乱。
+ * 认不出来时退回夸克（历史行为，且它是唯一有扫码链路的）。
+ */
+function panSiteOf(msg: string): string {
+  if (/阿里|alipan|aliyundrive/i.test(msg)) return 'ali'
+  if (/UC/i.test(msg)) return 'uc'
+  if (/百度|baidu/i.test(msg)) return 'baidu'
+  if (/123|cloud123/i.test(msg)) return 'cloud123'
+  if (/天翼|189/i.test(msg)) return 'cloud189'
+  if (/迅雷|xunlei/i.test(msg)) return 'xunlei'
+  if (/光鸭|光雅|guangya/i.test(msg)) return 'guangya'
+  return 'quark'
+}
 function maybeOpenPanLogin(msg: string): void {
   if (!/未登录/.test(msg)) return
   // Android/TV 壳：jar 自己会弹原生 AlertDialog。再弹一次 Web 弹层等于双弹。
@@ -457,6 +475,7 @@ function maybeOpenPanLogin(msg: string): void {
   if (panAutoShownKey === key) return
   panAutoShownKey = key
   panLoginReason.value = msg
+  panLoginSite.value = panSiteOf(msg)
   panLoginOpen.value = true
 }
 function onPanLoginSuccess(): void {
@@ -5348,7 +5367,7 @@ onBeforeUnmount(() => {
     <!-- 网盘未登录时自动弹出（成功登录后重试当前线路） -->
     <PanLoginDialog
       :open="panLoginOpen"
-      site="quark"
+      :site="panLoginSite"
       :reason="panLoginReason"
       @close="panLoginOpen = false"
       @success="onPanLoginSuccess"

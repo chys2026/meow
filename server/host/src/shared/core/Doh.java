@@ -125,14 +125,16 @@ public final class Doh {
         java.util.List<String> out = new java.util.ArrayList<>();
         out.add(preferred);
         /*
-         * 移动端只试首选那一家（2026-12-15）。
-         *
-         * 链式降级是为"NAS 上 doh.pub 整段不通"设计的：那台机器一次配错就全天
-         * 解析不了，多试几家是唯一出路。但手机上 DoH 基本只在"系统 DNS 也挂了"
-         * 的极端情况才会用到，而链式代价是 5 家 × 超时 —— 端上实测能拖到十几秒，
-         * 起播前用户盯着转圈。宁可让这一次兜底快速失败，也别把首屏卡住。
+         * 移动端不铺满整条降级链（一次解析只有 2.5s 预算，5 家 × 超时会拖到
+         * 十几秒，起播前用户盯着转圈），但**必须**留一个"纯 IP"兜底：
+         * doh.pub / dns.google 这些要先解析 DoH 域名，系统 DNS 一挂就全废；
+         * 而 ali 是 https://223.5.5.5/resolve，不依赖任何域名解析。
+         * 2026-12-15 真机取证：系统 DNS 抽风 25s+ 时，正是这条兜底能通。
          */
-        if (mobile()) return out;
+        if (mobile()) {
+            if (!"ali".equals(preferred)) out.add("ali");
+            return out;
+        }
         for (String p : FALLBACK_ORDER) {
             if (!out.contains(p)) out.add(p);
         }
@@ -312,6 +314,77 @@ public final class Doh {
     }
 
     /**
+     * 查系统 DNS 的专用线程池。
+     *
+     * <p>每来一个域名就 new 一个 Executor 太重（spider 一次首页要几十个连接），
+     * 这里放两个守护线程轮着跑：查询本身在 {@code getAllByName} 里阻塞，
+     * 超时后我们把 future 丢掉、线程继续阻塞到系统自己返回为止，容量小了会堵。
+     */
+    private static final java.util.concurrent.ExecutorService DNS_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(4, new java.util.concurrent.ThreadFactory() {
+                private int n;
+
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "dns-system-" + (++n));
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+    /** 系统 DNS 熔断窗口的到期时间戳（0 = 没触发过）。 */
+    private static volatile long sysDnsDownUntil;
+    private static final long SYS_DNS_COOLDOWN_MS = 30_000L;
+
+    /**
+     * 系统 DNS 查询，但**套了超时预算**。
+     *
+     * <p>实测（2026-12-15 iOS 端）：{@code InetAddress.getAllByName} 一旦碰到半死的
+     * 网络，能挂 25~30 秒才抛 {@code UnknownHostException}。这条调用在
+     * {@link #resolveWithFallback} 的首位，等于把整条兜底链路一起拖死 —— 上层看到的
+     * 是"导入超时 / 站点全空 / 二维码一直加载"，而不是"DNS 慢"。所以放到独立线程里、
+     * 按预算收口。
+     */
+    private static InetAddress[] systemLookup(String host) throws Exception {
+        final String h = host;
+        /*
+         * 熔断：系统 DNS 刚超时过就先别试它。
+         *
+         * <p>为什么要有：`getAllByName` 的阻塞是**不可中断**的（cancel(true) 只
+         * 打断等待，线程还在里面耗着），池子只有 4 个线程。网络半死时 spider 一次
+         * 首页要几十个域名，前 4 个各占 2.5s~25s，后面的全排队 → 每个域名都等到
+         * 预算上限才失败，用户看到的是"所有源同时解析失败"。熔断后这段时间直接
+         * 走 DoH（纯 IP 那家不依赖系统 DNS），等 30s 后再给系统 DNS 一次机会。
+         */
+        if (sysDnsDown()) {
+            throw new java.net.UnknownHostException(h + "（系统 DNS 刚超时，改走 DoH）");
+        }
+        long budget = mobile() ? 2500L : 5000L;
+        java.util.concurrent.Future<InetAddress[]> f =
+                DNS_POOL.submit(new java.util.concurrent.Callable<InetAddress[]>() {
+                    @Override
+                    public InetAddress[] call() throws Exception {
+                        return InetAddress.getAllByName(h);
+                    }
+                });
+        try {
+            return f.get(budget, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException te) {
+            f.cancel(true);
+            sysDnsDownUntil = System.currentTimeMillis() + SYS_DNS_COOLDOWN_MS;
+            LogBuffer.warn("dns", "系统 DNS 超过 " + budget + "ms，接下来 "
+                    + (SYS_DNS_COOLDOWN_MS / 1000) + "s 直接走 DoH：" + h);
+            throw new java.net.UnknownHostException(h + "（系统 DNS 超过 " + budget + "ms）");
+        }
+    }
+
+    /** 系统 DNS 熔断窗口：命中时跳过系统解析，直接 DoH。 */
+    private static boolean sysDnsDown() {
+        long until = sysDnsDownUntil;
+        return until > 0 && System.currentTimeMillis() < until;
+    }
+
+    /**
      * 系统 DNS 解析失败时，退到 DoH 再试一次。
      *
      * <p>顺序刻意是「系统 DNS 优先」：正常机器上系统 DNS 更快、且走了本地缓存，
@@ -322,7 +395,7 @@ public final class Doh {
      */
     public static InetAddress[] resolveWithFallback(String host, String provider) {
         try {
-            InetAddress[] got = InetAddress.getAllByName(host);
+            InetAddress[] got = systemLookup(host);
             if (got != null && got.length > 0) {
                 /*
                  * ★ 2026-12-15：解析到 fake-ip（198.18/15）就**直接信任，不问 DoH**。
@@ -386,7 +459,7 @@ public final class Doh {
         java.util.List<String> system = new java.util.ArrayList<>();
         long t0 = System.currentTimeMillis();
         try {
-            InetAddress[] got = InetAddress.getAllByName(host);
+            InetAddress[] got = systemLookup(host);
             long t1 = System.currentTimeMillis();
             for (InetAddress a : got) {
                 if (a != null && a.getHostAddress() != null) system.add(a.getHostAddress());
@@ -406,7 +479,14 @@ public final class Doh {
             } catch (Exception ignored) {
             }
         }
-        o.put("system", system);
+        /*
+         * ★ 必须显式装进 JSONArray（2026-12-15 实测）。
+         *   直接 put(List) 在本仓库这份 org.json 里会被序列化成字符串
+         *   `"[198.18.0.104]"`，前端按数组调 .join() 直接抛异常、诊断页整页空白。
+         */
+        JSONArray sysArr = new JSONArray();
+        for (String ip : system) sysArr.put(ip);
+        o.put("system", sysArr);
         o.put("fakeIp", fake);
         if (fake) {
             o.put("doh", "");
