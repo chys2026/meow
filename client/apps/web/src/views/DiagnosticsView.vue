@@ -284,7 +284,10 @@ async function downloadBundle(): Promise<void> {
 function refresh(): void {
   if (tab.value === 'trace') void loadTraces()
   else if (tab.value === 'metrics') void loadMetrics()
-  else if (tab.value === 'doctor') void runDoctor()
+  else if (tab.value === 'doctor') {
+    void runDoctor()
+    void loadGuard()
+  }
   else if (tab.value === 'net') void loadNet()
 }
 
@@ -375,6 +378,95 @@ async function runEgress(): Promise<void> {
     egressBusy.value = false
   }
 }
+
+/* ------------------------------------------------ 熔断与上次异常 */
+
+interface GuardSite {
+  site: string
+  count: number
+  lastAction: string
+  at: number
+  ageMs: number
+  blocked: boolean
+  recoverable: boolean
+  trial: boolean
+}
+
+interface GuardState {
+  sites: GuardSite[]
+  blocked: number
+  retryAfterMs: number
+  lastCrash: GuardSite | null
+}
+
+const guardState = ref<GuardState | null>(null)
+const guardBusy = ref(false)
+const guardMsg = ref('')
+
+/** 拉取熔断快照（含上次异常退出摘要）。后端 `/api/debug/guard-breaker`。 */
+async function loadGuard(): Promise<void> {
+  try {
+    const r = await fetch(`${apiBase()}/api/debug/guard-breaker`)
+    if (r.ok) {
+      const j = (await r.json()) as { state?: GuardState }
+      guardState.value = j.state || null
+    }
+  } catch {
+    guardState.value = null
+  }
+}
+
+/** 解禁单个源（后端同时清零崩溃计数）。 */
+async function clearGuard(site: string): Promise<void> {
+  guardBusy.value = true
+  guardMsg.value = ''
+  try {
+    const r = await fetch(`${apiBase()}/api/debug/guard-breaker`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ site, clear: true }),
+    })
+    if (r.ok) {
+      const j = (await r.json()) as { state?: GuardState; cleared?: boolean }
+      guardState.value = j.state || null
+      guardMsg.value = j.cleared ? `已解禁 ${site}` : '解禁失败'
+    }
+  } catch {
+    guardMsg.value = '操作失败，后端不可达'
+  } finally {
+    guardBusy.value = false
+  }
+}
+
+/** 全部解禁。 */
+async function clearGuardAll(): Promise<void> {
+  guardBusy.value = true
+  guardMsg.value = ''
+  try {
+    const r = await fetch(`${apiBase()}/api/debug/guard-breaker`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true }),
+    })
+    if (r.ok) {
+      const j = (await r.json()) as { state?: GuardState }
+      guardState.value = j.state || null
+      guardMsg.value = '已全部解禁'
+    }
+  } catch {
+    guardMsg.value = '操作失败，后端不可达'
+  } finally {
+    guardBusy.value = false
+  }
+}
+
+/** 上次异常退出的一句话摘要。 */
+const guardLastCrashText = computed(() => {
+  const lc = guardState.value?.lastCrash
+  if (!lc) return ''
+  const ago = lc.ageMs > 0 ? ` · 距今 ${durText(lc.ageMs)}` : ''
+  return `上次进程在「${lc.site} · ${lc.lastAction || '?'}」中异常退出（第 ${lc.count} 次）${ago}`
+})
 
 /**
  * 自检探针：必须有公网可达的对照组。
@@ -528,7 +620,7 @@ const checkAllBusy = ref(false)
 async function checkAll(): Promise<void> {
   checkAllBusy.value = true
   try {
-    await Promise.all([loadTraces(), loadMetrics(), runDoctor(), loadNet()])
+    await Promise.all([loadTraces(), loadMetrics(), runDoctor(), loadNet(), loadGuard()])
     const bads = checks.value.filter((c) => !c.ok)
     const fails = traces.value.filter((t) => !t.ok)
     const noNet = netProbes.value.filter((p) => p.trusted === 'none')
@@ -820,6 +912,58 @@ async function copyDoctor(): Promise<void> {
           <span class="w-28 shrink-0 text-ink">{{ c.title }}</span>
           <span class="min-w-0 flex-1 truncate text-ink-3">{{ c.detail }}</span>
           <span :class="c.ok ? 'text-ok' : 'text-hot'">{{ c.ok ? '通过' : '异常' }}</span>
+        </div>
+      </div>
+
+      <!-- 熔断与上次异常：被禁用的源、试用中的源、上次崩溃在哪个源 -->
+      <div v-if="guardState && guardState.sites.length" class="mt-2 space-y-1.5">
+        <div class="rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
+          <span class="font-medium text-ink">熔断：</span>
+          {{ guardLastCrashText || '本次启动后无异常退出记录。' }}
+        </div>
+        <div class="mb-1 flex flex-wrap items-center gap-2">
+          <button
+            class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
+            :disabled="guardBusy"
+            @click="clearGuardAll"
+          >
+            全部解禁
+          </button>
+          <span v-if="guardMsg" class="text-[11px] text-ok">{{ guardMsg }}</span>
+          <span class="text-[11px] text-ink-3">
+            {{ guardState.blocked }} 个已禁用 / 共 {{ guardState.sites.length }} 条记录
+          </span>
+        </div>
+        <div
+          data-tv-scroll
+          tabindex="0"
+          class="max-h-[40vh] space-y-1.5 overflow-auto outline-none"
+        >
+          <div
+            v-for="g in guardState.sites"
+            :key="g.site"
+            class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-card px-3 py-2 text-[11px]"
+          >
+            <span
+              class="inline-block h-1.5 w-1.5 rounded-full"
+              :class="g.blocked ? 'bg-hot' : g.trial ? 'bg-warn' : 'bg-ok'"
+            />
+            <span class="w-32 truncate text-ink">{{ g.site }}</span>
+            <span class="min-w-0 flex-1 truncate text-ink-3">
+              {{ g.lastAction || '?' }} · 第 {{ g.count }} 次 · 距今 {{ durText(g.ageMs) }}
+            </span>
+            <span :class="g.blocked ? 'text-hot' : g.trial ? 'text-warn' : 'text-ink-3'">
+              {{ g.blocked ? '已禁用' : g.trial ? '试用中' : '已记录' }}
+            </span>
+            <button
+              v-if="g.blocked || g.trial"
+              class="rounded-md bg-card px-2 py-0.5 text-[10px] text-ink-3 hover:bg-card-hover"
+              :disabled="guardBusy"
+              @click="clearGuard(g.site)"
+            >
+              解禁
+            </button>
+          </div>
         </div>
       </div>
     </div>

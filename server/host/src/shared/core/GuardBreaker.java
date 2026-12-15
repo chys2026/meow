@@ -30,6 +30,13 @@ public final class GuardBreaker {
   private static final String STORE = "guard/guard-broken.json";
   private static final String TRACE = "trace/search-trace.log";
   private static final long TAIL_BYTES = 128L * 1024L;
+  /**
+   * 熔断冷却期：被禁用的源超过这个时长后自动放一次试用。
+   *
+   * <p>退避而不是永久拉黑：源站可能是临时故障（限流/挂了又恢复），封满一天就自动再试；
+   * 再崩一次 {@link #boot} 会把计数累加、重新封上。计数在试用期间保留，不清零。
+   */
+  private static final long RETRY_MS = 24L * 60L * 60L * 1000L;
 
   private static JSONObject cache;
 
@@ -114,14 +121,30 @@ public final class GuardBreaker {
     }
   }
 
-  /** 该源是否已被熔断（聚合搜索跳过 / 单独调用直接拒）。 */
+  /**
+   * 该源是否已被熔断（聚合搜索跳过 / 单独调用直接拒）。
+   *
+   * <p>冷却期满（{@link #RETRY_MS}）自动放行一次试用：计数保留，再崩会被下次
+   * {@link #boot} 重新累计封上。试用状态记在快照里，诊断页可见。
+   */
   public static boolean blocked(String site) {
     if (site == null || site.isEmpty()) return false;
     synchronized (LOCK) {
       try {
-        JSONObject e = load().optJSONObject("sites");
-        e = e == null ? null : e.optJSONObject(site);
-        return e != null && e.optBoolean("blocked", false);
+        JSONObject store = load();
+        JSONObject sites = store.optJSONObject("sites");
+        JSONObject e = sites == null ? null : sites.optJSONObject(site);
+        if (e == null || !e.optBoolean("blocked", false)) return false;
+        long at = e.optLong("at", 0L);
+        if (at > 0 && System.currentTimeMillis() - at >= RETRY_MS) {
+          e.put("blocked", false);
+          e.put("trial", true);
+          e.put("recoveredAt", System.currentTimeMillis());
+          save(store);
+          LogBuffer.info("guard", "熔断冷却期满，自动放行试用：" + site);
+          return false;
+        }
+        return true;
       } catch (Throwable t) {
         return false;
       }
@@ -149,6 +172,9 @@ public final class GuardBreaker {
         JSONObject sites = store.optJSONObject("sites");
         JSONArray arr = new JSONArray();
         int blockedCount = 0;
+        JSONObject lastCrash = null;
+        long lastAt = 0L;
+        long now = System.currentTimeMillis();
         if (sites != null) {
           for (java.util.Iterator<String> it = sites.keys(); it.hasNext(); ) {
             String k = it.next();
@@ -156,18 +182,37 @@ public final class GuardBreaker {
             if (e == null) continue;
             boolean b = e.optBoolean("blocked", false);
             if (b) blockedCount++;
+            long at = e.optLong("at", 0L);
+            long ageMs = at > 0 ? now - at : 0L;
+            boolean recoverable = b && at > 0 && ageMs >= RETRY_MS;
             JSONObject o = new JSONObject();
             o.put("site", k);
             o.put("count", e.optInt("count", 0));
             o.put("lastAction", e.optString("lastAction", ""));
-            o.put("at", e.optLong("at", 0L));
+            o.put("at", at);
+            o.put("ageMs", ageMs);
             o.put("blocked", b);
+            o.put("recoverable", recoverable);
+            o.put("trial", e.optBoolean("trial", false));
             arr.put(o);
+            if (e.optInt("count", 0) > 0 && at > lastAt) {
+              lastAt = at;
+              JSONObject lc = new JSONObject();
+              lc.put("site", k);
+              lc.put("lastAction", e.optString("lastAction", ""));
+              lc.put("count", e.optInt("count", 0));
+              lc.put("at", at);
+              lc.put("ageMs", ageMs);
+              lc.put("blocked", b);
+              lastCrash = lc;
+            }
           }
         }
         JSONObject r = new JSONObject();
         r.put("sites", arr);
         r.put("blocked", blockedCount);
+        r.put("retryAfterMs", RETRY_MS);
+        r.put("lastCrash", lastCrash == null ? JSONObject.NULL : lastCrash);
         r.put("store", STORE);
         r.put("build", store.optString("build", ""));
         return r;
