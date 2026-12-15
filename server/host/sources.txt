@@ -109,6 +109,7 @@ server/host/src/shared/routes/HealthRoutes.java
 server/host/src/shared/routes/LibraryRoutes.java
 server/host/src/shared/routes/LlmRelay.java
 server/host/src/shared/routes/LogRoutes.java
+server/host/src/shared/routes/PanRoutes.java
 server/host/src/shared/routes/StateRoutes.java
 server/host/src/shared/routes/TraceRoutes.java
 server/host/src/shared/sources/CmsSource.java
