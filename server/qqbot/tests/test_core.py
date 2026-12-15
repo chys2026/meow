@@ -17,7 +17,7 @@ from meowbot.engine import Answer, Engine  # noqa: E402
 from meowbot.facts import Facts  # noqa: E402
 from meowbot.quota import Quota  # noqa: E402
 from meowbot.retrieve import Chunk, DocStore  # noqa: E402
-from meowbot.text import expand_query, format_reply, plainify, split_reply, tokenize  # noqa: E402
+from meowbot.text import expand_query, format_reply, normalize_mentions, plainify, split_reply, tokenize  # noqa: E402
 
 DOC = """# 片库
 
@@ -70,6 +70,18 @@ class TextTest(unittest.TestCase):
         self.assertNotIn("##", text)
         self.assertNotIn("](", text)
         self.assertIn("升级说明", text)
+
+    def test_normalize_mentions(self):
+        openid = "E34397121E95179D747203E676F8722D"
+        self.assertEqual(
+            normalize_mentions(f"@{openid} 看一下"),
+            f"<@{openid}> 看一下",
+        )
+        self.assertEqual(
+            normalize_mentions(f"<@{openid}> 看一下"),
+            f"<@{openid}> 看一下",
+        )
+        self.assertEqual(normalize_mentions("@普通昵称"), "@普通昵称")
 
     def test_format_reply_blank_lines(self):
         text = format_reply("先看\n1. A\n2. B\n参考：X")

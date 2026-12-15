@@ -113,6 +113,9 @@ class QuestionFilterTest(unittest.TestCase):
             "片库怎么添加？",
             "转码失败怎么排查",
             "这是源的问题还是软件的问题？两个不同的源，下一集出现各一次",
+            "手机端可以用，电脑端不行",
+            "docker 里 py 源用不了",
+            "导入源包后没反应",
         ):
             ok, why = is_question(text)
             self.assertTrue(ok, f"{text} -> {why}")
@@ -230,6 +233,22 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(engine.calls[-1]["images"], ["data:image/png;base64,AAA"])
+
+    async def test_image_after_text_attaches_to_pending(self):
+        engine = FakeEngine()
+        auto = self.make(engine=engine)
+        auto.settings.set("auto_delay", 0.2, "g1")
+        auto.consider("g1", msg("m1", "这图里的报错怎么修"))
+        image = msg("m2", "")
+        image["attachments"] = [{"content_type": "image/png", "url": "https://x/a.png"}]
+        auto.consider("g1", image)
+        with mock.patch(
+            "meowbot.autoanswer.media.fetch_image_data_urls",
+            return_value=["data:image/png;base64,BBB"],
+        ):
+            await asyncio.sleep(0.3)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(engine.calls[-1]["images"], ["data:image/png;base64,BBB"])
 
     async def test_cancel_when_someone_replies(self):
         auto = self.make()

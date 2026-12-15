@@ -541,8 +541,9 @@ class MeowClient(botpy.Client):
             self.recent.put(message.group_openid, sent_id, "bot", text[:300], attachments, ref_idx)
             if self.feedback and question:
                 self.feedback.record_answer(message.group_openid, sent_id, question, status)
-        # 图片里的链接点不了：补一条纯文本参考（seq=2），失败不影响图片
-        refs = _refs_text(text)
+        # 图片里的链接点不了：补一条纯文本参考（seq=2），失败不影响图片。
+        # 自动答选了卡片图就只发一张图；再补一条文本会变成“图片+文字”两条。
+        refs = _refs_text(text) if status != "auto" else ""
         if refs:
             try:
                 sent_refs = await message.reply(content=refs, msg_seq=2)

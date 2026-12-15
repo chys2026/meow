@@ -67,9 +67,21 @@ def expand_query(query: str) -> str:
     return query + " " + " ".join(extra) if extra else query
 
 
+_BARE_MENTION = re.compile(r"(?<!<)@([0-9A-Fa-f]{32})(?!>)")
+
+
+def normalize_mentions(text: str) -> str:
+    """把裸 openid 的 @ 串改成 QQ 能识别的 mention。
+
+    模型有时会把日志/问题里的 openid 原样抄进回答，群里就会显示成一串
+    32 位数字。这里只处理 32 位十六进制，不碰普通 @昵称。
+    """
+    return _BARE_MENTION.sub(r"<@\1>", text or "")
+
+
 def plainify(text: str) -> str:
     """QQ 群不渲染 Markdown：去掉链接语法、**、反引号、行首 #。"""
-    text = (text or "").replace("**", "").replace("`", "")
+    text = normalize_mentions(text).replace("**", "").replace("`", "")
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)  # [文字](链接) -> 文字
     text = re.sub(r"(?m)^#{1,6}\s*", "", text)
     return text.strip()
@@ -77,7 +89,7 @@ def plainify(text: str) -> str:
 
 def format_reply(text: str) -> str:
     """把模型挤在一起的步骤拉开：编号项/参考前补空行，压缩多余空行。"""
-    text = (text or "").replace("\r\n", "\n").strip()
+    text = normalize_mentions(text).replace("\r\n", "\n").strip()
     lines = text.split("\n")
     out: list[str] = []
     for line in lines:
