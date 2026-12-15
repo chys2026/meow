@@ -333,7 +333,11 @@ FPK_BYTES="$(stat -c%s "$OUT/meow_${VER}_${PLATFORM}.fpk")"
 # 31 个 jar，实测 34MB）用于加载加密源；x86 包实测 54.1MiB。
 # 60 → 45（2026-11-25）：guard-libs 按 CPU 架构裁剪（见 tools/guard/trim-guard-libs.sh），
 # 34MB → 16MB，fpk 实测 38.6MiB；阈值留 6MB 余量，再涨就报红。
-FPK_MAX_MIB="${FPK_MAX_MIB:-45}"
+# 45 → 48（2026-12-15）：1.5.12 实测 x86 45.3MiB / arm 43.7MiB，45 已顶到天花板。
+# 逐文件对账（对比 1.5.11 的 arm 包）涨的是真实内容，不是失控依赖：
+# d2j-smali +200KB（dex 部分转换）、pyrt vendor pycryptodome ascon +300KB、web dist ~+0.3MB。
+# 仍留约 2.7MiB 余量；单次涨过 3MB 就该按下面的提示查大依赖。
+FPK_MAX_MIB="${FPK_MAX_MIB:-48}"
 if [ "$FPK_BYTES" -gt $((FPK_MAX_MIB * 1048576)) ]; then
     echo "fpk 体积 $(awk -v b="$FPK_BYTES" 'BEGIN{printf "%.1f", b/1048576}')MiB 超过绊线 ${FPK_MAX_MIB}MiB。" >&2
     echo "先看是不是有大依赖被顺手打进包（参考 dex2jar 裁剪：deploy/scripts/fetch-dex2jar.sh）。" >&2
