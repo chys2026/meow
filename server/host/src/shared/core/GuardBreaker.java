@@ -47,11 +47,17 @@ public final class GuardBreaker {
          * 换了新版本（新 IPA）就把熔断全清掉：载荷/补丁可能已经修好了，
          * 否则用户装了修好的包还在被上一版的崩溃记录挡着，永远试不出来。
          * 计数一起清，避免"第 5 次崩溃"这种无意义的累积。
+         *
+         * ★ 2026-12-15：只比 version 不够 —— 连续几个测试包版本号都停在 1.5.11，
+         * 上一包的崩溃计数被原样带进新包，装上修好的包反而被立刻封源（真机复现）。
+         * 所以指纹里再加"正在跑的 host.jar 的 size+mtime"：每个包唯一，
+         * 又不能靠 md5（Zero 解释执行下算几 MB 的哈希要好几秒）。
          */
+        String key = buildKey(version);
         JSONObject store0 = load();
-        if (version != null && !version.isEmpty()
-                && !version.equals(store0.optString("version", ""))) {
-          store0.put("version", version);
+        if (!key.isEmpty() && !key.equals(store0.optString("build", ""))) {
+          store0.put("build", key);
+          if (version != null && !version.isEmpty()) store0.put("version", version);
           store0.put("sites", new JSONObject());
           save(store0);
         }
@@ -163,6 +169,7 @@ public final class GuardBreaker {
         r.put("sites", arr);
         r.put("blocked", blockedCount);
         r.put("store", STORE);
+        r.put("build", store.optString("build", ""));
         return r;
       } catch (Throwable t) {
         return new JSONObject();
@@ -221,6 +228,30 @@ public final class GuardBreaker {
   }
 
   // ---------------------------------------------------------------- 内部
+
+  /**
+   * 熔断记录的归属键：{@code 版本|jar大小-jar修改时间}。
+   *
+   * <p>取不到 jar（开发态跑 classes 目录）时退化成只用版本号，行为与旧版一致。
+   */
+  private static String buildKey(String version) {
+    String v = version == null ? "" : version;
+    String fp = artifact();
+    if (fp.isEmpty()) return v;
+    return v + "|" + fp;
+  }
+
+  private static String artifact() {
+    try {
+      java.security.CodeSource cs = GuardBreaker.class.getProtectionDomain().getCodeSource();
+      if (cs == null || cs.getLocation() == null) return "";
+      File f = new File(cs.getLocation().toURI());
+      if (!f.isFile()) return "";
+      return f.length() + "-" + f.lastModified();
+    } catch (Throwable t) {
+      return "";
+    }
+  }
 
   private static JSONObject load() {
     if (cache != null) return cache;
