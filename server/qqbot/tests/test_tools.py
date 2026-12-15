@@ -60,11 +60,14 @@ class ToolboxTest(unittest.TestCase):
         bad = self.tools.run("read_doc", '{"path":"../secret.md"}', "u")
         self.assertIn("无效", bad.content)
 
-    def test_code_search_admin_only(self):
-        denied = self.tools.run("search_code", '{"query":"hello"}', "u")
-        self.assertIn("仅维护者", denied.content)
-        result = self.tools.run("search_code", '{"query":"hello"}', "admin")
+    def test_code_search_public_but_read_admin_only(self):
+        # 源码检索对群友开放（只回片段）；读整文件仍只给管理员。
+        result = self.tools.run("search_code", '{"query":"hello"}', "u")
         self.assertIn("app.py", result.content)
+        denied = self.tools.run("read_code", '{"path":"app.py"}', "u")
+        self.assertIn("仅维护者", denied.content)
+        admin = self.tools.run("search_code", '{"query":"hello"}', "admin")
+        self.assertIn("app.py", admin.content)
 
     def test_read_code(self):
         result = self.tools.run("read_code", '{"path":"app.py","start":1,"lines":5}', "admin")

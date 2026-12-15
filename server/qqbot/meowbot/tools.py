@@ -41,48 +41,34 @@ def _clip(text: str, limit: int = MAX_TOOL_CHARS) -> str:
 
 
 class Toolbox:
-    def __init__(self, config, store: DocStore):
+    def __init__(self, config, store: DocStore, settings=None):
         self.config = config
         self.store = store
+        self.settings = settings
 
     def is_admin(self, member_openid: str) -> bool:
         return bool(member_openid and member_openid in self.config.admin_openids)
 
-    def schemas(self, include_code: bool) -> list[dict]:
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_docs",
-                    "description": "搜索猫窝官方文档，返回最相关的片段和出处。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"query": {"type": "string"}},
-                        "required": ["query"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "read_doc",
-                    "description": "读取一篇猫窝官方文档的完整内容。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"path": {"type": "string", "description": "例如 guide/faq.md"}},
-                        "required": ["path"],
-                    },
-                },
-            },
-        ]
-        if include_code:
+    def code_search_public(self, group_openid: str = "") -> bool:
+        if self.settings is not None and group_openid:
+            try:
+                return bool(self.settings.value("code_search_public", group_openid))
+            except Exception:
+                pass
+        return bool(getattr(self.config, "code_search_public", True))
+
+    def schemas(
+        self, include_code: bool, include_read: bool = False, include_docs: bool = True
+    ) -> list[dict]:
+        tools = []
+        if include_docs:
             tools.extend(
                 [
                     {
                         "type": "function",
                         "function": {
-                            "name": "search_code",
-                            "description": "在挂载的代码仓库中搜索关键词，仅维护者可用。",
+                            "name": "search_docs",
+                            "description": "搜索猫窝官方文档，返回最相关的片段和出处。",
                             "parameters": {
                                 "type": "object",
                                 "properties": {"query": {"type": "string"}},
@@ -93,24 +79,56 @@ class Toolbox:
                     {
                         "type": "function",
                         "function": {
-                            "name": "read_code",
-                            "description": "读取挂载仓库中的代码片段，仅维护者可用。",
+                            "name": "read_doc",
+                            "description": "读取一篇猫窝官方文档的完整内容。",
                             "parameters": {
                                 "type": "object",
-                                "properties": {
-                                    "path": {"type": "string"},
-                                    "start": {"type": "integer", "default": 1},
-                                    "lines": {"type": "integer", "default": 120},
-                                },
+                                "properties": {"path": {"type": "string", "description": "例如 guide/faq.md"}},
                                 "required": ["path"],
                             },
                         },
                     },
                 ]
             )
+        if include_code:
+            tools.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "search_code",
+                            "description": "在挂载的猫窝代码仓库中搜索实现/报错文案；只读，返回少量片段。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string"}},
+                                "required": ["query"],
+                            },
+                        },
+                    },
+                ]
+            )
+        if include_read:
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_code",
+                        "description": "读取挂载仓库中的代码片段，仅维护者可用。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "start": {"type": "integer", "default": 1},
+                                "lines": {"type": "integer", "default": 120},
+                            },
+                            "required": ["path"],
+                        },
+                    },
+                }
+            )
         return tools
 
-    def run(self, name: str, arguments: str, member_openid: str) -> ToolResult:
+    def run(self, name: str, arguments: str, member_openid: str, group_openid: str = "") -> ToolResult:
         try:
             args = json.loads(arguments or "{}")
         except ValueError:
@@ -120,12 +138,15 @@ class Toolbox:
         if name == "read_doc":
             return self._read_doc(str(args.get("path") or ""))
         if name in ("search_code", "read_code"):
-            if not self.is_admin(member_openid):
-                return ToolResult("代码检索仅维护者可用。")
             if not self.config.code_roots:
                 return ToolResult("未配置代码目录（QQBOT_CODE_ROOTS）。")
             if name == "search_code":
+                # 源码是公开仓库；检索只回少量片段，不读整文件。
+                if not (self.code_search_public(group_openid) or self.is_admin(member_openid)):
+                    return ToolResult("代码检索仅维护者可用。")
                 return self._search_code(str(args.get("query") or ""))
+            if not self.is_admin(member_openid):
+                return ToolResult("读整文件仅维护者可用；可以先用代码检索。")
             return self._read_code(
                 str(args.get("path") or ""),
                 int(args.get("start") or 1),

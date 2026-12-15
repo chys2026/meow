@@ -287,7 +287,8 @@ class Notifier:
                 if not use_at_all:
                     continue
                 try:
-                    await send(group, build_message(self.config, release, False, links=links))
+                    content = build_message(self.config, release, False, links=links)
+                    await send(group, content)
                 except Exception as exc2:
                     log.warning("发版通知降级仍失败 group=%s：%s", group, exc2)
                     continue
@@ -295,6 +296,18 @@ class Notifier:
             if use_at_all:
                 self.state.mark_at_all(group)
             self.status.notified(release.version)
+            announce = getattr(self.status, "announce", None)
+            if announce is not None:
+                try:
+                    announce.store.record_sent(
+                        group=group,
+                        text=content,
+                        at_all=use_at_all,
+                        batch=f"notify-{release.version}",
+                        operator="发版通知",
+                    )
+                except Exception as exc:
+                    log.warning("发版通知写群发审计失败 group=%s：%s", group, exc)
             log.info("发版通知已发：v%s -> group=%s（@all=%s）", release.version, group, use_at_all)
             sent_any = True
             await asyncio.sleep(1)

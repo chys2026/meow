@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -45,6 +46,20 @@ def _err(data, code: int) -> str:
     return f"HTTP {code}" if code else "网络错误"
 
 
+def _clean_mentions(values) -> list[str]:
+    """去重、去空，最多 50 个；openid 是 [0-9A-Za-z] 串，防止把标签拼进参数。"""
+    out: list[str] = []
+    for value in values or ():
+        text = str(value or "").strip()
+        if not text or not re.fullmatch(r"[0-9A-Za-z_-]{8,128}", text):
+            continue
+        if text not in out:
+            out.append(text)
+        if len(out) >= 50:
+            break
+    return out
+
+
 class AnnouncementStore:
     KEEP_DAYS = 30
     MAX_ROWS = 5000
@@ -68,7 +83,8 @@ class AnnouncementStore:
                 status       TEXT NOT NULL DEFAULT 'scheduled',
                 error        TEXT NOT NULL DEFAULT '',
                 sent_ts      REAL,
-                operator     TEXT NOT NULL DEFAULT ''
+                operator     TEXT NOT NULL DEFAULT '',
+                mentions     TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_announce_due
                 ON announcements(status, send_at);
@@ -76,14 +92,19 @@ class AnnouncementStore:
             """
         )
         self._db.commit()
-        # 老库补列：image_mode 用来区分「卡片正文已画进图」与「上传图 + 配文」
+        # 老库补列：image_mode 区分「卡片正文已画进图」与「上传图 + 配文」；
+        # mentions 存本群要 @ 的 member_openid 列表（QQ 群只有 openid，没有昵称）。
         try:
             cols = {row[1] for row in self._db.execute("PRAGMA table_info(announcements)")}
             if "image_mode" not in cols:
                 self._db.execute(
                     "ALTER TABLE announcements ADD COLUMN image_mode TEXT NOT NULL DEFAULT ''"
                 )
-                self._db.commit()
+            if "mentions" not in cols:
+                self._db.execute(
+                    "ALTER TABLE announcements ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'"
+                )
+            self._db.commit()
         except sqlite3.Error:
             pass
         # 进程重启时把中断的 sending 标成失败，避免永久卡住
@@ -107,15 +128,17 @@ class AnnouncementStore:
         at_all: bool,
         operator: str,
         image_mode: str = "",
+        mentions: dict[str, list[str]] | None = None,
     ) -> list[int]:
         now = time.time()
         ids: list[int] = []
         with self._lock:
             for group in groups:
+                targets = _clean_mentions((mentions or {}).get(group) or [])
                 cur = self._db.execute(
                     "INSERT INTO announcements(batch, created_ts, send_at, group_openid,"
-                    " text, image_path, image_mode, at_all, status, operator)"
-                    " VALUES(?,?,?,?,?,?,?,?, 'scheduled', ?)",
+                    " text, image_path, image_mode, at_all, status, operator, mentions)"
+                    " VALUES(?,?,?,?,?,?,?,?, 'scheduled', ?, ?)",
                     (
                         batch,
                         now,
@@ -126,25 +149,76 @@ class AnnouncementStore:
                         image_mode if image_mode in ("card", "upload") else "",
                         1 if at_all else 0,
                         operator or "",
+                        json.dumps(targets, ensure_ascii=False),
                     ),
                 )
                 ids.append(int(cur.lastrowid))
             self._db.commit()
         return ids
 
+    def record_sent(
+        self,
+        *,
+        group: str,
+        text: str,
+        at_all: bool = False,
+        batch: str = "",
+        operator: str = "notify",
+        image_path: str = "",
+        image_mode: str = "",
+        mentions: list[str] | None = None,
+    ) -> int:
+        """把机器人自己发出的消息补进群发审计（例如发版通知）。
+
+        发版通知走 Notifier 的直发通道，不经过 create_batch；没有这一步，
+        「群发」页只显示手动群发，用户会以为版本通知没发。状态直接写 sent。
+        """
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO announcements(batch, created_ts, send_at, group_openid,"
+                " text, image_path, image_mode, at_all, status, error, sent_ts, operator,"
+                " mentions) VALUES(?,?,?,?,?,?,?,?, 'sent', '', ?, ?, ?)",
+                (
+                    batch or "",
+                    now,
+                    now,
+                    group,
+                    (text or "")[:2000],
+                    image_path or "",
+                    image_mode if image_mode in ("card", "upload") else "",
+                    1 if at_all else 0,
+                    now,
+                    operator or "",
+                    json.dumps(_clean_mentions(mentions or []), ensure_ascii=False),
+                ),
+            )
+            self._db.commit()
+            return int(cur.lastrowid or 0)
+
     def due(self, now: float, limit: int = 20) -> list[dict]:
         try:
             with self._lock:
                 rows = self._db.execute(
-                    "SELECT id, batch, group_openid, text, image_path, image_mode, at_all, send_at"
+                    "SELECT id, batch, group_openid, text, image_path, image_mode, at_all,"
+                    " send_at, mentions"
                     " FROM announcements WHERE status='scheduled' AND send_at<=?"
                     " ORDER BY send_at ASC LIMIT ?",
                     (now, max(1, min(100, limit))),
                 ).fetchall()
         except sqlite3.Error:
             return []
-        keys = ("id", "batch", "group", "text", "image_path", "image_mode", "at_all", "send_at")
-        return [dict(zip(keys, row)) for row in rows]
+        keys = ("id", "batch", "group", "text", "image_path", "image_mode", "at_all",
+                "send_at", "mentions")
+        out = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            try:
+                item["mentions"] = json.loads(item.get("mentions") or "[]")
+            except (TypeError, ValueError):
+                item["mentions"] = []
+            out.append(item)
+        return out
 
     def mark(
         self,
@@ -209,7 +283,8 @@ class AnnouncementStore:
             with self._lock:
                 rows = self._db.execute(
                     "SELECT id, batch, created_ts, send_at, group_openid, text,"
-                    " image_path, image_mode, at_all, status, error, sent_ts, operator"
+                    " image_path, image_mode, at_all, status, error, sent_ts, operator,"
+                    " mentions"
                     " FROM announcements ORDER BY created_ts DESC LIMIT ?",
                     (max(1, min(200, limit)),),
                 ).fetchall()
@@ -217,9 +292,17 @@ class AnnouncementStore:
             return []
         keys = (
             "id", "batch", "created_ts", "send_at", "group", "text", "image_path",
-            "image_mode", "at_all", "status", "error", "sent_ts", "operator",
+            "image_mode", "at_all", "status", "error", "sent_ts", "operator", "mentions",
         )
-        return [dict(zip(keys, row)) for row in rows]
+        out = []
+        for row in rows:
+            item = dict(zip(keys, row))
+            try:
+                item["mentions"] = json.loads(item.get("mentions") or "[]")
+            except (TypeError, ValueError):
+                item["mentions"] = []
+            out.append(item)
+        return out
 
     def stats(self) -> dict:
         try:
@@ -342,11 +425,22 @@ class AnnouncementService:
             raise RuntimeError(f"图片上传失败：{_err(data, code)}")
         return info
 
-    def send_text(self, group: str, content: str) -> tuple[bool, str]:
+    def send_text(
+        self, group: str, content: str, mentions: list[str] | None = None
+    ) -> tuple[bool, str]:
+        """发文本；带 mentions 时必须走 markdown。
+
+        实测（2026-12-14）：纯文本消息里的 `<@openid>` / `<qqbot-at-user>` 都只显示
+        原文，只有 markdown 消息（msg_type=2）会渲染成真正的 @。
+        """
+        targets = _clean_mentions(mentions or [])
+        if targets:
+            tags = "".join(f'<qqbot-at-user id="{m}" /> ' for m in targets)
+            payload = {"msg_type": 2, "markdown": {"content": tags + content}}
+        else:
+            payload = {"msg_type": 0, "content": content}
         code, data = self._http(
-            f"{API}/v2/groups/{group}/messages",
-            {"msg_type": 0, "content": content},
-            self._headers(),
+            f"{API}/v2/groups/{group}/messages", payload, self._headers()
         )
         if code == 200:
             return True, ""
@@ -368,10 +462,13 @@ class AnnouncementService:
         image = (row.get("image_path") or "").strip()
         image_mode = str(row.get("image_mode") or "")
         at_all = bool(row.get("at_all"))
+        mentions = _clean_mentions(row.get("mentions") or [])
         if at_all and not text:
             return False, "@全体成员需要同时提供文字内容"
         if at_all and self.store.at_all_used(group, _day_start()):
             return False, "今天这个群的 @全体成员 已经用过了"
+        if mentions and not text:
+            return False, "@群成员需要同时提供文字内容"
         if not text and not image:
             return False, "内容为空"
         sent_any = False
@@ -384,12 +481,15 @@ class AnnouncementService:
             if not ok:
                 return False, f"图片发送失败：{error}"
             sent_any = True
-        # 自动卡片图的正文已经画进图里，不再重复发一遍；只有 @全体 需要单独一条文本
-        if text and not (image_mode == "card" and not at_all):
+        # 自动卡片图正文已画进图里：没有 @ 时不再发文字；要 @ 全体/@成员 时单独发一条
+        need_text = bool(text) and not (
+            image_mode == "card" and not at_all and not mentions
+        )
+        if need_text:
             content = (AT_ALL if at_all else "") + text
-            if image_mode == "card" and at_all:
-                content = AT_ALL + "见上图"
-            ok, error = self.send_text(group, content)
+            if image_mode == "card":
+                content = (AT_ALL if at_all else "") + "见上图"
+            ok, error = self.send_text(group, content, mentions=mentions)
             if not ok:
                 return False, ("图片已发，" if sent_any else "") + f"文字发送失败：{error}"
             sent_any = True
@@ -407,6 +507,7 @@ class AnnouncementService:
         at_all: bool = False,
         send_at: float | None = None,
         operator: str = "",
+        mentions: dict[str, list[str]] | None = None,
     ) -> tuple[str, list[int]]:
         batch = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
         when = time.time() + 1 if send_at is None else float(send_at)
@@ -419,6 +520,7 @@ class AnnouncementService:
             at_all=at_all,
             operator=operator,
             image_mode=image_mode,
+            mentions=mentions,
         )
         self.wake()
         return batch, ids

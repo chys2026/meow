@@ -84,6 +84,18 @@ class RecentMessagesTest(unittest.TestCase):
         self.assertIsNotNone(cache.get("g", "m9"))
         cache.close()
 
+    def test_previous_same_user_text_only(self):
+        cache = RecentMessages(self.path, ttl=60)
+        cache.put("g", "m1", "u1", "电脑端网盘不弹扫码")
+        cache.put("g", "m2", "u2", "另一个人的话")
+        cache.put("g", "m3", "u1", "", IMAGE)
+        item = cache.previous("g", "u1", window=180, exclude_mid="m3")
+        self.assertIsNotNone(item)
+        self.assertEqual(item.mid, "m1")
+        self.assertEqual(item.content, "电脑端网盘不弹扫码")
+        self.assertIsNone(cache.previous("g", "u3", window=180))
+        cache.close()
+
     def test_memory_mode(self):
         cache = RecentMessages(ttl=60)
         cache.put("g", "m1", "u", "内存模式")

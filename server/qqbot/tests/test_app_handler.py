@@ -11,7 +11,9 @@ sys.path.insert(0, str(HERE.parent))
 
 from meowbot.app import MeowClient, SeenSet  # noqa: E402
 from meowbot.cache import RecentMessages  # noqa: E402
+from meowbot.diagnosis import DiagnosisStore  # noqa: E402
 from meowbot.engine import Answer  # noqa: E402
+import tempfile  # noqa: E402
 
 
 class FakeToolbox:
@@ -22,8 +24,10 @@ class FakeToolbox:
 class FakeEngine:
     def __init__(self):
         self.toolbox = FakeToolbox()
+        self.last_question = ""
 
     def answer(self, group, user, question, images):
+        self.last_question = question
         return Answer("测试回答", {"status": "llm", "hits": 1, "top": "guide/faq.md", "total_ms": 10})
 
 
@@ -89,6 +93,44 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
         }
         await client.on_group_at_message_create(message, raw)
         self.assertEqual(sent, ["测试回答"])
+
+    async def test_pending_source_reply_is_merged(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        client = MeowClient.__new__(MeowClient)
+        client.config = FakeConfig()
+        client.engine = FakeEngine()
+        client.limiter = FakeLimiter()
+        client.status = SimpleNamespace(quote_event=lambda *a: None)
+        client.feedback = None
+        client.misses = None
+        client.interactions = None
+        client.recent = RecentMessages()
+        client.seen = SeenSet()
+        client._unseen_groups = set()
+        client._logged_groups = set()
+        client.diagnosis = DiagnosisStore(Path(tmp.name) / "d.sqlite3", ttl=600)
+        client.diagnosis.set("g1", "u1", "source", "这个源能否兼容", "url")
+        sent = []
+
+        async def fake_send(message, text, question="", status="", prefer_image=True, meta=None):
+            sent.append(text)
+            return "text"
+
+        client._send = fake_send
+        message = SimpleNamespace(
+            group_openid="g1", author=SimpleNamespace(member_openid="u1"),
+            id="m2", content="tv", attachments=[],
+        )
+        raw = {
+            "id": "m2", "group_openid": "g1", "content": "tv",
+            "author": {"member_openid": "u1"}, "attachments": [], "message_reference": {},
+        }
+        await client.on_group_at_message_create(message, raw)
+        self.assertEqual(sent, ["测试回答"])
+        self.assertIn("这个源能否兼容", client.engine.last_question)
+        self.assertIn("用户补充：tv", client.engine.last_question)
+        self.assertIsNone(client.diagnosis.get("g1", "u1"))
 
 
 if __name__ == "__main__":

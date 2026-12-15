@@ -27,6 +27,10 @@ STATUS_LABEL = {
     "cache": ("命中缓存", "muted"),
     "fixed": ("固定回答", "muted"),
     "no_hit": ("文档没找到", "warn"),
+    "source_check": ("源兼容检查", "blue"),
+    "source_need_url": ("等源地址", "muted"),
+    "source_rate": ("查源限流", "warn"),
+    "source_off": ("源检查关闭", "muted"),
     "fallback": ("模型不可用", "warn"),
     "quota": ("配额上限", "err"),
     "blocked": ("拒答", "err"),
@@ -67,6 +71,8 @@ AUTO_REASON_LABEL = {
     "quiet_hours": "夜间静默",
     "no_topic": "没提产品/故障词",
     "no_question": "没有疑问信号",
+    "image_buffered": "图片先缓存",
+    "image_cached": "图片已缓存",
     "send_failed": "发送失败",
     "error": "生成失败",
     "would_answer": "影子判定会答",
@@ -88,6 +94,7 @@ TABS = [
     ("qa", "问答"),
     ("auto", "自动答"),
     ("announce", "群发"),
+    ("members", "群成员"),
     ("miss", "未命中"),
     ("faq", "FAQ"),
     ("feedback", "反馈"),
@@ -101,6 +108,7 @@ TITLES = {
     "qa": ("问答", "每一次 @ 触发：谁问了什么、机器人做了什么、发的是图还是文本。"),
     "auto": ("自动答疑", "非 @ 提问的候选、判定与实答；点任意一行看回答全文。"),
     "announce": ("群发", "主动消息与定时群发；@全体每天每群 1 次。"),
+    "members": ("群成员", "本地名册：openid 尾巴、备注名与最近发言；QQ 群接口不返回昵称。"),
     "miss": ("未命中", "文档没答上的问题。7 天内同问去重，可一键搜回问答记录。"),
     "faq": ("FAQ", "人工确认过的问答，写成 Markdown 直接进检索；可导出回仓库。"),
     "feedback": ("反馈", "引用回复发「赞/踩」的记录；点一行回到那次问答。"),
@@ -129,6 +137,20 @@ def _group_name(openid: str) -> str:
 
 def _user_tag(openid: str) -> str:
     return (openid or "")[-6:] or "-"
+
+
+def _member_tag(status, group: str, openid: str) -> str:
+    """控制台显示：有本地备注名就用「备注（尾号）」，没有就只显示尾号。"""
+    tail = _user_tag(openid)
+    members = getattr(status, "members", None) if status is not None else None
+    if members is None or not group or not openid:
+        return tail
+    try:
+        item = members.get(group, openid)
+    except Exception:
+        item = None
+    alias = (item or {}).get("alias") or ""
+    return f"{alias}（{tail}）" if alias else tail
 
 
 def _badge(status: str) -> str:
@@ -199,6 +221,17 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .sidenav a.active .dot{opacity:1}
 .sidefoot{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding:10px 8px 0;border-top:1px solid var(--line);
   font-size:11px;color:var(--muted)}
+.sidefoot>span{padding-left:9px}
+.sidefoot form .btn{width:100%;box-sizing:border-box;justify-content:flex-start;padding-left:8px}
+.gwrow{display:flex;align-items:center;gap:8px;padding-left:8px;width:100%;box-sizing:border-box}
+.gwrow .pill{flex:1;min-width:0}
+.gw-switch{flex:0 0 auto;width:30px;height:17px;padding:0;border-radius:999px;border:1px solid var(--line2);
+  background:#1b2530;position:relative;cursor:pointer;transition:background .15s,border-color .15s}
+.gw-switch span{position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;
+  background:var(--muted);transition:left .15s,background .15s}
+.gw-switch.on{background:#143a2a;border-color:#1f4d2b}
+.gw-switch.on span{left:15px;background:var(--ok)}
+.gw-switch:disabled{opacity:.5;cursor:not-allowed}
 .main{min-width:0;width:100%;min-height:100vh;padding:22px 30px 64px;max-width:1680px}
 
 /* 页头 */
@@ -425,6 +458,26 @@ details.raw summary{cursor:pointer}
 .chk{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);border-radius:999px;
   padding:3px 10px;font-size:12px;color:var(--ink2);cursor:pointer}
 .chk input{accent-color:var(--accent);margin:0}
+.mdd{position:relative;min-width:260px;max-width:100%}
+.msel{display:flex;flex-wrap:wrap;align-items:center;gap:4px;box-sizing:border-box;min-height:32px;
+  max-height:84px;overflow-y:auto;padding:3px 6px;background:#0b1219;border:1px solid var(--line2);
+  border-radius:8px;cursor:pointer}
+.msel-tags{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}
+.msel-tag{display:inline-flex;align-items:center;gap:3px;padding:1px 5px 1px 6px;border-radius:6px;
+  background:var(--accent-dim);color:var(--accent);font-size:12px;line-height:1.5}
+.msel-tag b{cursor:pointer;font-weight:400;opacity:.75;padding:0 1px}
+.msel-tag b:hover{opacity:1}
+.msel-menu{position:absolute;z-index:80;top:calc(100% + 4px);left:0;min-width:320px;max-width:min(560px,90vw);
+  max-height:min(52vh,360px);overflow:auto;padding:8px;background:var(--panel2);
+  border:1px solid var(--line2);border-radius:10px;box-shadow:0 18px 50px rgba(0,0,0,.5)}
+.msel-glabel{padding:7px 8px 4px;color:var(--muted);font-size:11px;letter-spacing:.3px;
+  border-top:1px solid var(--line);margin-top:4px}
+[data-member-group]:first-child .msel-glabel{border-top:0;margin-top:0}
+.msel-opt{display:block;width:100%;text-align:left;border:0;background:none;color:var(--ink2);
+  padding:6px 8px;border-radius:6px;cursor:pointer;font:inherit;font-size:12.5px}
+.msel-opt:hover{background:#16212c;color:var(--ink)}
+.msel-opt.selected{color:var(--accent);background:var(--accent-dim)}
+.msel-opt.selected::before{content:'✓ '}
 
 /* 趋势 / 漏斗 / 待办 */
 .trend{display:flex;align-items:flex-end;gap:3px;height:90px;padding:8px 2px 0}
@@ -760,6 +813,105 @@ labelTables();
 
 /* 系统页的附加信息：PAGE_JS 加载完再拉，避免内联脚本先于函数定义执行。 */
 if (document.getElementById('sys-extra')) sysInfo();
+
+/* 未命中 / FAQ 页的通用操作。必须放在 PAGE_JS（所有 tab 都加载），
+   不能放到 ANNOUNCE_JS —— 后者只在「群发」页注入，其他页按钮会找不到函数。 */
+function missAct(action, norm, btn, ignored){
+  btn.disabled = true;
+  postAction('miss.' + action, {norm, ignored}).then(d => {
+    toast(ignored ? '已忽略' : '已恢复');
+    setTimeout(()=>location.reload(), 900);
+  }).catch(e => { btn.disabled = false; toast(e.message, true); });
+}
+async function missView(norm){
+  drawerOpen('<p class="muted">加载中…</p>', 'Issue 草稿');
+  try {
+    const r = await fetch('/api/miss/' + encodeURIComponent(norm));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const draft = d.draft || '（还没有草稿）';
+    const state = d.issue_url
+      ? `已提 <a href="${esc(d.issue_url)}" target="_blank">#${d.issue_no || ''}</a>`
+      : '尚未提交 GitHub';
+    const context = JSON.stringify(d.context || {}, null, 2);
+    const buttons = d.state === 'reported'
+      ? `<a class="btn sm" href="${esc(d.issue_url)}" target="_blank">打开 issue</a>`
+      : `<button class="btn primary sm" onclick="missSubmit(${JSON.stringify(norm)},this)">提到 GitHub</button>`;
+    drawerOpen(`
+      ${dmeta([esc(d.ts_text || ''), esc(d.group_name || ''), esc(d.user_tail || ''), state])}
+      <h4>Issue 草稿（未提交）</h4>
+      <pre class="dtext">${esc(draft)}</pre>
+      <div class="row-actions" style="margin:12px 0">${buttons}
+        <button class="btn ghost sm" onclick="drawerClose()">先不提交</button>
+      </div>
+      <h4>现场数据（JSON）</h4>
+      <pre class="dtext">${esc(context)}</pre>
+    `, 'Issue 草稿');
+  } catch(e) { drawerOpen('<p class="err">加载失败：' + esc(e.message) + '</p>', 'Issue 草稿'); }
+}
+async function missSubmit(norm, btn){
+  if (!confirm('确认把这份草稿提交到 GitHub issue？')) return;
+  btn.disabled = true;
+  try {
+    const d = await postAction('miss.report', {norm});
+    if (d.state !== 'reported') throw new Error(d.error || ('未提交：' + (d.state || '未知')));
+    toast('已提交 issue');
+    setTimeout(()=>location.reload(), 900);
+  } catch(e) { btn.disabled = false; toast('提交失败：' + e.message, true); }
+}
+async function missDraftAll(btn){
+  btn.disabled = true;
+  try { const d = await postAction('miss.report_all', {}); toast(`已补全 ${d.prepared || 0} 条草稿`); setTimeout(()=>location.reload(), 900); }
+  catch(e) { btn.disabled = false; toast('失败：' + e.message, true); }
+}
+async function faqAdd(btn){
+  const q = document.getElementById('faq-q').value.trim();
+  const a = document.getElementById('faq-a').value.trim();
+  if (!q || !a) { toast('问题和回答都要填', true); return; }
+  btn.disabled = true;
+  try {
+    const d = await postAction('faq.add', {question:q, answer:a, group:(document.getElementById('faq-group')||{}).value || ''});
+    toast(d.duplicated ? '已存在，未重复收录' : '已写入 FAQ，下轮检索生效');
+    setTimeout(()=>location.reload(), 900);
+  } catch(e){ btn.disabled = false; toast('失败：'+e.message, true); }
+}
+async function faqDel(id, btn){
+  if (!confirm('删除这条 FAQ？')) return;
+  btn.disabled = true;
+  try { await postAction('faq.delete', {id}); toast('已删除'); setTimeout(()=>location.reload(), 700); }
+  catch(e){ btn.disabled = false; toast('失败：'+e.message, true); }
+}
+async function faqView(id){
+  try {
+    const r = await fetch('/api/faq/' + encodeURIComponent(id));
+    const d = await r.json();
+    drawerOpen(`<pre class="dtext">${esc(d.content || '（空）')}</pre>`, id);
+  } catch(e){ toast('读取失败：' + e.message, true); }
+}
+async function gatewayToggle(btn){
+  const paused = btn.dataset.paused === '1';
+  btn.disabled = true;
+  try {
+    const d = await postAction(paused ? 'gateway.start' : 'gateway.stop', {});
+    if (!d.ok) throw new Error(paused ? '网关已在运行' : '网关未在运行');
+    toast(paused ? '网关启动中…' : '网关已停止');
+    setTimeout(()=>location.reload(), paused ? 3500 : 800);
+  } catch(e){ btn.disabled = false; toast('操作失败：' + e.message, true); }
+}
+async function memberAlias(group, member, inputId){
+  const el = document.getElementById(inputId);
+  try {
+    await postAction('member.alias', {group, member, alias: (el && el.value) || ''});
+    toast('备注名已保存');
+    setTimeout(()=>location.reload(), 600);
+  } catch(e){ toast('保存失败：' + e.message, true); }
+}
+async function memberDel(group, member, btn){
+  if (!confirm('从本地名册删除这个成员？对方下次发言会重新出现。')) return;
+  btn.disabled = true;
+  try { await postAction('member.delete', {group, member}); toast('已删除'); setTimeout(()=>location.reload(), 600); }
+  catch(e){ btn.disabled = false; toast('删除失败：' + e.message, true); }
+}
 """
 
 
@@ -826,7 +978,7 @@ function groupPicker(value, disabled){
   </div>`;
 }
 function botPicker(value, disabled, withMembers){
-  const known = [...(withMembers ? META.members.map(m => ({id:m.user, label:`${String(m.user).slice(-6)} · 最近 ${m.count} 条`})) : []),
+  const known = [...(withMembers ? META.members.map(m => ({id:m.user, label:`${m.alias ? m.alias + ' · ' : ''}${String(m.user).slice(-6)} · 最近 ${m.count} 条`})) : []),
                   {id:'B13DB866C00B9114BFD63E0725E6E0DE', label:'Q群管家（默认）'}];
   const inList = known.some(k => k.id === value);
   const opts = ['<option value="">未设置</option>']
@@ -1187,7 +1339,7 @@ async function pickGroup(group, force){
   $('#wl-del').style.display = META.whitelisted ? '' : 'none';
   const sel = $('#owner-sel');
   sel.innerHTML = '<option value="">未设置</option>' + META.members.map(m =>
-    `<option value="${esc(m.user)}" ${m.user===META.owner?'selected':''}>${esc(String(m.user).slice(-6))} · 最近 ${m.count} 条</option>`
+    `<option value="${esc(m.user)}" ${m.user===META.owner?'selected':''}>${esc((m.alias ? m.alias + ' · ' : '') + String(m.user).slice(-6))} · 最近 ${m.count} 条</option>`
   ).join('') + (META.owner && !META.members.some(m => m.user === META.owner)
     ? `<option value="${esc(META.owner)}" selected>自定义 · ${esc(META.owner.slice(-6))}</option>` : '');
   sel.value = META.owner;
@@ -1409,6 +1561,68 @@ ANNOUNCE_JS = r"""
 function anGroups(){ return Array.from(document.querySelectorAll('input[name="an-group"]:checked')).map(x => x.value); }
 function anGroupNames(){ return Array.from(document.querySelectorAll('input[name="an-group"]:checked')).map(x => (x.closest('label')?.textContent || '').trim()); }
 function anMode(){ const el = document.querySelector('input[name="an-img"]:checked'); return el ? el.value : 'none'; }
+const AN_MSEL = new Map();
+function anMentions(){
+  const out = {};
+  for (const [g, map] of AN_MSEL) if (map.size) out[g] = [...map.keys()];
+  return out;
+}
+function anMselRender(){
+  const tags = document.getElementById('an-member-tags');
+  if (!tags) return;
+  const parts = [];
+  for (const [g, map] of AN_MSEL) {
+    for (const [m, label] of map) {
+      parts.push(`<span class="msel-tag" data-group="${anEsc(g)}" data-member="${anEsc(m)}">${anEsc(label)}<b onclick="anMselRemove(event)">×</b></span>`);
+    }
+  }
+  tags.innerHTML = parts.length ? parts.join('') : '<span class="muted" style="font-size:12px">选择成员</span>';
+  document.querySelectorAll('.msel-opt').forEach(btn => {
+    const map = AN_MSEL.get(btn.dataset.group);
+    btn.classList.toggle('selected', !!(map && map.has(btn.dataset.member)));
+  });
+}
+function anMselPick(btn, e){
+  if (e) e.stopPropagation();
+  const g = btn.dataset.group, m = btn.dataset.member;
+  const map = AN_MSEL.get(g) || new Map();
+  if (map.has(m)) map.delete(m); else map.set(m, btn.textContent.trim());
+  if (map.size) AN_MSEL.set(g, map); else AN_MSEL.delete(g);
+  anMselRender();
+}
+function anMselRemove(e){
+  if (e) e.stopPropagation();
+  const tag = e.target.closest('.msel-tag');
+  if (!tag) return;
+  const g = tag.dataset.group, m = tag.dataset.member;
+  const map = AN_MSEL.get(g);
+  if (map) { map.delete(m); if (!map.size) AN_MSEL.delete(g); }
+  anMselRender();
+}
+function anMselToggle(e){
+  if (e) e.stopPropagation();
+  const menu = document.getElementById('an-member-menu');
+  if (!menu) return;
+  menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
+}
+function anRenderMembers(){
+  const selected = new Set(anGroups());
+  document.querySelectorAll('[data-member-group]').forEach(box => {
+    const on = selected.has(box.dataset.memberGroup);
+    box.style.display = on ? '' : 'none';
+    if (!on) AN_MSEL.delete(box.dataset.memberGroup);
+  });
+  const empty = document.getElementById('an-member-empty');
+  if (empty) empty.style.display = selected.size ? 'none' : '';
+  anMselRender();
+}
+document.querySelectorAll('input[name="an-group"]').forEach(el => el.addEventListener('change', anRenderMembers));
+document.addEventListener('click', e => {
+  const dd = document.getElementById('an-member-dd');
+  const menu = document.getElementById('an-member-menu');
+  if (dd && menu && !dd.contains(e.target)) menu.style.display = 'none';
+});
+anRenderMembers();
 function anMsg(t){ document.getElementById('an-msg').textContent = t || ''; }
 function anRead(file){ return new Promise((resolve,reject)=>{ const r=new FileReader(); r.onload=()=>resolve(String(r.result)); r.onerror=reject; r.readAsDataURL(file); }); }
 function anB64(dataUrl){ const i=dataUrl.indexOf(','); return i>=0 ? dataUrl.slice(i+1) : dataUrl; }
@@ -1466,11 +1680,15 @@ async function anSend(){
     const atAll = document.getElementById('an-atall').checked;
     if (atAll && !text) { anMsg('@全体需要文字内容'); return; }
     if (atAll && !confirm('确定要 @全体成员？每个群每天只能 1 次。')) return;
+    const mentions = anMentions();
+    const mentionGroups = Object.keys(mentions);
+    if (mentionGroups.some(g => !groups.includes(g))) { anMsg('提及成员所属的群没有勾选'); return; }
+    if (mentionGroups.length && !text) { anMsg('@群成员需要文字内容'); return; }
     const whenRaw = document.getElementById('an-when').value;
     const sendAt = whenRaw ? new Date(whenRaw).getTime()/1000 : 0;
     anMsg('提交中…');
     document.querySelectorAll('.an-form button').forEach(b => b.disabled = true);
-    const d = await anPost('/api/announce/send', {groups, confirm_names:names, text, image_path:imagePath, image_mode:imagePath ? mode : '', at_all:atAll, send_at:sendAt, request_id:String(Date.now())});
+    const d = await anPost('/api/announce/send', {groups, confirm_names:names, text, image_path:imagePath, image_mode:imagePath ? mode : '', at_all:atAll, mentions, send_at:sendAt, request_id:String(Date.now())});
     anMsg(`已排队：${d.count} 个群（批次 ${d.batch}）`);
     setTimeout(()=>location.reload(), 2500);
   } catch(e) { document.querySelectorAll('.an-form button').forEach(b => b.disabled = false); anMsg('发送失败：'+e.message); }
@@ -1500,43 +1718,6 @@ async function anRetry(id){
   try { await anPost('/api/announce/retry', {id}); toast('已重新排队，30 秒后发送'); setTimeout(()=>location.reload(), 1200); }
   catch(e){ alert('重试失败：'+e.message); }
 }
-function missAct(action, norm, btn, ignored){
-  btn.disabled = true;
-  postAction('miss.' + action, {norm, ignored}).then(d => {
-    if (action === 'report' && d.state && d.state !== 'reported') throw new Error('未提交：' + d.state);
-    toast(action === 'report' ? '已提交 issue' : (ignored ? '已忽略' : '已恢复'));
-    setTimeout(()=>location.reload(), 900);
-  }).catch(e => { btn.disabled = false; toast(e.message, true); });
-}
-async function missReportAll(btn){
-  btn.disabled = true;
-  try { const d = await postAction('miss.report_all', {}); toast(`已提交 ${d.reported || 0} 条`); setTimeout(()=>location.reload(), 1200); }
-  catch(e){ btn.disabled = false; toast('失败：'+e.message, true); }
-}
-async function faqAdd(btn){
-  const q = document.getElementById('faq-q').value.trim();
-  const a = document.getElementById('faq-a').value.trim();
-  if (!q || !a) { toast('问题和回答都要填', true); return; }
-  btn.disabled = true;
-  try {
-    const d = await postAction('faq.add', {question:q, answer:a, group:(document.getElementById('faq-group')||{}).value || ''});
-    toast(d.duplicated ? '已存在，未重复收录' : '已写入 FAQ，下轮检索生效');
-    setTimeout(()=>location.reload(), 900);
-  } catch(e){ btn.disabled = false; toast('失败：'+e.message, true); }
-}
-async function faqDel(id, btn){
-  if (!confirm('删除这条 FAQ？')) return;
-  btn.disabled = true;
-  try { await postAction('faq.delete', {id}); toast('已删除'); setTimeout(()=>location.reload(), 700); }
-  catch(e){ btn.disabled = false; toast('失败：'+e.message, true); }
-}
-async function faqView(id){
-  try {
-    const r = await fetch('/api/faq/' + encodeURIComponent(id));
-    const d = await r.json();
-    drawerOpen(`<pre class="dtext">${esc(d.content || '（空）')}</pre>`, id);
-  } catch(e){ toast('读取失败：' + e.message, true); }
-}
 """
 
 
@@ -1546,10 +1727,18 @@ def _shell(status, snap: dict, tab: str, body: str) -> str:
         for key, label in TABS
     )
     title, subtitle = TITLES.get(tab, TITLES["overview"])
-    gw = (
-        f'<span class="pill ok">网关在线</span>'
-        if snap.get("gateway_ready")
-        else '<span class="pill off">网关离线</span>'
+    paused = bool(snap.get("gateway_paused"))
+    if paused:
+        gw = '<span class="pill warn">网关已停</span>'
+    elif snap.get("gateway_ready"):
+        gw = '<span class="pill ok">网关在线</span>'
+    else:
+        gw = '<span class="pill off">网关离线</span>'
+    gw_action = (
+        f'<button type="button" class="gw-switch{" on" if not paused else ""}"'
+        f' data-paused="{1 if paused else 0}" onclick="gatewayToggle(this)"'
+        f' title="{"启动网关" if paused else "停止网关"}"'
+        f' aria-label="{"启动网关" if paused else "停止网关"}"><span></span></button>'
     )
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1560,7 +1749,7 @@ def _shell(status, snap: dict, tab: str, body: str) -> str:
     <div class="brand"><span class="logo">M</span><div><b>MeowBot 控制台</b><small>v{html.escape(str(snap.get("version", "")))}</small></div></div>
     <nav class="sidenav">{nav}</nav>
     <div class="sidefoot">
-      {gw}
+      <div class="gwrow">{gw}{gw_action}</div>
       <span>文档 {snap.get("docs", 0)} 篇 / {snap.get("chunks", 0)} 块</span>
       <span>群白名单 {snap.get("allowlist_groups", 0)} 个</span>
       <form method="post" action="/logout" style="margin:0"><button class="btn ghost sm">退出登录</button></form>
@@ -1634,7 +1823,7 @@ def _qa_toolbar(params: dict, total: int, shown: int, groups: list[str]) -> str:
     </form>"""
 
 
-def _qa_rows(items: list[dict]) -> str:
+def _qa_rows(items: list[dict], status=None) -> str:
     if not items:
         return '<div class="empty">没有符合条件的问答记录</div>'
     out = []
@@ -1666,7 +1855,7 @@ def _qa_rows(items: list[dict]) -> str:
             f'<div class="rmeta"><span class="when">{_ts(it["ts"])}</span>'
             f'<span class="grp">{html.escape(_group_name(it["group"]))}</span>{_badge(it["status"])}'
             f'<span>{html.escape(_delivery(it["delivery"]))}</span>'
-            f'<span class="tail">用户 {html.escape(_user_tag(it["user"]))}</span></div>'
+            f'<span class="tail">用户 {html.escape(_member_tag(status, it["group"], it["user"]))}</span></div>'
             f'<div class="rq">{_q(it["question"], 160)}</div>'
             f'<div class="ra">{preview}</div>'
             + (f'<div class="rfoot">{"".join(f"<span>{m}</span>" for m in meta)}</div>' if meta else "")
@@ -1709,7 +1898,7 @@ def _auto_toolbar(params: dict, groups: list[str], total: int) -> str:
     </form>"""
 
 
-def _auto_rows(items: list[dict]) -> str:
+def _auto_rows(items: list[dict], status=None) -> str:
     if not items:
         return '<div class="empty">还没有自动答决策</div>'
     out = []
@@ -1735,7 +1924,7 @@ def _auto_rows(items: list[dict]) -> str:
             f'<div class="rmeta"><span class="when">{_ts(item["ts"])}</span>'
             f'<span class="grp">{html.escape(_group_name(item["group"]))}</span>'
             f'<span class="badge {tone}">{html.escape(str(label))}</span><span>{html.escape(str(reason))}</span>'
-            f'<span class="tail">用户 {html.escape(_user_tag(item["user"]))}</span></div>'
+            f'<span class="tail">用户 {html.escape(_member_tag(status, item["group"], item["user"]))}</span></div>'
             f'<div class="rq">{_q(item["question"], 160)}</div>'
             f'<div class="ra">{preview}</div>'
             + (f'<div class="rfoot">{"".join(f"<span>{m}</span>" for m in meta)}</div>' if meta else "")
@@ -1859,7 +2048,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             ("p95 耗时", f"{p95 / 1000:.1f}s" if p95 else "-"),
             ("图片回复", f'{today.get("images", 0)} <small>条</small>'),
             ("好评率", "-" if feedback.get("rate") is None else f'{feedback["rate"]:.0%}'),
-            ("未命中", f'{unanswered.get("total", 0)} <small>待提 {unanswered.get("queued", 0)}</small>'),
+            ("未命中", f'{unanswered.get("total", 0)} <small>草稿 {(unanswered.get("draft") or 0) + (unanswered.get("queued") or 0)}</small>'),
             ("引用解析", f'命中 {quote_stats.get("hit", 0)} / 未命中 {quote_stats.get("miss", 0)}'),
         ], "k4")
         + '<div class="panel"><div class="panel-head"><div><h2>24 小时走势</h2>'
@@ -1882,7 +2071,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + '<div class="panel"><div class="panel-head"><div><h2>最近问答</h2>'
         '<p>点任意一行看完整回答与命中文档。</p></div>'
         f'<div class="panel-actions"><a class="btn ghost sm" href="/?tab=qa">查看全部</a></div></div>'
-        + _qa_rows(status.interactions.recent(5) if status.interactions is not None else [])
+        + _qa_rows(status.interactions.recent(5) if status.interactions is not None else [], status)
         + "</div>"
     )
 
@@ -1929,7 +2118,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             )
             qa = (
                 _qa_toolbar(params, total, len(items), known)
-                + _qa_rows(items)
+                + _qa_rows(items, status)
                 + _pager(params, "qa", offset, limit, total)
             )
 
@@ -2020,7 +2209,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             + '<div class="panel"><div class="panel-head"><div><h2>最近决策</h2>'
             '<p>点一行看这次到底答了什么、为什么跳过。</p></div></div>'
             + _auto_toolbar(params, known, total)
-            + _auto_rows(items)
+            + _auto_rows(items, status)
             + _pager(params, "auto", auto_offset, auto_limit, total)
             + "</div>"
         )
@@ -2033,19 +2222,15 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
     show_ignored = params.get("ignored") == "1"
     if status.miss_store is not None:
         for item in status.miss_store.recent(100, order=miss_order, include_ignored=show_ignored):
-            state = {"queued": "待提", "reported": "已提", "failed": "失败"}.get(item["state"], item["state"])
+            state = {"draft": "草稿", "queued": "待提", "reported": "已提", "failed": "失败"}.get(item["state"], item["state"])
             if item.get("issue_url"):
                 state = f'<a href="{html.escape(item["issue_url"])}">#{item.get("issue_no") or ""}</a>'
             if item.get("ignored"):
                 state = '<span class="muted">已忽略</span>'
             norm = item.get("norm", "")
             actions = (
+                f'<button class="btn sm" onclick="missView({html.escape(repr(norm))})">查看草稿</button> '
                 f'<a class="btn ghost sm" href="{_link("qa", q=item["question"][:40])}">搜问答</a> '
-                + (
-                    f'<button class="btn sm" onclick="missAct(\'report\',{html.escape(repr(norm))},this)">提 issue</button> '
-                    if item["state"] not in ("reported",)
-                    else ""
-                )
                 + (
                     f'<button class="btn ghost sm" onclick="missAct(\'ignore\',{html.escape(repr(norm))},this,{"false" if item.get("ignored") else "true"})">'
                     + ("恢复" if item.get("ignored") else "忽略")
@@ -2084,18 +2269,18 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
     miss = (
         kpis([
             ("累计未命中", str(miss_stats.get("total", 0))),
-            ("待提 issue", str(miss_stats.get("queued", 0))),
+            ("草稿待审", str((miss_stats.get("draft") or 0) + (miss_stats.get("queued") or 0))),
             ("已提", str(miss_stats.get("reported", 0))),
             ("失败", str(miss_stats.get("failed", 0))),
             ("已忽略", str(miss_stats.get("ignored", 0))),
         ])
         + '<div class="panel"><div class="panel-head"><div><h2>文档没答上的问题</h2>'
-        '<p>7 天内同问去重；配置 token 后自动开 issue，没配就留在本地队列。</p></div>'
+        '<p>7 天内同问去重；未命中自动生成带上下文的 issue 草稿（不提交），点「查看草稿」确认后再提到 GitHub。</p></div>'
         '<div class="panel-actions">'
         '<a class="btn ghost sm" href="/?tab=miss&order=count">按次数</a>'
         '<a class="btn ghost sm" href="/?tab=miss&order=recent">按时间</a>'
         f'<a class="btn ghost sm" href="/?tab=miss&ignored={0 if show_ignored else 1}">{"隐藏忽略" if show_ignored else "显示忽略"}</a>'
-        '<button class="btn sm" onclick="missReportAll(this)">提全部待提</button>'
+        '<button class="btn sm" onclick="missDraftAll(this)">补全全部草稿</button>'
         "</div></div>"
         "<table class=\"compact\"><tr><th>时间</th><th>问题</th><th>状态</th><th>次数</th><th>issue</th><th>操作</th></tr>"
         + ("".join(miss_rows) or '<tr><td colspan=6 class="muted">暂无</td></tr>')
@@ -2198,6 +2383,24 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             f'<label class="chk"><input type="checkbox" name="an-group" value="{html.escape(g)}"> {html.escape(_group_name(g))}</label>'
             for g in groups
         )
+        member_opts = ""
+        if status.members is not None:
+            for g in groups:
+                items = status.members.list(g, limit=500)
+                labels = "".join(
+                    f'<button type="button" class="msel-opt" '
+                    f'data-group="{html.escape(g)}" data-member="{html.escape(item["member"])}" '
+                    f'onclick="anMselPick(this,event)">'
+                    f'{html.escape(item["alias"] or "用户 " + item["member"][-6:])}</button>'
+                    for item in items
+                )
+                if not labels:
+                    labels = '<div class="muted" style="font-size:12px;padding:6px 8px">本群名册为空：等群友发言后刷新</div>'
+                member_opts += (
+                    f'<div data-member-group="{html.escape(g)}" style="display:none">'
+                    f'<div class="msel-glabel">{html.escape(_group_name(g))}</div>'
+                    f'{labels}</div>'
+                )
         status_label = {
             "scheduled": "待发",
             "sending": "发送中",
@@ -2219,12 +2422,13 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             )
             hist_rows.append(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>"
-                "<td>{}</td><td>{}</td></tr>".format(
+                "<td>{}</td><td>{}</td><td>{}</td></tr>".format(
                     _ts(item["created_ts"]),
                     html.escape(_group_name(item["group"])),
                     _q(item["text"], 100),
                     ("卡片" if item.get("image_mode") == "card" else "图") if item["image_path"] else "-",
                     "@all" if item["at_all"] else "-",
+                    f'{len(item.get("mentions") or [])} 人' if item.get("mentions") else "-",
                     html.escape(status_label.get(item["status"], item["status"])),
                     html.escape(item["error"] or "") + (" " + cancel + retry if (cancel or retry) else ""),
                 )
@@ -2253,6 +2457,21 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
           <label><input type="checkbox" id="an-atall"> @全体成员（每群每天 1 次）</label>
           <label>定时：<input type="datetime-local" id="an-when"></label>
         </div>
+        <div class="frow" style="align-items:flex-start">
+          <label style="min-width:120px">@群成员</label>
+          <div id="an-member-dd" class="mdd">
+            <div id="an-member-control" class="msel" onclick="anMselToggle(event)">
+              <div id="an-member-tags" class="msel-tags">
+                <span class="muted" style="font-size:12px">选择成员</span>
+              </div>
+            </div>
+            <div id="an-member-menu" class="msel-menu" style="display:none">
+              <div id="an-member-empty" class="muted" style="font-size:12px">先勾选“发送到”的群，这里只显示所选群的成员。</div>
+              {member_opts}
+            </div>
+          </div>
+          <span class="muted" style="font-size:11px">下拉里按群分组，可多选；纯文本不支持 @，系统自动改发 markdown。</span>
+        </div>
         <div class="frow">
           <button class="btn" onclick="anPreview()">预览</button>
           <button class="btn primary" onclick="anSend()">发送</button>
@@ -2266,8 +2485,8 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
       <div class="panel-actions"><span class="tag">待发 {announce_stats.get("scheduled", 0)}</span>
       <span class="tag">已发 {announce_stats.get("sent", 0)}</span>
       <span class="tag">失败 {announce_stats.get("failed", 0)}</span></div></div>
-      <table><tr><th>创建</th><th>群</th><th>内容</th><th>图</th><th>@all</th><th>状态</th><th>错误/操作</th></tr>
-      {''.join(hist_rows) or '<tr><td colspan=7 class="muted">还没有群发记录</td></tr>'}
+      <table><tr><th>创建</th><th>群</th><th>内容</th><th>图</th><th>@all</th><th>@成员</th><th>状态</th><th>错误/操作</th></tr>
+      {''.join(hist_rows) or '<tr><td colspan=8 class="muted">还没有群发记录</td></tr>'}
       </table>
     </div>
     <script>{ANNOUNCE_JS}</script>
@@ -2442,11 +2661,64 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + "</table></div>"
     )
 
+    # 群成员名册
+    member_groups = list(dict.fromkeys(
+        list(known) + (status.members.groups() if status.members is not None else [])
+    ))
+    member_group = str(params.get("group") or "").strip()
+    if not member_group and member_groups:
+        member_group = member_groups[0]
+    member_rows = []
+    member_items = (
+        status.members.list(member_group, limit=1000)
+        if status.members is not None and member_group
+        else []
+    )
+    for idx, item in enumerate(member_items):
+        alias_id = f"mn-{idx}"
+        member_rows.append(
+            "<tr><td><input id=\"{}\" class=\"txt\" style=\"min-width:140px\" maxlength=\"32\""
+            " value=\"{}\" placeholder=\"未命名\"></td><td title=\"{}\"><code>{}</code></td>"
+            "<td>{}</td><td>{}</td><td>{}</td><td><button class=\"btn sm\""
+            " onclick=\"memberAlias({},{},'{}')\">保存</button> "
+            "<button class=\"btn ghost sm\" onclick=\"memberDel({},{},this)\">删除</button></td></tr>".format(
+                alias_id,
+                html.escape(item.get("alias") or ""),
+                html.escape(item["member"]),
+                html.escape(item["member"][-10:]),
+                _ts(item["last_ts"]),
+                item["msg_count"],
+                item["mention_count"],
+                html.escape(repr(member_group)),
+                html.escape(repr(item["member"])),
+                alias_id,
+                html.escape(repr(member_group)),
+                html.escape(repr(item["member"])),
+            )
+        )
+    group_chips = "".join(
+        f'<a class="chip {"checked" if g == member_group else ""}"'
+        f' href="/?tab=members&group={quote(g)}">{html.escape(_group_name(g))}</a>'
+        for g in member_groups
+    )
+    members_section = (
+        '<div class="panel"><div class="panel-head"><div><h2>群成员名册</h2>'
+        '<p>QQ 群接口只返回 member_openid，不返回昵称；这里用本地备注名把 openid 变成可识别的名字。'
+        '备注只存在本机 state/members.sqlite3，不跨群、不反推 QQ 号。</p></div></div>'
+        f'<div class="frow" style="flex-wrap:wrap">{group_chips or "<span class=muted>还没有已知群</span>"}</div>'
+        '<p class="muted" style="font-size:12px">名册来源：群消息作者、被 @ 的成员、近 24h 消息缓存回填；'
+        '从没发过言的人不会出现。对方发言后下次刷新即可看到。</p>'
+        '<table class="compact"><tr><th>备注名</th><th>openid</th><th>最近发言</th><th>消息数</th><th>被 @</th><th>操作</th></tr>'
+        + ("".join(member_rows) or '<tr><td colspan=6 class="muted">这个群还没有名册记录</td></tr>')
+        + "</table></div>"
+    )
+
     sections = {
         "overview": overview,
         "qa": qa,
         "auto": auto,
         "announce": announce_section,
+        "members": members_section,
         "miss": miss,
         "faq": faq_section,
         "feedback": feedback_section,

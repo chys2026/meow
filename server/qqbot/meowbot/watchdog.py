@@ -18,12 +18,22 @@ log = logging.getLogger("meowbot.watchdog")
 _last_frame = time.monotonic()
 _lock = threading.Lock()
 _armed = False
+_active = True
 
 
 def mark() -> None:
     global _last_frame
     with _lock:
         _last_frame = time.monotonic()
+
+
+def set_active(active: bool) -> None:
+    """手动停网关时暂停看门狗；恢复时重置计时，避免旧时间戳立刻触发退出。"""
+    global _active, _last_frame
+    with _lock:
+        _active = bool(active)
+        if _active:
+            _last_frame = time.monotonic()
 
 
 def _stale(now: float, last: float, limit: float) -> bool:
@@ -45,8 +55,9 @@ def install(stale_after: float = 90.0, grace: float = 120.0) -> None:
             if now - started < grace:
                 continue
             with _lock:
+                active = _active
                 last = _last_frame
-            if _stale(now, last, stale_after):
+            if active and _stale(now, last, stale_after):
                 log.error(
                     "网关 %.0f 秒没有任何帧（最后活动 %.0f 秒前），退出等待守护重启",
                     stale_after,

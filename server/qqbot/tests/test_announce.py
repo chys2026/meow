@@ -66,6 +66,55 @@ class AnnouncementTest(unittest.TestCase):
         headers = self._messages()[0][2]
         self.assertEqual(headers["Authorization"], "QQBot token")
 
+    def test_send_mentions_uses_markdown(self):
+        member = "A" * 32
+        ok, error = self.service.send_text("g1", "公告正文", mentions=[member, member])
+        self.assertTrue(ok, error)
+        payload = self._messages()[0][1]
+        self.assertEqual(payload["msg_type"], 2)
+        self.assertEqual(
+            payload["markdown"]["content"],
+            f'<qqbot-at-user id="{member}" /> 公告正文',
+        )
+
+    def test_batch_stores_mentions_per_group(self):
+        member = "B" * 32
+        self.store.create_batch(
+            batch="b1", send_at=0, groups=["g1", "g2"], text="公告",
+            image_path="", at_all=False, operator="test",
+            mentions={"g1": [member]},
+        )
+        rows = self.store.due(time.time() + 1)
+        by_group = {row["group"]: row for row in rows}
+        self.assertEqual(by_group["g1"]["mentions"], [member])
+        self.assertEqual(by_group["g2"]["mentions"], [])
+
+    def test_send_one_mentions_payload(self):
+        member = "C" * 32
+        self.store.create_batch(
+            batch="b1", send_at=0, groups=["g1"], text="公告",
+            image_path="", at_all=False, operator="test",
+            mentions={"g1": [member]},
+        )
+        row = self.store.due(time.time() + 1)[0]
+        ok, error = self.service.send_one(row)
+        self.assertTrue(ok, error)
+        payload = self._messages()[0][1]
+        self.assertEqual(payload["msg_type"], 2)
+        self.assertIn(f'<qqbot-at-user id="{member}" />', payload["markdown"]["content"])
+
+    def test_mentions_require_text(self):
+        member = "D" * 32
+        self.store.create_batch(
+            batch="b1", send_at=0, groups=["g1"], text="",
+            image_path="", at_all=False, operator="test",
+            mentions={"g1": [member]},
+        )
+        row = self.store.due(time.time() + 1)[0]
+        ok, error = self.service.send_one(row)
+        self.assertFalse(ok)
+        self.assertIn("@群成员", error)
+
     def test_at_all_prefix(self):
         self.store.create_batch(
             batch="b1", send_at=0, groups=["g1"], text="公告",
@@ -156,6 +205,18 @@ class AnnouncementTest(unittest.TestCase):
         self.assertTrue(path.exists())
         with self.assertRaises(ValueError):
             self.service.save_upload(b"<svg></svg>", "a.svg")
+
+    def test_record_sent_visible_in_history(self):
+        row_id = self.store.record_sent(
+            group="g1", text="猫窝 v1.5.7 已发布", at_all=False,
+            batch="notify-1.5.7", operator="发版通知",
+        )
+        self.assertGreater(row_id, 0)
+        rows = self.store.recent(limit=5)
+        self.assertEqual(rows[0]["text"], "猫窝 v1.5.7 已发布")
+        self.assertEqual(rows[0]["status"], "sent")
+        self.assertEqual(rows[0]["operator"], "发版通知")
+        self.assertEqual(rows[0]["batch"], "notify-1.5.7")
 
     def test_send_failure_reports_error(self):
         self.http.fail = True

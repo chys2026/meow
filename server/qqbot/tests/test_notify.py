@@ -13,7 +13,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from meowbot import notify, view  # noqa: E402
+from meowbot import announce, notify, view  # noqa: E402
 
 
 class NotifyParsingTest(unittest.TestCase):
@@ -145,8 +145,11 @@ class NotifierSettingsTest(unittest.IsolatedAsyncioTestCase):
             async def send(group, content):
                 sent.append((group, content))
 
+            store = announce.AnnouncementStore(Path(tmp) / "announce.sqlite3")
             status = SimpleNamespace(
-                notified=lambda version: None, notify_poll=lambda *args: None
+                notified=lambda version: None,
+                notify_poll=lambda *args: None,
+                announce=SimpleNamespace(store=store),
             )
             values = {
                 "notify_enabled": True,
@@ -169,6 +172,12 @@ class NotifierSettingsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(sent), 1)
             self.assertTrue(sent[0][1].startswith("<qqbot-at-everyone /> "))
             self.assertIn("猫窝 v1.5.7", sent[0][1])
+            rows = store.recent(limit=5)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "sent")
+            self.assertEqual(rows[0]["operator"], "发版通知")
+            self.assertIn("猫窝 v1.5.7", rows[0]["text"])
+            store.close()
 
 
 class ViewTest(unittest.TestCase):

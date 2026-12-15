@@ -24,13 +24,18 @@ from .alerts import AlertService
 from .announce import AnnouncementService, AnnouncementStore
 from .autoanswer import AutoAnswerer, AutoDecisionStore
 from .cache import CachedMessage, RecentMessages
+from .console import _group_name
 from .config import Config
+from .diagnosis import DiagnosisStore
 from .embed import Embedder
 from .engine import Engine
 from .facts import Facts
+from .gateway import GatewayController
+from .images import ImageStore
 from .faq import FaqStore
 from .feedback import FeedbackStore, detect_vote
 from .interactions import InteractionStore
+from .members import MemberStore
 from .session import SessionStore
 from .notify import Notifier
 from .payload import msg_idx as payload_msg_idx
@@ -110,6 +115,33 @@ _GENERIC_RE = re.compile(
 
 def _is_generic(text: str) -> bool:
     return bool(_GENERIC_RE.match("".join((text or "").split())))
+_GENERIC_FOLLOWUP_RE = re.compile(
+    r"^(这是(什么|啥)(原因|情况|问题)?|什么(原因|情况|问题)|怎么回事|怎么弄|怎么办|"
+    r"然后呢|那呢|这个呢|啥意思|为什么啊?|怎么解决|如何解决|可以加一个吗)[?？!！。.]*$"
+)
+
+
+def _needs_prev_context(text: str) -> bool:
+    """泛追问：把同一用户上一条文字当“上文”，避免拿六个字去检索。"""
+    raw = "".join((text or "").split())
+    return bool(raw) and bool(_GENERIC_FOLLOWUP_RE.match(raw))
+
+
+_NEW_QUESTION_RE = re.compile(
+    r"(怎么|如何|为什么|为啥|能不能|可不可以|是否|有没有|在哪|哪个|报错|失败|打不开|播不了)"
+)
+
+
+def _pending_is_new_question(text: str) -> bool:
+    """短回复（tv/docker/URL/报错片段）算补充；够长且像完整问句才算新问题。
+
+    宁可把一句短的新问题当补充，也不要把“tv”“地址是这个”丢掉——后者才是
+    bot 追问后最常见的回复形态。
+    """
+    t = (text or "").strip()
+    if len(t) < 60:
+        return False
+    return bool(_NEW_QUESTION_RE.search(t))
 
 
 def _refs_text(text: str) -> str:
@@ -159,6 +191,9 @@ class MeowClient(botpy.Client):
         interactions=None,
         settings=None,
         auto=None,
+        diagnosis=None,
+        members=None,
+        image_store=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -172,6 +207,9 @@ class MeowClient(botpy.Client):
         self.interactions = interactions
         self.settings = settings
         self.auto = auto
+        self.diagnosis = diagnosis
+        self.members = members
+        self.images = image_store
         if self.auto is not None:
             self.auto.sender = self._send_auto
         self._notify_task = None
@@ -185,6 +223,26 @@ class MeowClient(botpy.Client):
         )
         self._unseen_groups: set[str] = set()
         self._logged_groups: set[str] = set()
+
+    def _note_members(self, data: dict, group: str) -> None:
+        """把发言者/被 @ 的人记进本地名册；openid 是 QQ 群唯一能拿到的身份。
+
+        名册只用于面板显示备注名和群发选人，不代表官方昵称；接口仍不返回昵称。
+        """
+        if getattr(self, "members", None) is None or not group:
+            return
+        author = (data or {}).get("author") or {}
+        member = str(author.get("member_openid") or "").strip()
+        if member:
+            self.members.note(group, member, message=True)
+        for item in (data or {}).get("mentions") or []:
+            if not isinstance(item, dict) or item.get("is_you"):
+                continue
+            target = str(
+                item.get("member_openid") or item.get("id") or item.get("openid") or ""
+            ).strip()
+            if target:
+                self.members.note(group, target, message=False)
 
     async def on_ready(self):
         watchdog.mark()
@@ -252,7 +310,19 @@ class MeowClient(botpy.Client):
         # 全量消息模式：@bot 的走问答；其余先给自动答疑观察/排队。
         _dump_payload("GROUP_MESSAGE_CREATE", data)
         group_id = str((data or {}).get("group_openid") or "")
-        if self.config.group_allowed(group_id):
+        if group_id and self.config.group_allowed(group_id):
+            self._note_members(data or {}, group_id)
+            attachments = (data or {}).get("attachments") or []
+            if getattr(self, "images", None) is not None and attachments:
+                try:
+                    await asyncio.to_thread(
+                        self.images.capture, group_id,
+                        str((data or {}).get("id") or ""),
+                        str(((data or {}).get("author") or {}).get("member_openid") or ""),
+                        attachments,
+                    )
+                except Exception as exc:
+                    log.warning("群图缓存失败：%s", exc)
             author = (data or {}).get("author") or {}
             self.recent.put(
                 group_id,
@@ -287,6 +357,54 @@ class MeowClient(botpy.Client):
 
     async def _send_active(self, group_openid: str, content: str):
         await self.api.post_group_message(group_openid=group_openid, msg_type=0, content=content)
+
+    def _miss_context(self, group: str, member: str, question: str, answer) -> dict:
+        """未命中草稿的现场数据：最近消息、群底图片、机器人回答。"""
+        ctx: dict = {
+            "group": group,
+            "group_name": _group_name(group),
+            "user": member,
+            "question": question,
+            "status": (getattr(answer, "meta", {}) or {}).get("status") or "",
+            "top": (getattr(answer, "meta", {}) or {}).get("top") or "",
+            "score": float((getattr(answer, "meta", {}) or {}).get("top_score") or 0),
+            "answer": getattr(answer, "text", "") or "",
+        }
+        try:
+            item = self.members.get(group, member) if getattr(self, "members", None) is not None else None
+            if item and item.get("alias"):
+                ctx["user_label"] = item["alias"]
+        except Exception:
+            pass
+        try:
+            timeline = self.recent.timeline(group, limit=8) if self.recent else []
+            ctx["recent"] = [
+                {
+                    "time": time.strftime("%H:%M:%S", time.localtime(m.ts)),
+                    "user": "bot" if m.author == "bot" else m.author,
+                    "label": "MeowBot" if m.author == "bot" else "",
+                    "text": m.content,
+                }
+                for m in timeline
+                if (m.content or "").strip()
+            ]
+        except Exception:
+            ctx["recent"] = []
+        # 对话最近两分钟内的消息优先；图片按群级缓存取（24h 内仍可引用）
+        try:
+            if getattr(self, "images", None) is not None:
+                ctx["images"] = [
+                    {
+                        "message_id": img["message_id"],
+                        "filename": img["filename"],
+                        "size": img["size"],
+                        "ts": img["ts"],
+                    }
+                    for img in self.images.recent(group, since=time.time() - 300, limit=5)
+                ]
+        except Exception:
+            ctx["images"] = []
+        return ctx
 
     def _setting(self, key: str, group: str, default):
         """运行期配置（面板/群内命令可改），异常时退回 .env 默认值。"""
@@ -491,6 +609,15 @@ class MeowClient(botpy.Client):
         data = raw if isinstance(raw, dict) and raw else _raw_from_message(message)
         if raw is None:
             _dump_payload("GROUP_AT_MESSAGE_CREATE", data)
+            if group_id and self.config.group_allowed(group_id):
+                self._note_members(data, group_id)
+                if getattr(self, "images", None) is not None and data.get("attachments"):
+                    try:
+                        self.images.capture(
+                            group_id, message_id, member_id, data.get("attachments") or []
+                        )
+                    except Exception as exc:
+                        log.warning("群图缓存失败：%s", exc)
         self.recent.put(
             group_id,
             message_id,
@@ -648,9 +775,34 @@ class MeowClient(botpy.Client):
                     )
                     return
 
+            # 上一轮 bot 让用户补地址/平台/报错时，这一条先当补充材料接上。
+            # 只在同一群+同一人、且不像全新问题时启用；答完/超时即清。
+            diagnosis = getattr(self, "diagnosis", None)
+            if diagnosis and getattr(self, "settings", None) is not None:
+                try:
+                    diagnosis.ttl = int(
+                        self.settings.value("followup_ttl", group_id)
+                        or getattr(self.config, "followup_ttl", 600)
+                    )
+                except Exception:
+                    pass
+            pending = diagnosis.get(group_id, member_id) if diagnosis else None
+            if pending:
+                if _pending_is_new_question(user_question):
+                    diagnosis.clear(group_id, member_id)
+                    pending = None
+                else:
+                    base = str(pending.get("question") or "").strip()
+                    if base and base not in question:
+                        question = f"{base}\n用户补充：{user_question}".strip()
+                    log.info(
+                        "接上待补充 group=%s topic=%s missing=%s",
+                        group_id, pending.get("topic"), pending.get("missing"),
+                    )
+
             # 泛问/无效内容：走固定模板，别让模型自由发挥
             # （实测会回“收到，有具体问题再发我”+ 三条随机参考，反而更糊）
-            if _is_generic(user_question):
+            if _is_generic(user_question) and not pending:
                 ref_id, ref_idx = reference(data)
                 text = QUOTE_UNSEEN_TEMPLATE if (quoted is None and (ref_id or ref_idx)) else HELP_TEMPLATE
                 await self._send(message, text, prefer_image=False)
@@ -669,9 +821,16 @@ class MeowClient(botpy.Client):
             bundle = await asyncio.to_thread(
                 attach.collect, self.config, getattr(message, "attachments", []) or []
             )
-            if quoted and quoted.attachments:
+            quoted_atts = list(quoted.attachments) if quoted else []
+            if quoted and getattr(self, "images", None) is not None:
+                # 群级缓存优先：引用 A 的图片时不受 QQ rkey 过期影响。
+                cached_quoted = self.images.for_message(group_id, quoted.mid)
+                if cached_quoted:
+                    quoted_atts = [item["attachment"] for item in cached_quoted]
+                    log.info("引用图片走群缓存 group=%s count=%s", group_id, len(cached_quoted))
+            if quoted and quoted_atts:
                 quoted_bundle = await asyncio.to_thread(
-                    attach.collect, self.config, list(quoted.attachments)
+                    attach.collect, self.config, quoted_atts
                 )
                 bundle.images = (bundle.images + quoted_bundle.images)[: self.config.max_images]
                 bundle.texts.extend(quoted_bundle.texts)
@@ -679,8 +838,38 @@ class MeowClient(botpy.Client):
                 if quoted_bundle.images:
                     log.info("引用消息图片 group=%s count=%s", group_id, len(quoted_bundle.images))
             images = bundle.images
+            context_note = ""
+            if not images and getattr(self, "images", None) is not None and not (quoted and quoted.has_image):
+                cached, ambiguous = self.images.context_images(
+                    group_id, current_author=member_id
+                )
+                if ambiguous:
+                    context_note = (
+                        "（群内最近有多张图片，机器人无法确定你指的是哪张；"
+                        "如果是在问其中一张，请引用那张图或重发。）"
+                    )
+                elif cached:
+                    images = [item["attachment"] for item in cached][: self.config.max_images]
+                    context_note = "（已结合群里最近一张图片）"
+            if _needs_prev_context(question) and not quoted and self.recent is not None:
+                prev = self.recent.previous(
+                    group_id, member_id, window=180, exclude_mid=message_id
+                )
+                label = "同一用户上一条"
+                if prev is None:
+                    prev = self.recent.previous_any(
+                        group_id, window=180, exclude_mid=message_id
+                    )
+                    label = "群里上一条"
+                if prev and prev.content.strip():
+                    context_note += (
+                        f"上文（{label}）：{prev.content.strip()[:300]}\n"
+                    )
+                    log.info("泛问补上文 group=%s mid=%s", group_id, prev.mid)
             if bundle.texts or bundle.notes:
                 question = f"{question}\n\n{bundle.prompt_block()}".strip()
+            if context_note:
+                question = f"{context_note.strip()}\n{question}".strip()
             if images:
                 log.info("收到图片附件 group=%s count=%s", group_id, len(images))
             if not question and images:
@@ -695,6 +884,18 @@ class MeowClient(botpy.Client):
                 None, self.engine.answer, group_id, member_id, question, images
             )
             status = answer.meta.get("status") or ""
+            followup = answer.meta.get("followup")
+            if diagnosis:
+                if isinstance(followup, dict):
+                    diagnosis.set(
+                        group_id,
+                        member_id,
+                        str(followup.get("topic") or ""),
+                        str(followup.get("question") or question),
+                        str(followup.get("missing") or ""),
+                    )
+                elif pending:
+                    diagnosis.clear(group_id, member_id)
             miss_text = ""
             if status == "no_hit" and self.misses:
                 if self.settings is not None:
@@ -704,21 +905,24 @@ class MeowClient(botpy.Client):
                     )
                     self.misses.daily = int(self.settings.value("issue_daily", group_id))
                 asked_before = self.misses.count_for(user_question or question)
+                # 草稿带上现场：最近消息、群底图片、机器人当时的回答，方便人工判断。
+                ctx = self._miss_context(
+                    group_id, member_id, user_question or question, answer
+                )
                 record = self.misses.record(
                     group_id,
                     user_question or question,
                     status,
                     answer.meta.get("top") or "",
                     float(answer.meta.get("top_score") or 0),
+                    user=member_id,
+                    context=ctx,
                 )
-                issue_state = self.misses.maybe_report(record)
-                if issue_state:
-                    event_log.event(event="unanswered", group=group_id, state=issue_state)
-                url = self.misses.issue_url_for(user_question or question)
+                # 只生成草稿，不自动提交 GitHub；管理员在控制台看详情后再决定。
+                if record and self.misses.ensure_draft(record["norm"]):
+                    event_log.event(event="unanswered", group=group_id, state="draft")
                 times = asked_before + 1
-                if url:
-                    miss_text = f"\n\n（已自动开 issue：{url}）"
-                elif times >= 2:
+                if times >= 2:
                     miss_text = f"\n\n（这个问题已被问到 {times} 次，已进待补清单）"
                 else:
                     miss_text = "\n\n（已记录，管理员会补文档；着急可以 @ 管理员）"
@@ -904,8 +1108,13 @@ def main():
     feedback = FeedbackStore(config.state_dir / "feedback.sqlite3")
     interactions = InteractionStore(config.state_dir / "console.sqlite3")
     decisions = AutoDecisionStore(config.state_dir / "auto.sqlite3")
+    diagnosis = DiagnosisStore(config.state_dir / "diagnosis.sqlite3", ttl=config.followup_ttl)
     announce_store = AnnouncementStore(config.state_dir / "announce.sqlite3")
     announce = AnnouncementService(config, announce_store, settings)
+    members = MemberStore(config.state_dir / "members.sqlite3")
+    image_store = ImageStore(
+        config.state_dir / "images.sqlite3", config.state_dir / "images"
+    )
     misses = MissStore(
         config.state_dir / "unanswered.sqlite3",
         enabled=config.issue_enabled,
@@ -944,9 +1153,11 @@ def main():
         interactions=interactions,
         feedback=feedback,
         status=status,
+        images_store=image_store,
     )
     status.auto = auto
     status.announce = announce
+    status.members = members
     announce.start()
     view.start(config, status)
     notifier = Notifier(config, status, settings=settings)
@@ -959,17 +1170,38 @@ def main():
     _install_dispatch_hook(status)
     _install_group_message_parser()
 
-    client = MeowClient(
-        config=config,
-        engine=engine,
-        limiter=limiter,
-        status=status,
-        notifier=notifier,
-        feedback=feedback,
-        misses=misses,
-        interactions=interactions,
-        settings=settings,
-        auto=auto,
-        intents=botpy.Intents(public_messages=True),
-    )
-    client.run(appid=config.appid, secret=config.secret)
+    def make_client() -> MeowClient:
+        client = MeowClient(
+            config=config,
+            engine=engine,
+            limiter=limiter,
+            status=status,
+            notifier=notifier,
+            feedback=feedback,
+            misses=misses,
+            interactions=interactions,
+            settings=settings,
+            auto=auto,
+            diagnosis=diagnosis,
+            members=members,
+            image_store=image_store,
+            intents=botpy.Intents(public_messages=True),
+        )
+        try:
+            # 近 24h 消息缓存里已经出现过的人先补进名册；之后靠 _note_members 增量记。
+            filled = members.backfill(client.recent.members())
+            if filled:
+                log.info("成员名册回填：%s 人", filled)
+        except Exception as exc:
+            log.warning("成员名册回填失败：%s", exc)
+        return client
+
+    # 客户端放独立线程跑：面板线程才能在不重启容器的情况下停/启网关。
+    controller = GatewayController(make_client, config.appid, config.secret, status)
+    status.gateway_ctl = controller
+    controller.start()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        controller.stop()

@@ -70,6 +70,10 @@ class FakeEngine:
         self.score = score
         self.docs = docs
         self.calls = []
+        self.remembered = []
+
+    def remember_exchange(self, *args, **kwargs):
+        self.remembered.append((args, kwargs))
 
     def answer(self, group, user, question, images=None, **kwargs):
         self.calls.append(
@@ -153,11 +157,14 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.decisions.close)
         self.sent = []
 
-    def make(self, engine=None, mode="on"):
+    def make(self, engine=None, mode="on", images_store=None):
         self.settings.set("auto_answer", mode, "g1")
         self.settings.set("auto_delay", 0, "g1")
         self.settings.set("auto_admin_delay", 0, "g1")
-        auto = AutoAnswerer(self.cfg, self.settings, engine or FakeEngine(), self.decisions)
+        auto = AutoAnswerer(
+            self.cfg, self.settings, engine or FakeEngine(), self.decisions,
+            images_store=images_store,
+        )
 
         async def sender(raw, text, question, status):
             self.sent.append({"raw": raw, "text": text, "status": status})
@@ -184,6 +191,16 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         actions = [item["action"] for item in self.decisions.recent(10)]
         self.assertIn("sent", actions)
 
+    async def test_shared_session_key_and_remember_after_send(self):
+        engine = FakeEngine()
+        auto = self.make(engine=engine)
+        auto.consider("g1", msg("m1", "导入源包失败怎么办"))
+        await asyncio.sleep(0.05)
+        call = engine.calls[-1]
+        self.assertEqual(call["session_key"], "g1:u1")
+        self.assertFalse(call["remember"])
+        self.assertEqual(len(engine.remembered), 1)
+
     async def test_image_only_is_buffered(self):
         auto = self.make()
         image = msg("m1", "")
@@ -192,14 +209,19 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(self.sent, [])
         items = self.decisions.recent(10)
-        self.assertTrue(any(item["reason"] == "image_buffered" for item in items))
+        self.assertTrue(any(item["reason"] == "image_cached" for item in items))
 
     async def test_image_before_text_is_sent_to_model(self):
         engine = FakeEngine()
-        auto = self.make(engine=engine)
-        image = msg("m1", "")
-        image["attachments"] = [{"content_type": "image/png", "url": "https://x/a.png"}]
-        auto.consider("g1", image)
+
+        class FakeImages:
+            def context_images(self, group, current_author=""):
+                return ([{"attachment": {
+                    "content_type": "image/png", "url": "https://x/a.png",
+                    "local_path": "", "filename": "a.png", "size": 1,
+                }}], False)
+
+        auto = self.make(engine=engine, images_store=FakeImages())
         auto.consider("g1", msg("m2", "这图里的报错怎么修"))
         with mock.patch(
             "meowbot.autoanswer.media.fetch_image_data_urls",

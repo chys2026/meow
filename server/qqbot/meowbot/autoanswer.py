@@ -512,6 +512,7 @@ class AutoAnswerer:
         interactions=None,
         feedback=None,
         status=None,
+        images_store=None,
     ):
         self.config = config
         self.settings = settings
@@ -520,11 +521,10 @@ class AutoAnswerer:
         self.interactions = interactions
         self.feedback = feedback
         self.status = status
+        self.images_store = images_store
         # 由 MeowClient 注入：async (raw, text, question, status) -> delivery
         self.sender = None
         self._pending: dict[str, Candidate] = {}
-        # 图片消息常与文字分两条发：先到的图先存 180 秒，等下一条文字问题一起交给模型
-        self._images: dict[str, tuple[float, list]] = {}
         self._lock = threading.RLock()
 
     # -- 观察与取消 ---------------------------------------------------------
@@ -557,6 +557,11 @@ class AutoAnswerer:
                 return
         if len(text) >= 15 and not is_question(text, allow_generic=True)[0]:
             self._cancel(group, "someone_replied")
+
+    @staticmethod
+    def _session_key(group: str, user: str) -> str:
+        # 与 @ 问答共用同一 (群,人) 会话；auto 只读不写，实际发出后再由 app 补写。
+        return f"{group}:{user}"
 
     def _cancel(self, group: str, reason: str) -> None:
         with self._lock:
@@ -616,12 +621,11 @@ class AutoAnswerer:
         if not text and not has_image:
             return
         if not text and has_image:
-            # 图片单独到达：先记下，等用户补文字（同群 180 秒内有效）；不立刻插话
-            with self._lock:
-                self._images[group] = (time.time(), attachments)
+            # 图片单独到达：字节已由 MeowClient 写入群级 ImageStore；这里只记录决策，
+            # 不立即插话，等用户补文字或下一条 @ 提问。
             self.decisions.record(
                 group=group, user=author, question="[图片]", action="filtered",
-                reason="image_buffered",
+                reason="image_cached",
             )
             return
         if self.settings.is_privileged(group, author) and bool(
@@ -662,11 +666,15 @@ class AutoAnswerer:
         delay = int(
             self.settings.value("auto_admin_delay" if admin_mentioned else "auto_delay", group)
         )
-        with self._lock:
-            saved = self._images.pop(group, None)
-        images_raw = attachments
-        if saved and time.time() - saved[0] <= 180:
-            images_raw = list(saved[1]) + list(attachments)
+        images_raw = list(attachments)
+        if not images_raw and self.images_store is not None:
+            cached, ambiguous = self.images_store.context_images(
+                group, current_author=author
+            )
+            if ambiguous:
+                # 多张图无法判断时不猜，也不因此阻断普通文字问答。
+                cached = []
+            images_raw = [item["attachment"] for item in cached]
         candidate = Candidate(
             group=group,
             mid=mid,
@@ -750,7 +758,9 @@ class AutoAnswerer:
                 images or None,
                 count_quota=False,
                 allow_agent=False,
-                session_key=f"auto:{group}:{candidate.user}",
+                allow_source_check=False,
+                session_key=self._session_key(group, candidate.user),
+                remember=False,
                 min_score=min_score,
             )
         except Exception:
@@ -800,6 +810,12 @@ class AutoAnswerer:
             candidate.raw, text, candidate.content, "auto"
         )
         ok = delivery not in ("failed", "")
+        if ok:
+            # 实际发出去的自动答才写入共享会话；shadow/被跳过的不污染后续 @ 上下文。
+            self.engine.remember_exchange(
+                group, candidate.user, candidate.content, text,
+                [top] if top else None,
+            )
         reply_id = str(sent_meta.get("reply_id") or "")
         card_path = str(sent_meta.get("card_path") or "")
         interaction_id = 0
