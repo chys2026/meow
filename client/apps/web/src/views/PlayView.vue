@@ -49,6 +49,7 @@ import { meowDiagnose } from '@/ai/tools'
 import { explainDiagnosis } from '@/ai/llm'
 import { CAUSE_LABEL, type Diagnosis } from '@/ai/diagnose'
 import { isPlayErrorPayload, shouldTranscode, type PlayErrorKind, type PlayErrorPayload } from '@/components/player/playError'
+import PanLoginDialog from '@/components/common/PanLoginDialog.vue'
 import type { PlayResult } from '@/api/types'
 import { getPrefs, setPref } from '@/stores/prefs'
 import { getDmOffset } from '@/stores/dmOffset'
@@ -440,6 +441,28 @@ const player = ref<InstanceType<typeof VideoPlayer>>()
 
 /** 加载态文案：解析比普通取地址慢，需要告诉用户现在在干什么 */
 const loadingText = ref('正在获取播放地址…')
+/**
+ * 网盘未登录：PC/Web 的 jar 扫码弹窗是 Android AlertDialog，JVM 弹不出来。
+ * 检测到「未登录夸克」时打开扫码弹层；同一集只自动弹一次，避免失败重试
+ * 把弹窗反复顶出来。登录成功后重试当前线路。
+ */
+const panLoginOpen = ref(false)
+const panLoginReason = ref('')
+let panAutoShownKey = ''
+function maybeOpenPanLogin(msg: string): void {
+  if (!/未登录/.test(msg)) return
+  // Android/TV 壳：jar 自己会弹原生 AlertDialog。再弹一次 Web 弹层等于双弹。
+  if (isTvShell()) return
+  const key = `${site}|${flag.value}|${rawId.value}`
+  if (panAutoShownKey === key) return
+  panAutoShownKey = key
+  panLoginReason.value = msg
+  panLoginOpen.value = true
+}
+function onPanLoginSuccess(): void {
+  panLoginOpen.value = false
+  void load()
+}
 /**
  * 转码等待是 120~600 秒的长任务。每次 load/切集自增；旧等待回来时先比对，
  * 不是当前这一集就只取消后端任务，绝不回写 play.value/error/loadingText
@@ -1144,6 +1167,9 @@ async function load() {
       const target = typeof r.url === 'string' ? r.url : ''
       if (!target) {
         error.value = '该线路未返回播放地址'
+        // parse===1 且没有地址时同样可能是网盘未登录：与下面的 !play.url 分支
+        // 不是同一个入口（needsParse 对空 url 返回 false，但显式 parse=1 会进来）。
+        maybeOpenPanLogin(r.msg || '')
         return
       }
       loadingText.value = '正在解析该线路…'
@@ -1187,6 +1213,7 @@ async function load() {
         return
       }
       error.value = r.msg || '未获取到播放地址（可能该线路需要解析器 parse=1）'
+      maybeOpenPanLogin(r.msg || '')
     }
     /*
      * 起播前轻量预检（#16）：死链先 GET Range: bytes=0-1，2 秒判死。
@@ -5300,5 +5327,14 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <!-- 网盘未登录时自动弹出（成功登录后重试当前线路） -->
+    <PanLoginDialog
+      :open="panLoginOpen"
+      site="quark"
+      :reason="panLoginReason"
+      @close="panLoginOpen = false"
+      @success="onPanLoginSuccess"
+    />
   </div>
 </template>

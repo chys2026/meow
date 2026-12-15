@@ -12,6 +12,7 @@ import { THEME_MODES, THEME_STYLES, resolveMode } from '@/stores/theme'
 import { currentShell, isIosShell, iosShellInfo } from '@/compat/shell'
 import { uaText } from '@/compat/ua'
 import { fetchServerLogs } from '@/api/logs'
+import { fetchPanStatus } from '@/api/pan'
 import { detectFpkShell } from '@/api/fpkUpgrade'
 import type { TileAction } from '@/components/common/tile'
 import {
@@ -227,6 +228,7 @@ import GitAccelPanel from '@/components/common/GitAccelPanel.vue'
 import RuntimeDepsPanel from '@/components/common/RuntimeDepsPanel.vue'
 import SourceConfigDialog from '@/components/common/SourceConfigDialog.vue'
 import AboutDialog from '@/components/common/AboutDialog.vue'
+import PanLoginDialog from '@/components/common/PanLoginDialog.vue'
 import HelpGuideDialog from '@/components/common/HelpGuideDialog.vue'
 
 /** 与组件内部页签一致（不在 SFC 里导出类型，避免 script setup 的导出限制） */
@@ -1970,6 +1972,27 @@ watch(
   },
   { immediate: true },
 )
+
+// ---------------------------------------------------------------- 网盘扫码登录（PC/Web）
+/** 夸克等网盘源的登录态。null = 还没查（不显示"未登录"，避免闪一下） */
+const panLoginOpen = ref(false)
+const panLoggedIn = ref<boolean | null>(null)
+/**
+ * TV 壳不显示这个入口：它的 jar 扫码弹窗是 Android 原生 AlertDialog，
+ * 本来就弹得出来；再给一个 Web 弹层只会让用户不知道点哪个。
+ * 手机跑 TV 壳（isTvShell）同样按 TV 处理。
+ */
+const panLoginSupported = currentShell() !== 'tv'
+
+async function refreshPanStatus(): Promise<void> {
+  try {
+    const r = await fetchPanStatus()
+    panLoggedIn.value = !!r.sites?.find((s) => s.id === 'quark')?.loggedIn
+  } catch {
+    // 老后端 / 后端离线：不显示状态，入口仍然保留（点开时再报错）
+    panLoggedIn.value = null
+  }
+}
 
 // ---------------------------------------------------------------- 关于：版本历史弹框 + 本版说明
 const aboutOpen = ref(false)
@@ -6612,6 +6635,7 @@ onMounted(async () => {
   window.addEventListener('meow:sync-pull-error', onPullErrorChanged)
   searchWordCount.value = listSearchHistory().length
   await loadPolicy()
+  void refreshPanStatus()
   // 直播源改到进入该分区时才拉（见 ensureLives 的注释）
   if (!store.sites.length && !store.loading) store.boot()
   // TV：开机不跑的模块/插件/fpk 后台检查，放到这里补（见 App.vue 的说明）
@@ -8823,6 +8847,34 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+
+      <!-- ── 网盘登录 ──
+        PC/Web 的扫码入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有
+        UI 层，播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、
+        前端显示并轮询，登录结果写回 jar 的 cookie 读取链。
+        TV 壳不显示：它有 jar 的原生扫码弹窗，多一个入口只会让用户困惑。 -->
+      <template v-if="panLoginSupported">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">网盘登录</span>
+          <span>夸克等网盘源需要登录后才能取到播放地址</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            class="rounded-md border border-line bg-field px-2.5 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover"
+            title="用手机夸克 APP 扫码，完成后自动保存登录状态"
+            @click="panLoginOpen = true"
+          >
+            登录夸克网盘
+          </button>
+          <span
+            v-if="panLoggedIn !== null"
+            class="text-[11px]"
+            :class="panLoggedIn ? 'text-ok' : 'text-ink-3'"
+          >
+            {{ panLoggedIn ? '已登录' : '未登录' }}
+          </span>
+        </div>
+      </template>
 
       <p v-if="depotMsg && !depotDetached" class="mt-1.5 text-[11px] text-ink-3">{{ depotMsg }}</p>
 
@@ -11544,6 +11596,14 @@ onBeforeUnmount(() => {
       :version="appVersion"
       @close="aboutOpen = false"
       @open-changelog="openChangelog"
+    />
+
+    <!-- 网盘扫码登录（PC/Web）。Android 壳走 jar 原生弹窗，不经过这里 -->
+    <PanLoginDialog
+      :open="panLoginOpen"
+      site="quark"
+      @close="panLoginOpen = false"
+      @success="refreshPanStatus()"
     />
 
     <!-- 帮助与指南：搜索行左侧 / ?help=1 深链（首页空态、转码错误）共用 -->

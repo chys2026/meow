@@ -1536,6 +1536,7 @@ public class ApiServer {
                 || path.equals("/api/lives")
                 || path.equals("/api/policy")
                 || path.equals("/api/webdav")
+                || path.startsWith("/api/pan/")
                 || path.startsWith("/api/library")
                 || path.startsWith("/api/cache")
                 || path.startsWith("/api/health/")
@@ -2413,6 +2414,26 @@ public class ApiServer {
                             System.currentTimeMillis() - imageT0,
                             st >= 400 ? "HTTP_" + st : null);
                 }
+                return;
+            }
+            /*
+             * 网盘扫码登录（PC/Web：Android 壳的扫码弹窗在 jar 里，JVM 弹不出来）。
+             * 必须排在站点分派之前，否则 /api/pan/* 会被当成 site=pan 去加载类。
+             */
+            if ("/api/pan/status".equals(path)) {
+                routes.PanRoutes.handleStatus(ex);
+                return;
+            }
+            if ("/api/pan/qrcode".equals(path)) {
+                routes.PanRoutes.handleQrCreate(ex);
+                return;
+            }
+            if ("/api/pan/qrcode/poll".equals(path)) {
+                routes.PanRoutes.handleQrPoll(ex);
+                return;
+            }
+            if ("/api/pan/cookie".equals(path)) {
+                routes.PanRoutes.handleCookie(ex);
                 return;
             }
             if ("/api/webdav".equals(path)) {
@@ -7354,6 +7375,9 @@ public class ApiServer {
                     return invokeSearch(o, wd, pg, site);
                 }
                 case "play": {
+                    // 网盘 cookie 在 JVM 宿主里没有 Android SharedPreferences 持久化，
+                    // 每次播放前按需把本机保存的 cookie 注入 jar 的读取链。
+                    routes.PanRoutes.ensureInjected();
                     String flag = b.optString("flag", "");
                     String id = b.optString("id", "");
                     /*
