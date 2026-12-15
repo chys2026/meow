@@ -66,13 +66,20 @@ def md5_file(path: Path) -> str:
 
 
 def split_md5(url: str) -> tuple[str, str]:
-    """返回 (去掉 ;md5; 的 URL, md5)。只接受一个 ;md5; 段。"""
+    """返回 (去掉 ;md5; 的 URL, md5)。只接受一个 ;md5; 段。
+
+    与客户端（JVM core.Jars / TV LocalSpiderHost）对齐：肥猫等源包把 hash 写成
+    `?<32位>?`，这里也取第一个 32 位十六进制串；取不到就原样返回，交给下面的
+    MD5_RE 报「不是 32 位 hex」。
+    """
     parts = url.split(";md5;")
     if len(parts) == 1:
         return url, ""
     if len(parts) != 2:
         return url, "__invalid__"
-    return parts[0], parts[1].strip()
+    raw = parts[1].strip()
+    m = re.search(r"[0-9a-fA-F]{32}", raw)
+    return parts[0], (m.group(0) if m else raw)
 
 
 def check_url(url: str, what: str, rep: Report, allow_php: bool = True) -> urllib.parse.ParseResult | None:

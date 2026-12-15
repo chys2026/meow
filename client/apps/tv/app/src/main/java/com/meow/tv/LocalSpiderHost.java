@@ -93,12 +93,33 @@ public final class LocalSpiderHost {
      *
      * <p>用 split 而不是正则：`;md5;` 是固定字面量，而 URL 里可能有 `?` 和 `&`，
      * 正则写错一次就要调半天（这个项目在别处踩过转义。
+     *
+     * <p>★ 必须像 JVM 的 {@code core.Jars.prepare} 一样从 md5 段里只取第一个
+     * 32 位十六进制串：肥猫/影视仓的「图片伪装源包」常见写法是
+     * {@code .../spider.png;md5;?252d4d89...?}（问号包住 hash）。整段比对永远
+     * 不相等 → 每次都判校验失败、删文件、进负缓存，用户看到的就是
+     * 「源包暂时不可用」。JVM 端早就裁了，TV 端漏了这步。
      */
     static String[] splitMd5(String api) {
         if (api == null) return new String[]{"", ""};
         int i = api.indexOf(";md5;");
         if (i < 0) return new String[]{api.trim(), ""};
-        return new String[]{api.substring(0, i).trim(), api.substring(i + 5).trim()};
+        String url = api.substring(0, i).trim();
+        return new String[]{url, normalizeMd5(api.substring(i + 5))};
+    }
+
+    /**
+     * 从 md5 段里取第一个 32 位十六进制串；没有返回空串（= 不校验）。
+     *
+     * <p>供 {@link #splitMd5} 与 {@code LocalSites.load} 共用：旧版本把
+     * {@code ?hash?} 原样存进了 SharedPreferences 的 md5 字段，升级后不裁的话
+     * 旧用户仍然每次校验失败（只能重新导入才好）。
+     */
+    static String normalizeMd5(String md5) {
+        if (md5 == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("([0-9a-fA-F]{32})").matcher(md5.trim());
+        return m.find() ? m.group(1) : "";
     }
 
     /**
@@ -161,7 +182,9 @@ public final class LocalSpiderHost {
                 // 缓存命中且 md5 一致就不重复下载（Fongmi 同样做法）
                 if (!download(jarUrl, jar, md5)) {
                     FAILED_AT.put(jarUrl, android.os.SystemClock.elapsedRealtime());
-                    lastError = "源包下载失败：" + jarUrl;
+                    String why = downloadReason;
+                    lastError = (why.isEmpty() ? "源包下载失败" : "源包下载失败（" + why + "）")
+                            + "：" + jarUrl;
                     return false;
                 }
             }
@@ -620,15 +643,21 @@ public final class LocalSpiderHost {
      * 负责按候选顺序试。每个候选都校验 md5：加速节点偶尔返回 HTML 错误页或
      * 旧包，不校验会把坏文件留在缓存里，之后 DexClassLoader 报错、排查方向全错。
      */
+    /** 最近一次下载失败的具体原因；prepare 用它拼可读的 lastError。 */
+    private static volatile String downloadReason = "";
+
     private static boolean download(String url, File dest, String md5) {
         String base = core.ConfigText.idnUrl(url);
+        downloadReason = "";
         for (String cand : core.Jars.jarCandidates(base)) {
             if (downloadOne(cand, dest)) {
                 if (md5 == null || md5.isEmpty() || md5.equalsIgnoreCase(md5Of(dest))) {
                     if (!cand.equals(base)) Log.i(TAG, "jar 加速命中：" + cand);
+                    downloadReason = "";
                     return true;
                 }
                 Log.w(TAG, "jar 校验失败，换下一个候选：" + cand);
+                downloadReason = "md5 校验失败";
             }
             //noinspection ResultOfMethodCallIgnored
             dest.delete();
@@ -644,7 +673,11 @@ public final class LocalSpiderHost {
             c.setConnectTimeout(15_000);
             c.setReadTimeout(30_000);
             c.setRequestProperty("User-Agent", "meow-tv");
-            if (c.getResponseCode() != 200) return false;
+            int code = c.getResponseCode();
+            if (code != 200) {
+                downloadReason = "HTTP " + code;
+                return false;
+            }
             try (InputStream in = c.getInputStream();
                  FileOutputStream out = new FileOutputStream(tmp)) {
                 byte[] buf = new byte[65536];
@@ -654,6 +687,20 @@ public final class LocalSpiderHost {
             // 加速节点失败时常见 200 + HTML；不拦会被当 jar 缓存
             if (looksLikeHtml(tmp)) {
                 Log.w(TAG, "jar 下载拿到 HTML（加速节点错误页）：" + url);
+                downloadReason = "返回的是 HTML 页面";
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return false;
+            }
+            /*
+             * 图片伪装 jar 是合法形态（肥猫/aiwex 用 .jpg/.png 承载 dex，内容是
+             * zip 或 dex，不会命中下面这些图片头）。真图片才拦：不拦会把图片
+             * 缓存成 jar，最后报一堆 DexClassLoader 的类加载错，排查方向全错。
+             */
+            String img = imageKind(tmp);
+            if (!img.isEmpty()) {
+                Log.w(TAG, "jar 下载拿到 " + img + " 图片（不是 jar）：" + url);
+                downloadReason = "返回的是 " + img + " 图片，不是 jar";
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();
                 return false;
@@ -662,12 +709,30 @@ public final class LocalSpiderHost {
             return tmp.renameTo(dest);
         } catch (Throwable t) {
             Log.w(TAG, "download failed " + url, t);
+            downloadReason = "下载异常：" + t.getClass().getSimpleName();
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return false;
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /** 常见图片头 → 格式名；不是图片返回空串。合法 jar/dex 是 PK/dex 头，不会误判。 */
+    private static String imageKind(File f) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            byte[] h = new byte[12];
+            int n = in.read(h);
+            if (n >= 3 && (h[0] & 0xFF) == 0xFF && (h[1] & 0xFF) == 0xD8 && (h[2] & 0xFF) == 0xFF) return "JPEG";
+            if (n >= 8 && (h[0] & 0xFF) == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G') return "PNG";
+            if (n >= 6 && h[0] == 'G' && h[1] == 'I' && h[2] == 'F' && h[3] == '8') return "GIF";
+            if (n >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F'
+                    && h[8] == 'W' && h[9] == 'E' && h[10] == 'B' && h[11] == 'P') return "WebP";
+            if (n >= 2 && h[0] == 'B' && h[1] == 'M') return "BMP";
+        } catch (Exception ignored) {
+            /* 读不了交给后续阶段报错 */
+        }
+        return "";
     }
 
     private static boolean looksLikeHtml(File f) {

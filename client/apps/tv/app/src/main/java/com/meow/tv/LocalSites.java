@@ -76,7 +76,9 @@ public final class LocalSites {
                 s.name = o.optString("name", s.key);
                 s.api = o.optString("api", "");
                 s.jar = o.optString("jar", "");
-                s.md5 = o.optString("md5", "");
+                // 旧版本把 `?hash?` 原样存进了表；升级后必须在这里裁一次，
+                // 否则老用户不重新导入就永远校验失败（见 LocalSpiderHost.normalizeMd5）。
+                s.md5 = LocalSpiderHost.normalizeMd5(o.optString("md5", ""));
                 s.ext = o.optString("ext", "");
                 s.js = o.optString("js", "");
                 // jar 站与脚本站二选一：两者都空说明这条记录没用（旧版本写的 csp_ 无 jar）

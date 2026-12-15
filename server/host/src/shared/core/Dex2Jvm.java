@@ -425,7 +425,13 @@ public final class Dex2Jvm {
         try {
             File marker = new File(jar.getParentFile(), jar.getName() + CLEAN_MARKER);
             if (!marker.isFile()) return 0;
-            String s = Files.readString(marker.toPath(), StandardCharsets.UTF_8);
+            /*
+             * 不用 Files.readString：它是 Java 11 API，但 TV 的 Android 编译
+             * classpath（compileSdk 34 的 core libs）里 java.nio.file.Files 没有
+             * 这个方法 → TV 编译直接报「找不到符号 readString」，整个 :app 编不过
+             * （2026-12-15 实测）。readAllBytes 是 API 26 就有的，语义等价。
+             */
+            String s = new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8);
             if (!s.startsWith("removed=")) return 0;
             int colon = s.indexOf(':');
             String n = colon > 8 ? s.substring(8, colon) : s.substring(8);
