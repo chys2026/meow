@@ -79,6 +79,16 @@ class Config:
     agent_max_steps: int
     admin_openids: frozenset[str]
     code_roots: tuple[Path, ...]
+    # 代码检索默认对群友开放（只读、只返回片段）；读整文件仍只给管理员。
+    code_search_public: bool
+    # 源兼容性检查：群友贴 URL 时只读抓取/看 jar；不执行、不碰生产数据。
+    source_check_enabled: bool
+    source_check_timeout: int
+    source_check_max_mb: int
+    source_check_daily_user: int
+    source_check_daily_group: int
+    source_check_cooldown: int
+    followup_ttl: int
     embed_enabled: bool
     embed_base_url: str
     embed_model: str
@@ -251,6 +261,14 @@ class Config:
             agent_max_steps=_env_int("QQBOT_AGENT_MAX_STEPS", 3),
             admin_openids=admin_openids,
             code_roots=code_roots,
+            code_search_public=_env_bool("QQBOT_CODE_SEARCH_PUBLIC", True),
+            source_check_enabled=_env_bool("QQBOT_SOURCE_CHECK", True),
+            source_check_timeout=max(3, _env_int("QQBOT_SOURCE_TIMEOUT", 20)),
+            source_check_max_mb=max(1, _env_int("QQBOT_SOURCE_MAX_MB", 16)),
+            source_check_daily_user=max(0, _env_int("QQBOT_SOURCE_DAILY_USER", 5)),
+            source_check_daily_group=max(0, _env_int("QQBOT_SOURCE_DAILY_GROUP", 20)),
+            source_check_cooldown=max(0, _env_int("QQBOT_SOURCE_COOLDOWN", 60)),
+            followup_ttl=max(60, _env_int("QQBOT_FOLLOWUP_TTL", 600)),
             embed_enabled=_env_bool("QQBOT_EMBED_ENABLED", False),
             embed_base_url=_env("QQBOT_EMBED_BASE_URL"),
             embed_model=_env("QQBOT_EMBED_MODEL", "bge-small-zh-v1.5"),

@@ -41,6 +41,41 @@ class MissStoreTest(unittest.TestCase):
         self.addCleanup(store.close)
         return store
 
+    def test_draft_contains_context(self):
+        store = self._store(enabled=True, token="t")
+        ctx = {
+            "group_name": "主群", "user_label": "阿岩",
+            "answer": "文档里没写",
+            "recent": [{"time": "23:40:04", "label": "阿岩", "text": "电脑端不弹扫码"}],
+            "images": [{"filename": "a.jpg", "message_id": "m1", "size": 10}],
+        }
+        record = store.record(
+            "g", "网盘不弹扫码登录怎么办", "no_hit", "guide/faq.md", 3.0,
+            user="u1", context=ctx,
+        )
+        self.assertIsNotNone(record)
+        item = store.get(record["norm"])
+        self.assertEqual(item["state"], "draft")
+        self.assertIn("电脑端不弹扫码", item["draft"])
+        self.assertIn("a.jpg", item["draft"])
+        self.assertEqual(item["context"]["user_label"], "阿岩")
+        self.assertTrue(item["draft"].startswith("## 用户问题"))
+        self.assertNotIn("https://github.com", item["draft"])
+
+    def test_ensure_draft_for_old_row(self):
+        store = self._store()
+        with store._lock:
+            store._db.execute(
+                "INSERT INTO misses(norm,question,group_openid,status,top,score,count,"
+                "first_ts,last_ts,state) VALUES(?,?,?,?,?,?,1,?,?,'queued')",
+                ("old", "旧问题", "g", "no_hit", "", 0, 1.0, 1.0),
+            )
+            store._db.commit()
+        self.assertTrue(store.ensure_draft("old"))
+        item = store.get("old")
+        self.assertIn("旧问题", item["draft"])
+        self.assertTrue(store.ensure_draft("old"))
+
     def test_dedup_within_window(self):
         store = self._store()
         first = store.record("g", "转码失败怎么办", "no_hit", "guide/playback.md", 3.2)
@@ -51,8 +86,8 @@ class MissStoreTest(unittest.TestCase):
     def test_queue_without_token(self):
         store = self._store(enabled=True, token="")
         record = store.record("g", "转码失败怎么办", "no_hit")
-        self.assertEqual(store.maybe_report(record), "queued")
-        self.assertEqual(store.stats()["queued"], 1)
+        self.assertEqual(store.maybe_report(record), "draft")
+        self.assertEqual(store.stats()["draft"], 1)
 
     def test_noise_not_reported(self):
         store = self._store(enabled=True, token="t")
@@ -64,7 +99,7 @@ class MissStoreTest(unittest.TestCase):
         store = self._store(enabled=True, token="t", daily=5)
         record = store.record("g", "转码失败怎么办", "no_hit")
         with mock.patch.object(store, "_create_issue", return_value=(True, "https://x/1", 1)):
-            self.assertEqual(store.maybe_report(record), "reported")
+            self.assertEqual(store.maybe_report(record, force=True), "reported")
         stats = store.stats()
         self.assertEqual(stats["reported"], 1)
         self.assertEqual(store.recent()[0]["issue_url"], "https://x/1")
@@ -73,9 +108,9 @@ class MissStoreTest(unittest.TestCase):
         store = self._store(enabled=True, token="t", daily=1)
         first = store.record("g", "转码失败怎么办", "no_hit")
         with mock.patch.object(store, "_create_issue", return_value=(True, "https://x/1", 1)):
-            self.assertEqual(store.maybe_report(first), "reported")
+            self.assertEqual(store.maybe_report(first, force=True), "reported")
         second = store.record("g", "片库怎么添加", "no_hit")
-        self.assertEqual(store.maybe_report(second), "queued")
+        self.assertEqual(store.maybe_report(second, force=True), "queued")
 
 
 if __name__ == "__main__":

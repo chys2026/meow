@@ -11,6 +11,7 @@ sys.path.insert(0, str(HERE.parent))
 from meowbot.autoanswer import AutoDecisionStore  # noqa: E402
 from meowbot.feedback import FeedbackStore  # noqa: E402
 from meowbot.interactions import InteractionStore  # noqa: E402
+from meowbot.members import MemberStore  # noqa: E402
 from meowbot.unanswered import MissStore  # noqa: E402
 from meowbot.view import Status, _page  # noqa: E402
 
@@ -75,6 +76,8 @@ class ViewPageTest(unittest.TestCase):
         self.status.interactions = InteractionStore(root / "console.sqlite3")
         self.status.feedback_store = FeedbackStore(root / "feedback.sqlite3")
         self.status.miss_store = MissStore(root / "unanswered.sqlite3")
+        self.status.members = MemberStore(root / "members.sqlite3")
+        self.addCleanup(self.status.members.close)
         self.addCleanup(self.status.interactions.close)
         self.addCleanup(self.status.feedback_store.close)
         self.addCleanup(self.status.miss_store.close)
@@ -100,9 +103,11 @@ class ViewPageTest(unittest.TestCase):
         self.status.miss_store.record("g1", "转码失败怎么办", "no_hit", "guide/library.md", 3.0)
         self.status.quote_event(True, "idx")
         self.status.quote_event(False)
+        self.status.members.note("g1", "u1")
+        self.status.members.rename("g1", "u1", "阿岩")
 
     def test_tabs_render(self):
-        for tab in ("overview", "qa", "auto", "announce", "miss", "feedback", "log", "settings", "system"):
+        for tab in ("overview", "qa", "auto", "announce", "members", "miss", "feedback", "log", "settings", "system"):
             page = _page(self.status, tab)
             self.assertIn("MeowBot 控制台", page)
             self.assertIn("问答", page)
@@ -116,10 +121,16 @@ class ViewPageTest(unittest.TestCase):
         miss = _page(self.status, "miss")
         self.assertIn("转码失败怎么办", miss)
         self.assertIn("搜问答", miss)
+        self.assertIn("查看草稿", miss)
+        self.assertNotIn("提 issue</button>", miss)
         feedback = _page(self.status, "feedback")
         self.assertIn("飞牛怎么安装应用", feedback)
         overview = _page(self.status, "overview")
         self.assertIn("引用解析", overview)
+        members = _page(self.status, "members")
+        self.assertIn("群成员名册", members)
+        self.assertIn("阿岩", members)
+        self.assertIn("memberAlias(", members)
 
     def test_unknown_tab_falls_back(self):
         self.assertIn("今日问答", _page(self.status, "nope"))

@@ -11,13 +11,13 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from meowbot import llm, media, safety, watchdog  # noqa: E402
+from meowbot import llm, media, safety, sourcecheck, watchdog  # noqa: E402
 from meowbot.config import Config  # noqa: E402
-from meowbot.engine import Engine  # noqa: E402
+from meowbot.engine import Answer, Engine  # noqa: E402
 from meowbot.facts import Facts  # noqa: E402
 from meowbot.quota import Quota  # noqa: E402
 from meowbot.retrieve import Chunk, DocStore  # noqa: E402
-from meowbot.text import expand_query, format_reply, plainify, split_reply, tokenize  # noqa: E402
+from meowbot.text import expand_query, format_reply, normalize_mentions, plainify, split_reply, tokenize  # noqa: E402
 
 DOC = """# 片库
 
@@ -70,6 +70,18 @@ class TextTest(unittest.TestCase):
         self.assertNotIn("##", text)
         self.assertNotIn("](", text)
         self.assertIn("升级说明", text)
+
+    def test_normalize_mentions(self):
+        openid = "E34397121E95179D747203E676F8722D"
+        self.assertEqual(
+            normalize_mentions(f"@{openid} 看一下"),
+            f"<@{openid}> 看一下",
+        )
+        self.assertEqual(
+            normalize_mentions(f"<@{openid}> 看一下"),
+            f"<@{openid}> 看一下",
+        )
+        self.assertEqual(normalize_mentions("@普通昵称"), "@普通昵称")
 
     def test_format_reply_blank_lines(self):
         text = format_reply("先看\n1. A\n2. B\n参考：X")
@@ -321,13 +333,76 @@ class EngineTest(unittest.TestCase):
         self.assertNotIn("](", answer.text)
         self.assertIn("升级说明", answer.text)
 
+    def test_docs_missing_falls_back_to_code_agent(self):
+        config = dataclasses.replace(
+            self.config, code_roots=(Path(self.tmp.name),), agent_enabled=True
+        )
+        engine = Engine(config, self.store, self.facts)
+        def fake_agent(*args, **kwargs):
+            if not kwargs.get("force_code"):
+                return None
+            return Answer("代码里是这么处理的。", {"status": "agent"})
+
+        with patch("meowbot.engine.llm.ask", return_value="文档里没写这个。"), patch.object(
+            engine, "_can_search_code", return_value=True
+        ), patch.object(engine, "_answer_agent", side_effect=fake_agent) as agent:
+            answer = engine.answer("g", "u", "转码很卡怎么办")
+        self.assertIn("代码里是这么处理的", answer.text)
+        self.assertTrue(agent.called)
+        self.assertTrue(any(c.kwargs.get("force_code") for c in agent.call_args_list))
+
     def test_image_is_passed_to_llm(self):
         image = "data:image/png;base64,abc"
         with patch("meowbot.engine.llm.ask", return_value="图里是权限错误") as ask:
-            answer = self.engine.answer("g", "u", "pc导入错误", [image])
+            answer = self.engine.answer("g", "u", "pc导入错误", [image], allow_agent=False)
         self.assertEqual(answer.meta["images"], 1)
         self.assertTrue(ask.called)
         self.assertEqual(ask.call_args.kwargs.get("images"), [image])
+
+
+class SourceRoutingTest(unittest.TestCase):
+    class FakeSource:
+        def enabled(self, group):
+            return True
+
+        def inspect(self, url, group, user):
+            return sourcecheck.SourceReport(
+                True,
+                "结论：TV 可用；Web/PC 高风险。",
+                {"status": "source_check", "tools": "inspect_source"},
+                "https://github.com/upchr/meow/issues/new?title=x",
+            )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "guide").mkdir()
+        (root / "guide" / "library.md").write_text(DOC, encoding="utf-8")
+        self.config = Config.from_env(require_credentials=False)
+        self.store = DocStore(root)
+        self.facts = Facts(self.config.group_no, self.config.site_base, self.config.version)
+        self.engine = Engine(self.config, self.store, self.facts)
+        self.engine.source = self.FakeSource()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_url_source_question_runs_inspector(self):
+        answer = self.engine.answer("g", "u", "https://a.test/api.json 这个源能否兼容")
+        self.assertEqual(answer.meta["status"], "source_check")
+        self.assertIn("TV 可用", answer.text)
+        self.assertIn("issues/new", answer.meta.get("issue_url", ""))
+
+    def test_source_question_without_url_asks_and_sets_followup(self):
+        answer = self.engine.answer("g", "u", "这个源能不能用")
+        self.assertEqual(answer.meta["status"], "source_need_url")
+        self.assertEqual(answer.meta["followup"]["topic"], "source")
+        self.assertEqual(answer.meta["followup"]["missing"], "url")
+
+    def test_auto_can_disable_source_check(self):
+        answer = self.engine.answer("g", "u", "https://a.test/api.json 这个源能否兼容",
+                                    allow_source_check=False)
+        self.assertNotEqual(answer.meta["status"], "source_check")
 
 
 if __name__ == "__main__":

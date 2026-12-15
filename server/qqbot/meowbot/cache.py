@@ -193,6 +193,111 @@ class RecentMessages:
             ts=row[5],
         )
 
+    def previous_any(
+        self, group: str, before_ts: float | None = None, window: float = 180,
+        exclude_mid: str = "",
+    ) -> CachedMessage | None:
+        """同群最近一条非 bot 文字消息（跨用户）；用于群里刚讨论完 A 的事，B 接着问。"""
+        if not group:
+            return None
+        before = time.time() if before_ts is None else float(before_ts)
+        try:
+            with self._lock:
+                row = self._db.execute(
+                    "SELECT group_openid, message_id, author, content, attachments, ts"
+                    " FROM messages WHERE group_openid=? AND author<>'bot' AND ts<=?"
+                    " AND message_id<>? AND TRIM(content)<>''"
+                    " ORDER BY ts DESC, rowid DESC LIMIT 1",
+                    (group, before, exclude_mid or ""),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or before - float(row[5]) > window:
+            return None
+        try:
+            attachments = tuple(json.loads(row[4] or "[]"))
+        except (TypeError, ValueError):
+            attachments = ()
+        return CachedMessage(
+            group=row[0], mid=row[1], author=row[2], content=row[3],
+            attachments=attachments, ts=float(row[5]),
+        )
+
+    def timeline(
+        self, group: str, before_ts: float | None = None, limit: int = 8
+    ) -> list[CachedMessage]:
+        """按时间正序返回最近若干条消息，供 issue 草稿记录现场。"""
+        before = time.time() if before_ts is None else float(before_ts)
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT group_openid, message_id, author, content, attachments, ts"
+                    " FROM messages WHERE group_openid=? AND ts<=?"
+                    " ORDER BY ts DESC LIMIT ?",
+                    (group, before, max(1, min(30, int(limit)))),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for row in reversed(rows):
+            try:
+                attachments = tuple(json.loads(row[4] or "[]"))
+            except (TypeError, ValueError):
+                attachments = ()
+            out.append(
+                CachedMessage(
+                    group=row[0], mid=row[1], author=row[2], content=row[3],
+                    attachments=attachments, ts=float(row[5]),
+                )
+            )
+        return out
+
+    def previous(
+        self, group: str, author: str, before_ts: float | None = None,
+        window: float = 180, exclude_mid: str = "",
+    ) -> CachedMessage | None:
+        """同一群、同一人、最近一条有文字的消息；用于“这是什么原因”这类泛问补上文。"""
+        if not group or not author:
+            return None
+        before = time.time() if before_ts is None else float(before_ts)
+        try:
+            with self._lock:
+                row = self._db.execute(
+                    "SELECT group_openid, message_id, author, content, attachments, ts"
+                    " FROM messages WHERE group_openid=? AND author=? AND ts<=?"
+                    " AND message_id<>? AND TRIM(content)<>''"
+                    " ORDER BY ts DESC, rowid DESC LIMIT 1",
+                    (group, author, before, exclude_mid or ""),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or before - float(row[5]) > window:
+            return None
+        try:
+            attachments = tuple(json.loads(row[4] or "[]"))
+        except (TypeError, ValueError):
+            attachments = ()
+        return CachedMessage(
+            group=row[0], mid=row[1], author=row[2], content=row[3],
+            attachments=attachments, ts=float(row[5]),
+        )
+
+    def members(self) -> list[tuple[str, str, float, float, int]]:
+        """近缓存内出现过的群成员（group, member, first_ts, last_ts, 消息数）。
+
+        名册启动回填用：QQ 没有公开的群成员昵称接口，只能先把见过的人补进本地表。
+        """
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT group_openid, author, MIN(ts), MAX(ts), COUNT(*)"
+                    " FROM messages WHERE author<>'' AND author<>'bot'"
+                    " GROUP BY group_openid, author"
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        return [(str(r[0]), str(r[1]), float(r[2]), float(r[3]), int(r[4])) for r in rows]
+
     def close(self) -> None:
         with self._lock:
             self._db.close()

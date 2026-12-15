@@ -53,6 +53,7 @@ class Status:
         self.groups = len(config.group_allowlist)
         self.notify_enabled = config.notify_enabled
         self.gateway_ready = False
+        self.gateway_paused = False
         self.last_event_at: float | None = None
         self.last_event = ""
         self.last_poll_at: float | None = None
@@ -68,11 +69,18 @@ class Status:
         self.settings = None
         self.auto = None
         self.announce = None
+        self.members = None
         self._lock = threading.Lock()
 
     def gateway(self, ready: bool) -> None:
         with self._lock:
             self.gateway_ready = ready
+
+    def gateway_pause(self, paused: bool) -> None:
+        with self._lock:
+            self.gateway_paused = bool(paused)
+            if paused:
+                self.gateway_ready = False
 
     def event(self, name: str) -> None:
         with self._lock:
@@ -120,6 +128,7 @@ class Status:
                 "version": self.version,
                 "uptime_sec": int(now - self.started),
                 "gateway_ready": self.gateway_ready,
+                "gateway_paused": self.gateway_paused,
                 "last_event": self.last_event,
                 "last_event_age_sec": int(now - self.last_event_at) if self.last_event_at else None,
                 "docs": self.docs,
@@ -380,6 +389,30 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     include_ignored=query.get("ignored", [""])[0] == "1",
                 )
                 self._json(200, {"items": items, "stats": status.miss_store.stats()})
+            elif parsed.path.startswith("/api/miss/"):
+                # 未命中草稿详情：先看现场，再决定是否提到 GitHub
+                if status.miss_store is None:
+                    self._json(404, {"error": "未命中库未启用"})
+                    return
+                norm = unquote(parsed.path.rsplit("/", 1)[1])
+                status.miss_store.ensure_draft(norm)
+                item = status.miss_store.get(norm)
+                if not item:
+                    self._json(404, {"error": "not found"})
+                    return
+                item["group_name"] = _group_name(item.get("group") or "")
+                item["ts_text"] = _ts(item.get("last_ts") or 0)
+                member = (
+                    status.members.get(item["group"], item["user"])
+                    if status.members is not None and item.get("user")
+                    else None
+                )
+                item["user_tail"] = (
+                    f'{member["alias"]}（{item["user"][-6:]}）'
+                    if member and member.get("alias")
+                    else (item.get("user") or "")[-6:]
+                )
+                self._json(200, item)
             elif parsed.path == "/api/feedback":
                 if status.feedback_store is None:
                     self._json(200, {"items": [], "stats": {}, "reasons": []})
@@ -442,6 +475,14 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                 item["group_name"] = _group_name(item["group"])
                 item["ts_text"] = _ts(item["ts"])
                 item["user_tail"] = _user_tag(item["user"])
+                member = (
+                    status.members.get(item["group"], item["user"])
+                    if status.members is not None
+                    else None
+                )
+                item["alias"] = (member or {}).get("alias") or ""
+                if item["alias"]:
+                    item["user_tail"] = f'{item["alias"]}（{item["user_tail"]}）'
                 item["delivery_label"] = _delivery(item.get("delivery") or "")
                 card = item.get("card_path") or ""
                 item["card_url"] = (
@@ -454,6 +495,20 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     "stats": status.announce.stats() if status.announce else {},
                 }
                 self._json(200, data)
+            elif parsed.path == "/api/members":
+                group = (query.get("group", [""])[0] or "").strip()
+                items = status.members.list(group, limit=2000) if status.members else []
+                self._json(
+                    200,
+                    {
+                        "group": group,
+                        "members": [
+                            {**item, "tail": (item["member"] or "")[-6:]}
+                            for item in items
+                        ],
+                        "count": len(items),
+                    },
+                )
             elif parsed.path == "/api/settings":
                 group = (query.get("group", [""])[0] or "").strip()
                 data = {
@@ -502,11 +557,19 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         if item.strip()
                     }
                     data["whitelisted"] = (not allowed) or group in allowed
-                    data["members"] = (
+                    members = (
                         status.interactions.users(group, 30)
                         if status.interactions is not None
                         else []
                     )
+                    for item in members:
+                        member = (
+                            status.members.get(group, item["user"])
+                            if status.members is not None
+                            else None
+                        )
+                        item["alias"] = (member or {}).get("alias") or ""
+                    data["members"] = members
                 self._json(200, data)
             elif parsed.path == "/api/settings/history":
                 limit = int(query.get("limit", ["50"])[0] or 50)
@@ -627,6 +690,14 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                 item["delivery_label"] = _delivery(item["delivery"])
                 item["ts_text"] = _ts(item["ts"])
                 item["user_tail"] = _user_tag(item["user"])
+                member = (
+                    status.members.get(item["group"], item["user"])
+                    if status.members is not None
+                    else None
+                )
+                item["alias"] = (member or {}).get("alias") or ""
+                if item["alias"]:
+                    item["user_tail"] = f'{item["alias"]}（{item["user_tail"]}）'
                 card = item.get("card_path") or ""
                 item["card_url"] = "/card/" + quote(Path(card).name) if card else ""
                 item["feedback"] = (
@@ -705,8 +776,8 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
             elif parsed.path == "/":
                 tab = (query.get("tab", ["overview"])[0] or "overview").strip()
                 if tab not in (
-                    "overview", "qa", "auto", "announce", "miss", "faq", "feedback",
-                    "log", "settings", "system"
+                    "overview", "qa", "auto", "announce", "members", "miss", "faq",
+                    "feedback", "log", "settings", "system"
                 ):
                     tab = "overview"
                 params = {
@@ -726,8 +797,8 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     "level": (query.get("level", [""])[0] or "").strip(),
                 }
                 if tab not in (
-                    "overview", "qa", "auto", "announce", "miss", "faq", "feedback",
-                    "log", "settings", "system"
+                    "overview", "qa", "auto", "announce", "members", "miss", "faq",
+                    "feedback", "log", "settings", "system"
                 ):
                     tab = "overview"
                 self._send(200, _page(status, tab, params))
@@ -818,6 +889,29 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         at_all = bool(body.get("at_all"))
                         if at_all and not text:
                             raise ValueError("@全体需要文字内容")
+                        mentions_raw = body.get("mentions") or {}
+                        mentions: dict[str, list[str]] = {}
+                        if mentions_raw:
+                            if not isinstance(mentions_raw, dict):
+                                raise ValueError("mentions 格式错误")
+                            if status.members is None:
+                                raise ValueError("成员名册未启用")
+                            for group, values in mentions_raw.items():
+                                group = str(group or "").strip()
+                                if group not in groups:
+                                    raise ValueError("提及成员所属群不在发送列表里")
+                                cleaned = []
+                                for value in values or []:
+                                    member = str(value or "").strip()
+                                    if not member:
+                                        continue
+                                    if not status.members.get(group, member):
+                                        raise ValueError("提及的成员不在本群名册里")
+                                    cleaned.append(member)
+                                if cleaned:
+                                    mentions[group] = cleaned
+                        if mentions and not text:
+                            raise ValueError("@群成员需要文字内容")
                         if not text and not image_path:
                             raise ValueError("内容和图片至少填一个")
                         now = time.time()
@@ -837,6 +931,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                             at_all=at_all,
                             send_at=send_at,
                             operator="panel",
+                            mentions=mentions,
                         )
                         self._json(200, {"batch": batch, "count": len(ids), "ids": ids})
                     elif action == "cancel":
@@ -863,7 +958,45 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     body = json.loads(raw or "{}")
                     action = str(body.get("action") or "")
                     result: dict = {"ok": True}
-                    if action == "faq.add":
+                    if action in ("gateway.stop", "gateway.start"):
+                        ctl = getattr(status, "gateway_ctl", None)
+                        if ctl is None:
+                            raise ValueError("网关控制器未启用")
+                        result["ok"] = bool(
+                            ctl.stop() if action == "gateway.stop" else ctl.start()
+                        )
+                    elif action == "member.alias":
+                        if status.members is None:
+                            raise ValueError("成员名册未启用")
+                        group = str(body.get("group") or "").strip()
+                        member = str(body.get("member") or "").strip()
+                        known = (
+                            set(status.settings.known_groups())
+                            if status.settings is not None
+                            else set(status.config.group_allowlist)
+                        )
+                        if group not in known:
+                            raise ValueError("群不在允许列表里")
+                        if not group or not member:
+                            raise ValueError("缺少群或成员")
+                        result["ok"] = status.members.rename(
+                            group, member, str(body.get("alias") or "")
+                        )
+                    elif action == "member.delete":
+                        if status.members is None:
+                            raise ValueError("成员名册未启用")
+                        group = str(body.get("group") or "").strip()
+                        known = (
+                            set(status.settings.known_groups())
+                            if status.settings is not None
+                            else set(status.config.group_allowlist)
+                        )
+                        if group not in known:
+                            raise ValueError("群不在允许列表里")
+                        result["ok"] = status.members.delete(
+                            group, str(body.get("member") or "").strip()
+                        )
+                    elif action == "faq.add":
                         faq = getattr(status, "faq", None)
                         if faq is None:
                             raise ValueError("FAQ 未启用")
@@ -884,7 +1017,16 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                             raise ValueError("未命中库未启用")
                         norm = str(body.get("norm") or "")
                         if action == "miss.report":
+                            item = status.miss_store.get(norm)
+                            if not item:
+                                raise ValueError("这条未命中不存在")
+                            if not status.miss_store.token:
+                                raise ValueError("未配置 GitHub token，无法提到 GitHub")
                             result["state"] = status.miss_store.report_norm(norm)
+                            latest = status.miss_store.get(norm) or {}
+                            result["issue_url"] = latest.get("issue_url") or ""
+                            if result["state"] != "reported":
+                                result["error"] = f"未提交（state={result['state']}，可能当日配额已满）"
                         else:
                             result["ok"] = status.miss_store.set_ignored(
                                 norm, bool(body.get("ignored", True))
@@ -892,12 +1034,13 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     elif action == "miss.report_all":
                         if status.miss_store is None:
                             raise ValueError("未命中库未启用")
-                        sent = 0
-                        for item in status.miss_store.recent(10, order="count"):
-                            if item["state"] in ("queued", "failed"):
-                                if status.miss_store.report_norm(item["norm"]) == "reported":
-                                    sent += 1
-                        result["reported"] = sent
+                        # 只补草稿，不自动提交 GitHub；由人逐条看详情后决定。
+                        prepared = 0
+                        for item in status.miss_store.recent(100, order="count"):
+                            if item["state"] in ("draft", "queued", "failed"):
+                                if status.miss_store.ensure_draft(item["norm"]):
+                                    prepared += 1
+                        result["prepared"] = prepared
                     elif action == "announce.retry":
                         if status.announce is None:
                             raise ValueError("群发服务未启用")

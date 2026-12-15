@@ -36,6 +36,14 @@ FAULT_WORDS = (
     "崩溃", "卡住", "卡死", "没声音", "连不上", "连不了", "登录不上", "导入失败",
     "安装失败", "不显示", "搜不到", "加载不出", "没反应", "花屏", "缓冲",
 )
+# 陈述式故障：没有问号/疑问词，但确实是报故障（“手机端可以用，电脑端不行”）。
+SYMPTOM_WORDS = FAULT_WORDS + (
+    "不行", "不能用", "用不了", "不可用", "不生效", "没生效", "不正常", "有问题",
+)
+PLATFORM_WORDS = (
+    "手机", "手机端", "电脑", "电脑端", "pc", "nas", "tv", "电视", "电视端",
+    "docker", "容器", "安卓", "ios", "mac", "windows",
+)
 PRODUCT_WORDS = (
     "猫窝", "meow", "tv", "片库", "转码", "源包", "弹幕", "遥控器", "导入", "安装",
     "配置", "设置", "更新", "升级", "备份", "webdav", "docker", "飞牛", "nas",
@@ -57,8 +65,24 @@ HEDGE_WORDS = (
 )
 INSTRUCTION_TAIL = re.compile(r"(一下|看看|试试|试试看)$")
 
-
 def _clean(text) -> str:
+    # @ 提及在正文里是 <@openid>，不进问题文本，避免 32 位 id 进检索/日志。
+    raw = re.sub(r"<@[^>]+>", " ", str(text or ""))
+    return " ".join(raw.replace("\u3000", " ").split())
+
+
+def _symptom_report(text: str) -> bool:
+    """陈述式故障：有故障词 + 平台/产品词，即使没有问号也当提问。"""
+    t = _clean(text)
+    lowered = t.lower()
+    return (
+        len(t) >= 8
+        and any(word in t for word in SYMPTOM_WORDS)
+        and (
+            any(word in lowered for word in PLATFORM_WORDS)
+            or any(word in lowered for word in PRODUCT_WORDS)
+        )
+    )
     return " ".join(str(text or "").replace("\u3000", " ").split())
 
 
@@ -81,10 +105,17 @@ def is_question(text: str, allow_generic: bool = False) -> tuple[bool, str]:
     has_q = has_mark or any(word in t for word in QUESTION_WORDS)
     if allow_generic:
         # @管理员的问题不要求产品词，也不卡长度（“这个怎么弄”也算），交给检索置信度兜底
-        return (True, "ok") if has_q else (False, "no_question")
+        if has_q:
+            return True, "ok"
+        if _symptom_report(t):
+            return True, "symptom_report"
+        return False, "no_question"
     if len(t) < 6:
         return False, "too_short"
     if not has_q:
+        # “手机端可以用，电脑端不行”没有问号，但确实是故障描述。
+        if _symptom_report(t):
+            return True, "symptom_report"
         return False, "no_question"
     lowered = t.lower()
     has_topic = any(word in lowered for word in PRODUCT_WORDS) or any(
@@ -512,6 +543,7 @@ class AutoAnswerer:
         interactions=None,
         feedback=None,
         status=None,
+        images_store=None,
     ):
         self.config = config
         self.settings = settings
@@ -520,11 +552,10 @@ class AutoAnswerer:
         self.interactions = interactions
         self.feedback = feedback
         self.status = status
+        self.images_store = images_store
         # 由 MeowClient 注入：async (raw, text, question, status) -> delivery
         self.sender = None
         self._pending: dict[str, Candidate] = {}
-        # 图片消息常与文字分两条发：先到的图先存 180 秒，等下一条文字问题一起交给模型
-        self._images: dict[str, tuple[float, list]] = {}
         self._lock = threading.RLock()
 
     # -- 观察与取消 ---------------------------------------------------------
@@ -557,6 +588,11 @@ class AutoAnswerer:
                 return
         if len(text) >= 15 and not is_question(text, allow_generic=True)[0]:
             self._cancel(group, "someone_replied")
+
+    @staticmethod
+    def _session_key(group: str, user: str) -> str:
+        # 与 @ 问答共用同一 (群,人) 会话；auto 只读不写，实际发出后再由 app 补写。
+        return f"{group}:{user}"
 
     def _cancel(self, group: str, reason: str) -> None:
         with self._lock:
@@ -616,12 +652,20 @@ class AutoAnswerer:
         if not text and not has_image:
             return
         if not text and has_image:
-            # 图片单独到达：先记下，等用户补文字（同群 180 秒内有效）；不立刻插话
+            # 图片单独到达：如果同一用户已有等待中的候选（先文字后补图），挂到候选上；
+            # 否则字节已由 MeowClient 写入群级 ImageStore，等用户补文字或下一条 @ 提问。
             with self._lock:
-                self._images[group] = (time.time(), attachments)
+                pending = self._pending.get(group)
+            if pending and pending.user == author and time.time() - pending.created <= 180:
+                pending.attachments = (list(pending.attachments) + attachments)[:4]
+                self.decisions.record(
+                    group=group, user=author, question="[图片]", action="candidate",
+                    reason="image_attached", delay=pending.delay, admin=pending.admin,
+                )
+                return
             self.decisions.record(
                 group=group, user=author, question="[图片]", action="filtered",
-                reason="image_buffered",
+                reason="image_cached",
             )
             return
         if self.settings.is_privileged(group, author) and bool(
@@ -645,6 +689,13 @@ class AutoAnswerer:
             return  # 引用别人的消息先不自动接（引用 bot 的走反馈）
 
         ok, why = is_question(text, allow_generic=admin_mentioned)
+        if not ok and why == "no_topic" and self.images_store is not None:
+            cached_img, _ambiguous = self.images_store.context_images(
+                group, current_author=author
+            )
+            if cached_img:
+                # “是这个原因吗？”本身没有产品词，但紧跟着截图，图就是上下文。
+                ok, why = True, "image_context"
         if not ok:
             if why in ("no_topic", "no_question"):
                 self.decisions.record(
@@ -662,11 +713,15 @@ class AutoAnswerer:
         delay = int(
             self.settings.value("auto_admin_delay" if admin_mentioned else "auto_delay", group)
         )
-        with self._lock:
-            saved = self._images.pop(group, None)
-        images_raw = attachments
-        if saved and time.time() - saved[0] <= 180:
-            images_raw = list(saved[1]) + list(attachments)
+        images_raw = list(attachments)
+        if not images_raw and self.images_store is not None:
+            cached, ambiguous = self.images_store.context_images(
+                group, current_author=author
+            )
+            if ambiguous:
+                # 多张图无法判断时不猜，也不因此阻断普通文字问答。
+                cached = []
+            images_raw = [item["attachment"] for item in cached]
         candidate = Candidate(
             group=group,
             mid=mid,
@@ -750,7 +805,9 @@ class AutoAnswerer:
                 images or None,
                 count_quota=False,
                 allow_agent=False,
-                session_key=f"auto:{group}:{candidate.user}",
+                allow_source_check=False,
+                session_key=self._session_key(group, candidate.user),
+                remember=False,
                 min_score=min_score,
             )
         except Exception:
@@ -800,6 +857,12 @@ class AutoAnswerer:
             candidate.raw, text, candidate.content, "auto"
         )
         ok = delivery not in ("failed", "")
+        if ok:
+            # 实际发出去的自动答才写入共享会话；shadow/被跳过的不污染后续 @ 上下文。
+            self.engine.remember_exchange(
+                group, candidate.user, candidate.content, text,
+                [top] if top else None,
+            )
         reply_id = str(sent_meta.get("reply_id") or "")
         card_path = str(sent_meta.get("card_path") or "")
         interaction_id = 0
