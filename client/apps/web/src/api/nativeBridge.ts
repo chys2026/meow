@@ -1088,6 +1088,71 @@ export function iosNotify(title: string, body: string): void {
   }
 }
 
+/* ------------------------------------------------------------------ 剪贴板与文件导出 */
+
+/**
+ * iOS 剪贴板（写文本）。返回是否交给了原生层。
+ *
+ * <p><b>为什么不用 navigator.clipboard</b>：WKWebView 里它经常直接抛
+ * `NotAllowedError`（要求 first responder + 用户手势，页面又是 http 源），
+ * 而失败时页面只能记一条日志 —— 用户看不到任何反馈，体感就是「复制没反应」。
+ * 原生写 `UIPasteboard` 没有这些门槛。
+ */
+export function iosCopyText(text: string): boolean {
+  try {
+    const b = (window as unknown as { meowIos?: { copyText?: (t: string) => void } }).meowIos
+    if (b && typeof b.copyText === 'function') {
+      b.copyText(text)
+      return true
+    }
+  } catch {
+    /* 旧壳没有这个桥：调用方退回浏览器 API */
+  }
+  return false
+}
+
+/**
+ * iOS 保存文本文件（日志导出）。返回是否交给了原生层。
+ *
+ * <p>原生会写进 App 的 Documents/exports/，然后弹系统分享面板（存到「文件」、
+ * 发给自己都行）。WKWebView 不支持 `<a download>`，这是唯一可靠的出口。
+ */
+export function iosSaveText(name: string, text: string): boolean {
+  try {
+    const b = (window as unknown as {
+      meowIos?: { saveText?: (n: string, t: string) => void }
+    }).meowIos
+    if (b && typeof b.saveText === 'function') {
+      b.saveText(name, text)
+      return true
+    }
+  } catch {
+    /* 忽略 */
+  }
+  return false
+}
+
+/**
+ * iOS 由原生下载一个 URL 并保存（诊断包 zip 这类二进制）。
+ *
+ * <p>必须带 headers：自部署设了 `authToken` 时诊断包端点也要令牌，
+ * 而原生请求不共享页面的 cookie/localStorage。
+ */
+export function iosSaveUrl(url: string, name: string, headers?: Record<string, string>): boolean {
+  try {
+    const b = (window as unknown as {
+      meowIos?: { saveUrl?: (u: string, n: string, h: Record<string, string>) => void }
+    }).meowIos
+    if (b && typeof b.saveUrl === 'function') {
+      b.saveUrl(url, name, headers || {})
+      return true
+    }
+  } catch {
+    /* 忽略 */
+  }
+  return false
+}
+
 /* ------------------------------------------------------------------ 输入状态同步 */
 
 /**

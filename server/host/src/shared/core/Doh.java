@@ -65,8 +65,8 @@ public final class Doh {
     private static final Map<String, Long> DOWN_UNTIL = new ConcurrentHashMap<>();
     private static final long DOWN_BACKOFF_MS = 120_000L;
 
-    /** "退回系统 fake-ip" 的告警去重：同一 host 只打一次，别把日志刷满。 */
-    private static final java.util.Set<String> FAKE_FALLBACK_WARNED =
+    /** "检测到 fake-ip" 的告警去重：同一 host 只打一次，别把日志刷满。 */
+    private static final java.util.Set<String> FAKE_PASSTHROUGH_WARNED =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     /**
@@ -95,11 +95,15 @@ public final class Doh {
         Long failAt = FAIL_UNTIL.get(key);
         if (failAt != null && now < failAt) return null;
 
+        // 总预算与 resolveAll 一致：DoH 是兜底，不能让一次解析吃掉 30 秒
+        long deadline = now + (mobile() ? 2500L : 5000L);
         for (String p : chain(prov)) {
             Long down = DOWN_UNTIL.get(p);
             if (down != null && now < down) continue;
+            long left = deadline - System.currentTimeMillis();
+            if (left < 300L) break;
             try {
-                String ip = query(host, p);
+                String ip = query(host, p, (int) Math.min(timeoutMs(), left));
                 if (ip != null && !ip.isEmpty()) {
                     CACHE.put(key, new Object[]{ip, now});
                     FAIL_UNTIL.remove(key);
@@ -120,10 +124,54 @@ public final class Doh {
     private static java.util.List<String> chain(String preferred) {
         java.util.List<String> out = new java.util.ArrayList<>();
         out.add(preferred);
+        /*
+         * 移动端只试首选那一家（2026-12-15）。
+         *
+         * 链式降级是为"NAS 上 doh.pub 整段不通"设计的：那台机器一次配错就全天
+         * 解析不了，多试几家是唯一出路。但手机上 DoH 基本只在"系统 DNS 也挂了"
+         * 的极端情况才会用到，而链式代价是 5 家 × 超时 —— 端上实测能拖到十几秒，
+         * 起播前用户盯着转圈。宁可让这一次兜底快速失败，也别把首屏卡住。
+         */
+        if (mobile()) return out;
         for (String p : FALLBACK_ORDER) {
             if (!out.contains(p)) out.add(p);
         }
         return out;
+    }
+
+    /** 是不是移动端（iOS 的 OpenJDK 移植把 os.name 设成 "iOS"）。 */
+    public static boolean mobile() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        return os.contains("ios") || os.contains("android");
+    }
+
+    /** DoH 单次往返的超时：移动端 2s，桌面/NAS 6s。 */
+    public static int timeoutMs() {
+        return mobile() ? 2000 : 6000;
+    }
+
+    /**
+     * 当前 DoH 策略的画像（诊断中心「网络」页签 + `/api/net`）。
+     *
+     * <p>把"移动端只试一家 / 桌面链式降级"这个差异显式暴露出去，否则
+     * 用户在手机上看到"只测了一家"会以为是实现漏了。
+     */
+    public static JSONObject describe(String preferred) {
+        JSONObject o = new JSONObject();
+        String prov = preferred == null || preferred.isEmpty() ? "dnspub" : preferred;
+        try {
+            o.put("provider", prov);
+            o.put("mobile", mobile());
+            o.put("timeoutMs", timeoutMs());
+            o.put("chain", new JSONArray(chain(prov)));
+            java.util.List<String> langs = new java.util.ArrayList<>(PROVIDERS.keySet());
+            java.util.Collections.sort(langs);
+            o.put("providers", new JSONArray(langs));
+            // DoH 自己也要出网：配了代理时它跟着代理走（见 fetch），这里给前端一句准话
+            o.put("via", Outbound.via(PROVIDERS.getOrDefault(prov, PROVIDERS.get("ali"))));
+        } catch (Exception ignored) {
+        }
+        return o;
     }
 
     /**
@@ -160,11 +208,25 @@ public final class Doh {
         Long failAt = FAIL_UNTIL.get(key);
         if (failAt != null && now < failAt) return out;
 
+        /*
+         * ★ 2026-12-15：给整条链一个总预算，而不是"每家各给 6 秒"。
+         *
+         * 原来桌面端 5 家依次超时 = 最坏 30 秒挂在一次解析上。DoH 只是
+         * "系统 DNS 失败后的兜底"，让播放/搜索等 30 秒是不可接受的：
+         * 用户看到的是点了没反应，而不是"DNS 有问题"。
+         *
+         * 预算内按 chain 顺序试，超了就退出、由调用方退回系统解析。
+         * 单次尝试的 timeout 取 min(单家超时, 剩余预算)，避免最后一家
+         * 吃掉全部余额后超时。
+         */
+        long deadline = now + (mobile() ? 2500L : 5000L);
         for (String p : chain(prov)) {
             Long down = DOWN_UNTIL.get(p);
             if (down != null && now < down) continue;
+            long left = deadline - System.currentTimeMillis();
+            if (left < 300L) break;
             try {
-                JSONObject o = fetch(host, p);
+                JSONObject o = fetch(host, p, (int) Math.min(timeoutMs(), left));
                 JSONArray ans = o == null ? null : o.optJSONArray("Answer");
                 java.util.List<String> got = new java.util.ArrayList<>();
                 if (ans != null) {
@@ -192,7 +254,11 @@ public final class Doh {
     }
 
     private static String query(String host, String provider) throws Exception {
-        JSONObject o = fetch(host, provider);
+        return query(host, provider, timeoutMs());
+    }
+
+    private static String query(String host, String provider, int timeout) throws Exception {
+        JSONObject o = fetch(host, provider, timeout);
         JSONArray ans = o == null ? null : o.optJSONArray("Answer");
         if (ans == null) return null;
         for (int i = 0; i < ans.length(); i++) {
@@ -207,12 +273,28 @@ public final class Doh {
     }
 
     private static JSONObject fetch(String host, String provider) throws Exception {
+        return fetch(host, provider, timeoutMs());
+    }
+
+    /** 带本次尝试超时的查询：总预算（见 resolveAll）不够时由调用方压低。 */
+    private static JSONObject fetch(String host, String provider, int timeout) throws Exception {
         String base = provider.startsWith("http") ? provider : PROVIDERS.getOrDefault(provider, PROVIDERS.get("ali"));
         String url = base + (base.contains("?") ? "&" : "?") + "name="
                 + URLEncoder.encode(host, "UTF-8") + "&type=A";
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(6000);
-        c.setReadTimeout(6000);
+        /*
+         * ★ 2026-12-15：DoH 自己也要跟随应用内代理。
+         *
+         * 原来这里是裸 `new URL(url).openConnection()` —— 直连。后果是：
+         * 用户配了 SOCKS5/HTTP 代理（尤其代理是唯一出网手段时），业务请求走
+         * 代理能通，DoH 却永远超时，于是"系统 DNS 挂了 → DoH 兜底"这条路
+         * 在代理环境下等于不存在，诊断页也会误报"全都不通"。
+         *
+         * 走 Outbound.open 后与搜索/刮削/下载同一条出口，行为可解释；
+         * 局域网/本机目标 Outbound 内部会直连，不受影响。
+         */
+        HttpURLConnection c = (HttpURLConnection) Outbound.open(new URL(url));
+        c.setConnectTimeout(timeout);
+        c.setReadTimeout(timeout);
         c.setRequestProperty("Accept", "application/dns-json");
         c.setRequestProperty("User-Agent", "meow-player/0.1");
         if (c.getResponseCode() >= 400) {
@@ -239,39 +321,40 @@ public final class Doh {
      * @return 地址数组；两次都失败时返回空数组（**不抛**，由调用方决定怎么拒绝）
      */
     public static InetAddress[] resolveWithFallback(String host, String provider) {
-        InetAddress[] system = null;
         try {
             InetAddress[] got = InetAddress.getAllByName(host);
             if (got != null && got.length > 0) {
-                // 系统解析到了，但可能是 fake-ip（TUN 代理）。safeDns 开着时
-                // 仍用 DoH 覆盖，理由见 ApiServer.openStream 的注释。
-                if (!isFakeIp(got)) return got;
-                system = got;
+                /*
+                 * ★ 2026-12-15：解析到 fake-ip（198.18/15）就**直接信任，不问 DoH**。
+                 *
+                 * 原来这里会拿 fake-ip 当"不可信"，强制用 DoH 复核，复核不到就
+                 * 当成解析失败 —— 在 iOS + Clash/Surge TUN 的环境里，DoH 一个
+                 * provider 都连不上，于是"能播的地址"被判不可达，网页播放页 403、
+                 * 原生播放器却能播（原生走系统网络栈，映射原样保留）。
+                 *
+                 * fake-ip 只有一种含义：这台机器在隧道里，域名是隧道自己分配的。
+                 * 它在隧道内有完整语义（连接 = 把包交给 TUN），问 DoH 既拿不到真值，
+                 * 也不该用它去覆盖系统答案。代价还很高：每家 2s，链式最多十几秒。
+                 */
+                if (isFakeIp(got)) {
+                    if (FAKE_PASSTHROUGH_WARNED.add(host)) {
+                        LogBuffer.warn("dns", "检测到 TUN fake-ip，直接使用系统解析：" + host);
+                    }
+                    return got;
+                }
+                return got;
             }
         } catch (Exception ignored) {
             /* 系统 DNS 挂了，落到 DoH */
         }
         java.util.List<String> ips = resolveAll(host, provider);
         /*
-         * DoH 也拿不到时退回系统答案（fake-ip）。
+         * 系统解析空、DoH 也空：返回空数组（调用方按"不可达"处理）。
          *
-         * ★ 2026-12-15 真机：iOS + TUN 代理（Clash fake-ip）下 DoH 一个 provider
-         *   都不通，DoH 空 → 这里返回空 → UrlSafety 判"不可达" → 播放地址被
-         *   403/451 拒掉。表现是"网页播放页 403，原生播放器却能播"——
-         *   原生走系统网络栈，fake-ip 映射原样保留。
-         *
-         * fake-ip（198.18/15）只在隧道内部有意义：连它等于把包交给 TUN，
-         * 不会真的打到内网/回环/云元数据，所以退回它不降低 SSRF 防护强度。
+         * 注意这里**不再**有"退回系统 fake-ip"的分支：fake-ip 在上面就返回了。
+         * 走到这里说明系统是真的一句话都没给（DNS 坏了），退无可退。
          */
-        if (ips.isEmpty()) {
-            if (system != null) {
-                if (FAKE_FALLBACK_WARNED.add(host)) {
-                    LogBuffer.warn("dns", "DoH 不可用，退回系统解析（fake-ip）：" + host);
-                }
-                return system;
-            }
-            return new InetAddress[0];
-        }
+        if (ips.isEmpty()) return new InetAddress[0];
         java.util.List<InetAddress> out = new java.util.ArrayList<>();
         for (String ip : ips) {
             try {
@@ -282,6 +365,74 @@ public final class Doh {
             }
         }
         return out.toArray(new InetAddress[0]);
+    }
+
+    /**
+     * 网络自检用的单域名探针（诊断中心「网络」页签）。
+     *
+     * <p>与 {@link #resolveWithFallback} 的区别：那个是**生产路径**，命中 fake-ip
+     * 就直接返回、不问 DoH；这里是为了让用户看清"这台机器到底走哪条路"，所以
+     * 系统解析与 DoH 各测一次（DoH 只在系统没结果时才真的去打，避免自检本身
+     * 就要等十几秒）。返回：
+     * <pre>
+     * {host, provider, system:[ip...], systemMs, fakeIp, doh, dohMs, trusted}
+     * </pre>
+     * {@code trusted} ∈ system / system-fake-ip / doh / none。
+     */
+    public static JSONObject probe(String host, String provider) throws org.json.JSONException {
+        JSONObject o = new JSONObject();
+        o.put("host", host);
+        o.put("provider", provider == null || provider.isEmpty() ? "ali" : provider);
+        java.util.List<String> system = new java.util.ArrayList<>();
+        long t0 = System.currentTimeMillis();
+        try {
+            InetAddress[] got = InetAddress.getAllByName(host);
+            long t1 = System.currentTimeMillis();
+            for (InetAddress a : got) {
+                if (a != null && a.getHostAddress() != null) system.add(a.getHostAddress());
+            }
+            o.put("systemMs", t1 - t0);
+        } catch (Exception e) {
+            o.put("systemMs", System.currentTimeMillis() - t0);
+            o.put("systemError", e.getClass().getSimpleName());
+        }
+        boolean fake = false;
+        for (String ip : system) {
+            try {
+                if (isFakeIp(new InetAddress[]{InetAddress.getByName(ip)})) {
+                    fake = true;
+                    break;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        o.put("system", system);
+        o.put("fakeIp", fake);
+        if (fake) {
+            o.put("doh", "");
+            o.put("dohMs", 0);
+            o.put("trusted", "system-fake-ip");
+            return o;
+        }
+        if (!system.isEmpty()) {
+            o.put("doh", "");
+            o.put("dohMs", 0);
+            o.put("trusted", "system");
+            return o;
+        }
+        long t2 = System.currentTimeMillis();
+        String ip = null;
+        String err = "";
+        try {
+            ip = resolve(host, provider);
+        } catch (Exception e) {
+            err = e.getClass().getSimpleName();
+        }
+        o.put("dohMs", System.currentTimeMillis() - t2);
+        o.put("doh", ip == null ? "" : ip);
+        if (!err.isEmpty()) o.put("dohError", err);
+        o.put("trusted", ip != null && !ip.isEmpty() ? "doh" : "none");
+        return o;
     }
 
     /** TUN 代理的 fake-ip 段（198.18.0.0/15）。 */

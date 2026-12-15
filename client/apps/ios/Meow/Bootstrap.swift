@@ -397,6 +397,22 @@ final class Bootstrap: ObservableObject {
         js.append("window.meowIos.setPlaying=function(on){try{"
                   + "window.webkit.messageHandlers.meowIos.postMessage({op:'playing',value:!!on})"
                   + "}catch(e){}}")
+        /*
+         * 剪贴板 / 文件导出（2026-12-15）：日志页的「复制」「导出」在
+         * WKWebView 里都不生效（clipboard 被拒、`<a download>` 不支持），
+         * 统一交给原生落地，详见 WebView.swift 的 MeowExporter。
+         */
+        js.append("window.meowIos.copyText=function(t){try{"
+                  + "window.webkit.messageHandlers.meowIos.postMessage({op:'copyText',text:String(t||'')})"
+                  + "}catch(e){}}")
+        js.append("window.meowIos.saveText=function(n,t){try{"
+                  + "window.webkit.messageHandlers.meowIos.postMessage({op:'saveText',"
+                  + "name:String(n||'meow.txt'),text:String(t||'')})"
+                  + "}catch(e){}}")
+        js.append("window.meowIos.saveUrl=function(u,n,h){try{"
+                  + "window.webkit.messageHandlers.meowIos.postMessage({op:'saveUrl',"
+                  + "url:String(u||''),name:String(n||'meow.bin'),headers:h||{}})"
+                  + "}catch(e){}}")
         if base.isEmpty {
             js.append("localStorage.removeItem('meow.api');localStorage.removeItem('meow.api.scope')")
         } else {

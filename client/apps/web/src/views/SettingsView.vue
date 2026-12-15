@@ -1121,7 +1121,11 @@ async function loadPolicy() {
     const po = (p as any).proxy
     proxyUrl.value = po && typeof po.url === 'string' ? po.url : ''
     proxyMasked.value = proxyUrl.value
-    playViaProxy.value = p.playViaProxy === true
+    /*
+     * 三态：policy 没写这个键 → 跟随代理开关（有代理就中转）。
+     * 这里只影响复选框的显示，真正的判定在播放页（playNativeUrl）。
+     */
+    playViaProxy.value = typeof p.playViaProxy === 'boolean' ? p.playViaProxy === true : !!proxyUrl.value
     if (proxyUrl.value) {
       try {
         const health = await (await fetch(`${apiBase()}/api/health`)).json()
@@ -1883,6 +1887,17 @@ const maintTiles = computed<TileAction[]>(() => [
     hint: '客户端 + 服务端日志',
     value: '诊断',
     onClick: () => void router.push({ name: 'logs' }),
+  },
+  /*
+   * 诊断中心原来只有在日志页顶部才有入口（藏在二级页里）。
+   * 排障的人先想到的是「设置 → 维护」，所以这里必须与运行日志并列。
+   */
+  {
+    key: 'diagnostics',
+    label: '诊断中心',
+    hint: '链路 / 指标 / 体检 / 网络',
+    value: '排障',
+    onClick: () => void router.push({ name: 'diagnostics' }),
   },
 ])
 
@@ -11058,7 +11073,9 @@ onBeforeUnmount(() => {
           @change="savePlayViaProxy"
         />
         原生播放器（TV / iOS）也走代理
-        <span class="opacity-70">网页播放器本来就走后端中转；原生默认直连，开启后流量经后端（占带宽）</span>
+        <span class="opacity-70">
+          网页播放器本来就走后端中转；原生默认跟随这里——勾上后流量经后端（占带宽，但源站看到的是后端 IP）
+        </span>
       </label>
 
       <!-- ── 网络（DNS）── -->

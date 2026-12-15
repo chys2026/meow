@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 import WebKit
 
 /// 当前 WKWebView 的弱引用。
@@ -254,6 +255,31 @@ struct WebView: UIViewRepresentable {
                         Notifier.shared.notify(
                             title: dict["title"] as? String ?? "喵播放器",
                             body: dict["body"] as? String ?? "")
+                    /*
+                     * 剪贴板与文件导出（2026-12-15）。
+                     *
+                     * 起因：日志页的「复制」「导出」在 iPhone 上点了毫无反应。
+                     * 两个都是 WebKit 的能力边界，不是页面写错：
+                     *   · navigator.clipboard 在 WKWebView 里经常抛 NotAllowedError
+                     *     （要求 first responder + 用户手势，页面还是 http 源）；
+                     *   · `<a download>` 完全不生效——WKWebView 需要自己实现
+                     *     WKDownloadDelegate，没实现时点击连报错都没有。
+                     * 所以统一由原生落地：粘贴板直接写，文件写 Documents/exports
+                     * 再弹系统分享面板（能存到「文件」，也能发给自己）。
+                     */
+                    case "copyText":
+                        UIPasteboard.general.string = dict["text"] as? String ?? ""
+                    case "saveText":
+                        MeowExporter.saveText(
+                            dict["name"] as? String ?? "meow.txt",
+                            text: dict["text"] as? String ?? "",
+                            from: message.webView)
+                    case "saveUrl":
+                        MeowExporter.download(
+                            dict["url"] as? String ?? "",
+                            name: dict["name"] as? String ?? "meow.bin",
+                            headers: dict["headers"] as? [String: String] ?? [:],
+                            from: message.webView)
                     case "nativeVlc":
                         /*
                          * 原生兜底播放（MKV/AVI/FLV/DTS 等 web 播不了的格式）。
@@ -302,5 +328,96 @@ struct WebView: UIViewRepresentable {
             }
             return nil
         }
+    }
+}
+
+/**
+ * 网页导出的原生落地：剪贴板之外的唯一可靠出口。
+ *
+ * <p>文件统一写 `Documents/exports/`（用户能在「文件」App 的 Meow 目录下看到），
+ * 写完立刻弹系统分享面板——「存到文件」「发给自己」两条路都通，不需要再造 UI。
+ */
+enum MeowExporter {
+
+    /// 安全的文件名：去掉路径分隔符，避免写到 exports 之外
+    private static func safeName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = trimmed.isEmpty ? "meow.txt" : trimmed
+        return base.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+    }
+
+    private static func exportsDir() -> URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else { return nil }
+        let dir = docs.appendingPathComponent("exports", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    static func saveText(_ name: String, text: String, from view: UIView?) {
+        guard let dir = exportsDir() else { return }
+        let url = dir.appendingPathComponent(safeName(name))
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            LaunchLog.write("export text \(url.lastPathComponent) \(text.utf8.count)B")
+            presentShare(url, from: view)
+        } catch {
+            LaunchLog.write("export text fail: \(error.localizedDescription)")
+        }
+    }
+
+    /// 由原生下载（诊断包 zip 这类二进制）。必须带 headers：自部署设了
+    /// authToken 时诊断包端点也要令牌，而原生请求不共享页面的 localStorage。
+    static func download(_ raw: String, name: String, headers: [String: String], from view: UIView?) {
+        guard let u = URL(string: raw), let dir = exportsDir() else {
+            LaunchLog.write("export url invalid: \(raw)")
+            return
+        }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 30
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        URLSession.shared.downloadTask(with: req) { tmp, resp, err in
+            guard let tmp = tmp else {
+                LaunchLog.write("export url fail: \(err?.localizedDescription ?? "no data")")
+                return
+            }
+            let dst = dir.appendingPathComponent(safeName(name))
+            try? FileManager.default.removeItem(at: dst)
+            do {
+                try FileManager.default.moveItem(at: tmp, to: dst)
+                LaunchLog.write("export url ok \(dst.lastPathComponent) "
+                                + "\((resp as? HTTPURLResponse)?.statusCode ?? 0)")
+                DispatchQueue.main.async { presentShare(dst, from: view) }
+            } catch {
+                LaunchLog.write("export url move fail: \(error.localizedDescription)")
+            }
+        }.resume()
+    }
+
+    private static func presentShare(_ url: URL, from view: UIView?) {
+        DispatchQueue.main.async {
+            let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            guard let host = view?.window?.rootViewController ?? topRoot() else { return }
+            var top = host
+            while let presented = top.presentedViewController { top = presented }
+            // iPad 上必须给锚点，否则 present 会崩
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = view ?? top.view
+                pop.sourceRect = CGRect(x: (view?.bounds.midX ?? 0),
+                                        y: (view?.bounds.midY ?? 0),
+                                        width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            top.present(sheet, animated: true)
+        }
+    }
+
+    private static func topRoot() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+        return window?.rootViewController
     }
 }

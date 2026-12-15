@@ -4071,7 +4071,10 @@ const prefetchOn = ref(true)
  * 原生播放器（TV ExoPlayer / iOS VLCKit）是否也经后端中转。
  *
  * <p>网页播放器本来就走 `/api/proxy/stream`；原生播放器拿的是源站直链，
- * 配了应用内代理也只有开这个开关才会生效（policy.json 的 playViaProxy）。
+ * 所以只有经后端中转，应用内代理才对播放生效。
+ *
+ * <p>默认值由 policy 推导（见 loadPrefetchPolicy）：配了代理就中转，
+ * 没配就直连。用户显式开关时以开关为准。
  */
 const playViaProxy = ref(false)
 
@@ -4233,7 +4236,21 @@ async function loadPrefetchPolicy() {
   try {
     const p = await fetchPolicy()
     if (typeof p.danmakuPrefetch === 'boolean') prefetchOn.value = p.danmakuPrefetch
-    playViaProxy.value = p.playViaProxy === true
+    /*
+     * 原生播放是否经后端中转：**缺省跟随代理开关**（2026-12-15）。
+     *
+     * 原来只有显式 `playViaProxy === true` 才中转，于是默认配置下
+     * "搜索走代理、播放直连"——同一个源，页面上能搜到，点开却播不了，
+     * 用户完全无法解释（iOS 上表现为 403，TV 上是超时）。
+     *
+     * 现在三态：
+     *   · policy 没写这个键 → 配了代理就中转，没配就直连（零配置也对）
+     *   · 显式 true/false → 尊重用户的选择（省流量 / 强制走代理）
+     * 中转本身是后端在做，各端同一条路，不存在"某端半生效"。
+     */
+    const explicit = typeof p.playViaProxy === 'boolean' ? p.playViaProxy : null
+    const proxyOn = !!(p.proxy && String((p.proxy as { url?: string }).url || '').trim())
+    playViaProxy.value = explicit == null ? proxyOn : explicit
     if (typeof p.danmakuPrefetchLead === 'number' && p.danmakuPrefetchLead >= 10) {
       prefetchLead.value = p.danmakuPrefetchLead
     }

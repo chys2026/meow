@@ -415,6 +415,88 @@ public final class Outbound {
     }
 
     /**
+     * 当前出站策略的画像（诊断中心 `/api/net` 用）。
+     *
+     * <p><b>为什么不直接把 policy.proxy 回给前端</b>：前端看到的是"用户填了什么"，
+     * 而排障要看"实际生效成什么"——URL 写错 scheme、端口回落、密码丢了，
+     * 这些只有解析后的 Config 知道。诊断页曾经因为把"填了代理"当成"代理生效"，
+     * 在 SOCKS 端口填错的情况下给出"一切正常"的结论。
+     *
+     * <p>不含任何凭据：只回 host/port/有没有认证。
+     */
+    public static org.json.JSONObject describe() {
+        org.json.JSONObject o = new org.json.JSONObject();
+        try {
+            Config c = config();
+            o.put("enabled", c.enabled);
+            o.put("lanDirect", true);
+            o.put("envProxy", envConfigured());
+            if (c.enabled) {
+                o.put("scheme", c.socks ? "socks5" : "http");
+                o.put("host", c.host);
+                o.put("port", c.port);
+                o.put("auth", c.user != null && !c.user.isEmpty());
+                o.put("connectTimeoutMs", c.connectTimeoutMs);
+            }
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    /**
+     * 真出一次网，回答"现在这条出口到底通不通"。
+     *
+     * <p>为什么必须真连：代理配置语法正确、端口也能连上，但代理本身没有出网
+     * 权限（订阅过期/认证失效）时，静态检查全绿而业务全红。诊断页给用户的
+     * 结论如果基于静态配置，就会把他引向错误的方向。
+     *
+     * <p>默认目标用 gstatic 的 204，因为它几乎不被墙、响应体为空、且任何
+     * 代理都能过；也可以用 {@code ?url=} 换成用户自己的站点。
+     *
+     * @return {url, via, ok, status, ms, error}
+     */
+    public static org.json.JSONObject egressTest(String url) {
+        String target = url == null || url.trim().isEmpty()
+                ? "https://www.gstatic.com/generate_204" : url.trim();
+        org.json.JSONObject o = new org.json.JSONObject();
+        long t0 = System.currentTimeMillis();
+        HttpURLConnection c = null;
+        try {
+            o.put("url", target);
+            o.put("via", via(target));
+            URLConnection raw = open(new URL(target));
+            if (!(raw instanceof HttpURLConnection)) throw new IOException("not http");
+            c = (HttpURLConnection) raw;
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(5000);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", "meow-player/0.1");
+            int code = c.getResponseCode();
+            o.put("status", code);
+            o.put("ok", code > 0 && code < 400);
+        } catch (Exception e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            try {
+                o.put("ok", false);
+                o.put("error", e.getClass().getSimpleName() + (msg.isEmpty() ? "" : ": " + scrub(msg)));
+            } catch (Throwable ignored) {
+            }
+        } finally {
+            if (c != null) {
+                try {
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                o.put("ms", System.currentTimeMillis() - t0);
+            } catch (Throwable ignored) {
+            }
+        }
+        return o;
+    }
+
+    /**
      * 给连接设置代理连接超时。{@link HttpURLConnection} 的 connectTimeout
      * 就是"到代理"的超时；直连时是到目标的超时。
      */

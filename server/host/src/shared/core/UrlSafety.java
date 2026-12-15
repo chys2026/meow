@@ -32,12 +32,15 @@ import org.json.JSONObject;
  * 但钉 IP 会破坏依赖 SNI 的 CDN——代码里 421 重试就是为它加的。所以默认不钉，
  * 接受这个窗口；要更高保证就开 safeDns。
  *
- * <p><b>DNS 解析必须能退化到 DoH</b>：解析失败时这里一律返回"不安全"（拒绝），
- * 因为连域名都解析不了就无从判断目标。但**解析失败有两种**：目标真的不存在，
- * 或者这台机器的系统 DNS 坏了。后者实测踩过——NAS 的 `/etc/resolv.conf`
- * 只有一个已失效的 nameserver，于是所有域名看起来都"不存在"，海报代理对豆瓣
- * 返回 403 `url not allowed`、刮削全挂，而同一时刻 DoH 能正常解析。
- * 所以走 {@link Doh#resolveWithFallback}：系统 DNS 优先，失败再问 DoH。
+ * <p><b>解析失败不再等于不安全</b>（2026-12-15 改）：原来"连域名都解析不了就拒绝"，
+ * 结果把 DNS 故障变成了假的"地址被拒"，两端都踩过（NAS resolv.conf 写坏、
+ * iOS + TUN fake-ip 下 DoH 不通）。现在解析不出就放行、交给连接自己失败，
+ * 详见 {@code unresolved}。真正的危险段（回环/链路本地/内网/CGNAT/NAT64）
+ * 仍然一律拒绝——那才是这层防护的本职。
+ *
+ * <p><b>DNS 解析走 {@link Doh#resolveWithFallback}</b>：系统 DNS 优先，失败再问 DoH。
+ * 命中 fake-ip（198.18/15，TUN 代理）时直接采信系统答案，不拿 DoH 覆盖——
+ * 见 {@code Doh.resolveWithFallback} 的注释。
  */
 public final class UrlSafety {
 
@@ -109,8 +112,14 @@ public final class UrlSafety {
         String[] parts = schemeAndHost(url);
         if (parts == null) return false;
         InetAddress[] addrs = resolveAll(parts[1]);
-        // 解析不出来就不放行：连域名都解析不了，后面的连接也只会失败
-        if (addrs.length == 0) return false;
+        /*
+         * 解析不出来**不再直接拒绝**（2026-12-15 改）。
+         *
+         * 见 {@link #unresolved}：拒绝的理由原来是"连域名都解析不了，后面的连接
+         * 也只会失败"，但失败会自己说话，而误拒会把一次正常的跳转/解析变成
+         * 401 式的假故障。
+         */
+        if (addrs.length == 0) return unresolved(parts[1]);
         for (InetAddress address : addrs) {
             if (isBlockedAddress(address)) return false;
         }
@@ -126,12 +135,39 @@ public final class UrlSafety {
         String[] parts = schemeAndHost(url);
         if (parts == null) return false;
         InetAddress[] addrs = resolveAll(parts[1]);
-        if (addrs.length == 0) return false;
+        if (addrs.length == 0) return unresolved(parts[1]);
         for (InetAddress address : addrs) {
             if (address.isAnyLocalAddress() || address.isLoopbackAddress()
                     || address.isLinkLocalAddress()) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    /** "解析不出这个域名"的告警去重：一个 CDN 会连着来几十个地址。 */
+    private static final java.util.Set<String> UNRESOLVED_WARNED =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    /**
+     * 域名解析不出来时的处置：**放行**，只记一条 warn。
+     *
+     * <p><b>为什么放行是安全的</b>：SSRF 防线的价值是"别让这个代理去打
+     * 127.0.0.1 / 169.254 / 内网"。域名解析不出来时，我们自己也连不上——
+     * 连接会以真实的 {@code UnknownHostException} 失败，错误信息比"403 不安全"
+     * 准确得多。反过来的代价我们踩过两次：
+     * <ul>
+     *   <li>NAS 的 resolv.conf 写坏 → 所有域名"不存在" → 海报墙全裂、刮削全挂；</li>
+     *   <li>iOS + TUN fake-ip + DoH 不通 → 能播的播放地址被判不可达 →
+     *       网页播放页 403、原生播放器却能播（2026-12-15）。</li>
+     * </ul>
+     *
+     * <p>DNS rebinding 类攻击的前提恰恰是"解析成功且返回内网 IP"，那条路径仍然
+     * 由 {@link #isBlockedAddress} 挡着，所以放行不会开新的口子。
+     */
+    private static boolean unresolved(String host) {
+        if (UNRESOLVED_WARNED.add(host)) {
+            LogBuffer.warn("url", "域名解析不出，放行交给连接自己去失败：" + host);
         }
         return true;
     }

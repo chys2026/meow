@@ -15,10 +15,16 @@ import { apiBase } from '@/api'
 import { listTraces, type TraceRecord } from '@/trace'
 import { meowDoctor, type DoctorCheck } from '@/ai/traceTools'
 import { readClientLogs, readEvents } from '@/api/logs'
+import { iosCopyText, iosSaveUrl } from '@/api/nativeBridge'
 
 const router = useRouter()
 
-type Tab = 'trace' | 'metrics' | 'doctor' | 'bundle'
+/** 诊断包导出的可见反馈：WKWebView 里点下载没反应时，用户至少知道发生了什么 */
+const bundleMsg = ref('')
+/** 「复制体检结果」的可见反馈（TV 上无剪贴板，必须给字） */
+const copyMsg = ref('')
+
+type Tab = 'trace' | 'metrics' | 'doctor' | 'net' | 'bundle'
 const tab = ref<Tab>('trace')
 
 const loading = ref(true)
@@ -232,8 +238,15 @@ function clientSnapshot(): Record<string, unknown> {
   return { generatedAt: Date.now(), route: location.hash, events, native }
 }
 
-/** 诊断包下载：先把客户端现场 POST 给后端，再取 zip（包内含 client.json）。 */
+/**
+ * 诊断包下载：先把客户端现场 POST 给后端，再取 zip（包内含 client.json）。
+ *
+ * <p><b>iOS 必须走原生</b>：WKWebView 默认不支持 `<a download>`，blob URL 点击
+ * 完全没反应（这也是「导出按钮点了没反应」的根因之一）。壳里用
+ * {@code meowIos.saveUrl} 交给 URLSession 下载并弹分享面板。
+ */
 async function downloadBundle(): Promise<void> {
+  bundleMsg.value = ''
   try {
     const token = localStorage.getItem('meow.authToken') || ''
     const headers: Record<string, string> = {}
@@ -247,9 +260,11 @@ async function downloadBundle(): Promise<void> {
     } catch {
       /* 旧后端没有这个端点：仍然下载服务端部分 */
     }
-    const r = await fetch(`${apiBase()}/api/diagnostics/bundle`, {
-      headers: token ? { 'X-Meow-Token': token } : undefined,
-    })
+    if (iosSaveUrl(`${apiBase()}/api/diagnostics/bundle`, 'meow-diagnostics.zip', headers)) {
+      bundleMsg.value = '已交给系统下载，完成后可存到「文件」或用其它 App 打开。'
+      return
+    }
+    const r = await fetch(`${apiBase()}/api/diagnostics/bundle`, { headers })
     if (!r.ok) throw new Error(`HTTP ${r.status}`)
     const blob = await r.blob()
     const url = URL.createObjectURL(blob)
@@ -258,8 +273,11 @@ async function downloadBundle(): Promise<void> {
     a.download = 'meow-diagnostics.zip'
     a.click()
     setTimeout(() => URL.revokeObjectURL(url), 5000)
+    bundleMsg.value = '已开始下载。'
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    const msg = e instanceof Error ? e.message : String(e)
+    error.value = msg
+    bundleMsg.value = `导出失败：${msg}`
   }
 }
 
@@ -267,12 +285,299 @@ function refresh(): void {
   if (tab.value === 'trace') void loadTraces()
   else if (tab.value === 'metrics') void loadMetrics()
   else if (tab.value === 'doctor') void runDoctor()
+  else if (tab.value === 'net') void loadNet()
+}
+
+/* ------------------------------------------------------------------ 网络 */
+
+/**
+ * 单个域名的解析结果（服务端 `/api/dns/resolve?detail=1` 的返回）。
+ *
+ * <p>`trusted` 是后端"最终采信了谁"：system / system-fake-ip / doh / none。
+ * 前端的结论全部从它来，不再自己猜。
+ */
+interface NetProbe {
+  host: string
+  system?: string[]
+  systemMs?: number
+  systemError?: string
+  fakeIp?: boolean
+  doh?: string
+  dohMs?: number
+  trusted?: string
+}
+
+const netProbes = ref<NetProbe[]>([])
+const netBusy = ref(false)
+const netBlocked = ref(0)
+const netPolicy = ref<{ safeDns: boolean; dnsProvider: string }>({ safeDns: false, dnsProvider: '' })
+
+/**
+ * 后端"实际生效"的网络画像（`/api/net`）。
+ *
+ * <p>与下面的解析探针是两件事：探针回答"这台机器能不能解析域名"，
+ * 画像回答"后端到底是本机还是远端、代理有没有真的生效、原生播放会不会
+ * 经代理"。用户问得最多的"为什么搜索能通、播放不能播"只能靠画像解释。
+ */
+interface NetInfo {
+  backend?: { clientLoopback?: boolean; version?: string }
+  proxy?: {
+    enabled?: boolean
+    scheme?: string
+    host?: string
+    port?: number
+    auth?: boolean
+    connectTimeoutMs?: number
+    envProxy?: boolean
+  }
+  dns?: { provider?: string; mobile?: boolean; timeoutMs?: number; chain?: string[]; safeDns?: boolean; via?: string }
+  play?: { viaProxy?: boolean; nativeViaProxy?: boolean }
+}
+const netInfo = ref<NetInfo | null>(null)
+
+interface EgressResult {
+  url?: string
+  via?: string
+  ok?: boolean
+  status?: number
+  ms?: number
+  error?: string
+}
+const egress = ref<EgressResult | null>(null)
+const egressBusy = ref(false)
+
+/** 读后端画像（不做出站探测，毫秒级） */
+async function loadNetInfo(): Promise<void> {
+  try {
+    const r = await fetch(`${apiBase()}/api/net`)
+    if (r.ok) netInfo.value = (await r.json()) as NetInfo
+  } catch {
+    netInfo.value = null
+  }
+}
+
+/** 真出一次网：代理配得再对，也要知道它是否真能出网 */
+async function runEgress(): Promise<void> {
+  egressBusy.value = true
+  egress.value = null
+  try {
+    const ctl = new AbortController()
+    const timer = window.setTimeout(() => ctl.abort(), 12_000)
+    try {
+      const r = await fetch(`${apiBase()}/api/net?egress=1`, { signal: ctl.signal })
+      if (r.ok) egress.value = ((await r.json()) as { egress?: EgressResult }).egress || null
+    } finally {
+      window.clearTimeout(timer)
+    }
+  } catch {
+    egress.value = { ok: false, error: '探测超时或后端不可达' }
+  } finally {
+    egressBusy.value = false
+  }
+}
+
+/**
+ * 自检探针：必须有公网可达的对照组。
+ *
+ * <p>`doh.pub` 兼作"这台机器到 DoH 服务商本身通不通"，因为 DoH 失败最常见的原因
+ * 不是解析逻辑，而是这个域名自己也连不上。
+ */
+const NET_HOSTS = ['www.baidu.com', 'doh.pub', 'github.com']
+
+/**
+ * 一句话结论。
+ *
+ * <p>这一页的存在意义就是让用户不用看表格也能知道"我的网络到底怎么了、要不要动"。
+ * 所以结论只分四种，且每种都带"需要你做什么"。
+ */
+const netConclusion = computed(() => {
+  const list = netProbes.value
+  if (!list.length) return ''
+  const fake = list.find((p) => p.fakeIp)
+  if (fake) {
+    return `当前在代理/TUN 环境：${fake.host} 被解析成 ${(fake.system || [])[0] || 'fake-ip'}，域名由隧道自己分配。播放直接走系统解析，不需要额外设置；DoH 在这类网络下没有意义。`
+  }
+  const none = list.filter((p) => p.trusted === 'none')
+  const dohOnly = list.filter((p) => p.trusted === 'doh')
+  if (none.length) {
+    return `${none.length} 个域名两路都解析不出（如 ${none[0].host}）：这台设备很可能出不了网，或该域名确实不存在。先确认 Wi-Fi/流量是否正常。`
+  }
+  if (dohOnly.length) {
+    return `系统 DNS 没有结果，已用 DoH 兜底（${dohOnly[0].host}）。播放能用，但刮削/海报这类走系统 DNS 的请求可能偶发失败，建议检查路由器的 DNS 设置。`
+  }
+  return '系统 DNS 正常，出网正常。这一页没有需要处理的问题。'
+})
+
+async function loadNet(): Promise<void> {
+  netBusy.value = true
+  error.value = ''
+  const out: NetProbe[] = []
+  try {
+    void loadNetInfo()
+    try {
+      const p = (await (await fetch(`${apiBase()}/api/policy`)).json()) as Record<string, unknown>
+      netPolicy.value = {
+        safeDns: !!p?.safeDns,
+        dnsProvider: String(p?.dnsProvider || '未配置（默认 dnspub）'),
+      }
+    } catch {
+      /* 旧后端没有这个端点：留空即可 */
+    }
+    for (const h of NET_HOSTS) {
+      // 单个探针最多 6s：系统解析是毫秒级，慢就说明有问题，不必等后端把 DoH 链走完
+      const ctl = new AbortController()
+      const timer = window.setTimeout(() => ctl.abort(), 6000)
+      try {
+        const r = await fetch(
+          `${apiBase()}/api/dns/resolve?detail=1&host=${encodeURIComponent(h)}`,
+          { signal: ctl.signal },
+        )
+        if (r.ok) out.push((await r.json()) as NetProbe)
+      } catch {
+        /* 超时/不可达：这一项不展示，结论里会体现 */
+      } finally {
+        window.clearTimeout(timer)
+      }
+    }
+    netProbes.value = out
+    /*
+     * 顺带数一下"最近被本机安全策略拦了几次"。
+     *
+     * 这是 SSRF 防线唯一的可见出口：用户看到"12 次被本机拦下"就会去换原生播放器，
+     * 而不是以为站点封了 IP。
+     */
+    try {
+      const lr = (await (await fetch(`${apiBase()}/api/logs?limit=400`)).json()) as {
+        items?: Array<{ text?: string }>
+      }
+      netBlocked.value = (lr.items || []).filter((i) => String(i.text || '').includes('blocked ')).length
+    } catch {
+      netBlocked.value = 0
+    }
+  } finally {
+    netBusy.value = false
+  }
 }
 
 onMounted(() => {
   void loadTraces()
   void loadMetrics()
 })
+
+/* ------------------------------------------------------------------ 结论与一键排查 */
+
+function mostCommon(list: string[]): string {
+  const count = new Map<string, number>()
+  for (const s of list) count.set(s, (count.get(s) || 0) + 1)
+  let best = ''
+  let n = 0
+  for (const [k, v] of count) {
+    if (v > n) {
+      best = k
+      n = v
+    }
+  }
+  return best
+}
+
+/**
+ * 每个页签顶部的一句话结论。
+ *
+ * <p>原来这几个页签只有原始数据（瀑布、表格、通过/异常），用户看到"p95 320ms"
+ * 不知道该不该动、动了什么。结论必须回答三件事：有没有问题、问题在哪、
+ * 下一步做什么——且只用中文、不带术语缩写。
+ */
+const traceConclusion = computed(() => {
+  const list = traces.value
+  if (!list.length) return '还没有链路记录。播一集或搜一次，这里会出现从点击到出画的完整过程。'
+  const fails = list.filter((t) => !t.ok)
+  if (!fails.length) return `最近 ${list.length} 条链路全部正常，没有需要处理的。`
+  const stage = mostCommon(fails.flatMap((f) => (f.fails || []).map((s) => s.stage)))
+  const where = stage ? `，最常见断在「${stageLabel(stage)}」` : ''
+  return `最近 ${list.length} 条里有 ${fails.length} 条失败${where}。点开红色的那条能看到具体断点。`
+})
+
+const metricsConclusion = computed(() => {
+  const list = metricStages.value
+  if (!list.length) return '还没有指标（后端重启后清零）。用一会儿再来看。'
+  const voted = list.filter((s) => s.calls >= 3)
+  const worst = [...(voted.length ? voted : list)].sort((a, b) => b.failRate - a.failRate)[0]
+  const slow = [...list].sort((a, b) => b.p95 - a.p95)[0]
+  if (worst && worst.failRate > 0.2) {
+    return `「${worst.stage}」失败率 ${(worst.failRate * 100).toFixed(0)}%（${worst.fails}/${worst.calls}），明显偏高；最慢的一步是「${slow.stage}」（p95 ${durText(slow.p95)}）。`
+  }
+  return `各阶段失败率都正常；最慢的一步是「${slow.stage}」（p95 ${durText(slow.p95)}）。`
+})
+
+const doctorConclusion = computed(() => {
+  if (!checks.value.length) return '点「重新体检」跑一遍，大约 5 秒。'
+  const bad = checks.value.filter((c) => !c.ok)
+  if (!bad.length) return `全部 ${checks.value.length} 项通过，没有需要处理的。`
+  const names = bad.slice(0, 3).map((c) => c.title).join('、')
+  return `${bad.length} 项异常：${names}${bad.length > 3 ? ' 等' : ''}。红色那几行就是问题，右侧是具体原因。`
+})
+
+const summary = ref('')
+const checkAllBusy = ref(false)
+
+/**
+ * 一键排查：体检 + 网络 + 指标一次跑完，只给一句总话。
+ *
+ * <p>用户不需要知道有四个页签，他只要"我该不该动手、动哪里"。
+ */
+async function checkAll(): Promise<void> {
+  checkAllBusy.value = true
+  try {
+    await Promise.all([loadTraces(), loadMetrics(), runDoctor(), loadNet()])
+    const bads = checks.value.filter((c) => !c.ok)
+    const fails = traces.value.filter((t) => !t.ok)
+    const noNet = netProbes.value.filter((p) => p.trusted === 'none')
+    if (noNet.length) {
+      summary.value = `网络有问题：${noNet.length} 个网站解析不出来，先检查 Wi-Fi / 流量，再看「网络」页签。`
+    } else if (bads.length) {
+      summary.value = `体检有 ${bads.length} 项异常（${bads.slice(0, 2).map((c) => c.title).join('、')}），按「体检」页签的红字逐项处理。`
+    } else if (fails.length) {
+      summary.value = `环境正常，但最近 ${fails.length} 条链路失败过——多半是某个源站本身坏了，点「链路」看断点，换个源即可。`
+    } else {
+      summary.value = '没发现问题：网络、后端、播放链路都正常。'
+    }
+  } finally {
+    checkAllBusy.value = false
+  }
+}
+
+/** 复制体检结果：iOS 走原生剪贴板，其它端走浏览器 API，最后兜底 execCommand。 */
+async function copyDoctor(): Promise<void> {
+  const text = checks.value.map((c) => `${c.ok ? '[OK]  ' : '[异常]'} ${c.title}：${c.detail}`).join('\n')
+  if (!text) {
+    copyMsg.value = '先点一次体检'
+    return
+  }
+  if (iosCopyText(text)) {
+    copyMsg.value = `已复制 ${checks.value.length} 项`
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    copyMsg.value = `已复制 ${checks.value.length} 项`
+    return
+  } catch {
+    /* 落到 execCommand */
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    copyMsg.value = ok ? `已复制 ${checks.value.length} 项` : '复制失败，请到「运行日志」页导出'
+  } catch {
+    copyMsg.value = '复制失败，请到「运行日志」页导出'
+  }
+}
 </script>
 
 <template>
@@ -288,6 +593,13 @@ onMounted(() => {
       </span>
       <div class="ml-auto flex items-center gap-1.5">
         <button
+          class="rounded-md bg-accent px-2.5 py-1 text-[11px] text-on-accent disabled:opacity-50"
+          :disabled="checkAllBusy"
+          @click="checkAll"
+        >
+          {{ checkAllBusy ? '排查中…' : '一键排查' }}
+        </button>
+        <button
           class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
           @click="refresh"
         >
@@ -302,15 +614,33 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- 一键排查的结论：先给一句话，再让用户决定要不要看细节 -->
+    <div
+      v-if="summary"
+      class="mb-3 rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2"
+    >
+      <span class="font-medium text-ink">排查结果：</span>{{ summary }}
+    </div>
+
     <div class="mb-3 flex flex-wrap items-center gap-1.5">
       <button
-        v-for="t in (['trace', 'metrics', 'doctor', 'bundle'] as const)"
+        v-for="t in (['trace', 'metrics', 'doctor', 'net', 'bundle'] as const)"
         :key="t"
         class="rounded-md px-2.5 py-1 text-[11px] transition"
         :class="tab === t ? 'bg-accent text-on-accent' : 'bg-card text-ink-3 hover:bg-card-hover'"
         @click="tab = t; refresh()"
       >
-        {{ t === 'trace' ? '链路' : t === 'metrics' ? '指标' : t === 'doctor' ? '体检' : '诊断包' }}
+        {{
+          t === 'trace'
+            ? '链路'
+            : t === 'metrics'
+              ? '指标'
+              : t === 'doctor'
+                ? '体检'
+                : t === 'net'
+                  ? '网络'
+                  : '诊断包'
+        }}
       </button>
     </div>
 
@@ -325,6 +655,9 @@ onMounted(() => {
       （设置页同款问题）；左右键才是换栏。宽屏电视 1138px ≥ lg，这里会命中。
     -->
     <div v-if="tab === 'trace'" class="grid gap-3 lg:grid-cols-[22rem_1fr]">
+      <div class="col-span-full rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
+        <span class="font-medium text-ink">结论：</span>{{ traceConclusion }}
+      </div>
       <div data-tv-col="diag-list" class="max-h-[70vh] overflow-auto rounded-lg border border-line bg-card">
         <p v-if="loading" class="px-3 py-4 text-[11px] text-ink-3">读取中…</p>
         <p v-else-if="!traces.length" class="px-3 py-4 text-[11px] text-ink-3">
@@ -403,7 +736,11 @@ onMounted(() => {
     </div>
 
     <!-- 指标 -->
-    <div v-else-if="tab === 'metrics'" class="overflow-auto rounded-lg border border-line bg-card">
+    <div v-else-if="tab === 'metrics'" class="space-y-2">
+      <div class="rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
+        <span class="font-medium text-ink">结论：</span>{{ metricsConclusion }}
+      </div>
+      <div class="overflow-auto rounded-lg border border-line bg-card">
       <table class="w-full text-left text-[11px]">
         <thead class="text-ink-3">
           <tr class="border-b border-line">
@@ -437,7 +774,10 @@ onMounted(() => {
 
     <!-- 体检 -->
     <div v-else-if="tab === 'doctor'" class="space-y-1.5">
-      <div class="mb-2 flex items-center gap-2">
+      <div class="rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
+        <span class="font-medium text-ink">结论：</span>{{ doctorConclusion }}
+      </div>
+      <div class="mb-2 flex flex-wrap items-center gap-2">
         <button
           class="rounded-md bg-accent px-3 py-1 text-[11px] text-on-accent disabled:opacity-50"
           :disabled="doctorBusy"
@@ -445,9 +785,16 @@ onMounted(() => {
         >
           {{ doctorBusy ? '检查中…' : '重新体检' }}
         </button>
+        <button
+          class="rounded-md bg-card px-3 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
+          @click="copyDoctor"
+        >
+          复制结果
+        </button>
         <span class="text-[11px] text-ink-3">
           {{ checks.length ? `${checks.filter((c) => !c.ok).length} 项异常 / 共 ${checks.length} 项` : '未运行' }}
         </span>
+        <span v-if="copyMsg" class="text-[11px] text-ok">{{ copyMsg }}</span>
       </div>
       <div
         v-for="c in checks"
@@ -459,6 +806,147 @@ onMounted(() => {
         <span class="min-w-0 flex-1 truncate text-ink-3">{{ c.detail }}</span>
         <span :class="c.ok ? 'text-ok' : 'text-hot'">{{ c.ok ? '通过' : '异常' }}</span>
       </div>
+    </div>
+
+    <!-- 网络：一句话结论 + 每域名解析明细 -->
+    <div v-else-if="tab === 'net'" class="space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          class="rounded-md bg-accent px-3 py-1 text-[11px] text-on-accent disabled:opacity-50"
+          :disabled="netBusy"
+          @click="loadNet"
+        >
+          {{ netBusy ? '检测中…' : '重新检测' }}
+        </button>
+        <span class="text-[11px] text-ink-3">
+          安全 DNS：{{ netPolicy.safeDns ? '开启' : '关闭' }} · 解析服务商：{{ netPolicy.dnsProvider }}
+        </span>
+      </div>
+
+      <div
+        v-if="netConclusion"
+        class="rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2"
+      >
+        <span class="font-medium text-ink">结论：</span>{{ netConclusion }}
+      </div>
+
+      <!-- 后端画像：本机还是远端、代理有没有生效、原生播放会不会经代理 -->
+      <div v-if="netInfo" class="rounded-lg border border-line bg-card px-3 py-2 text-[11px]">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-ink-2">
+          <span>
+            <span class="text-ink-3">后端：</span>
+            {{ netInfo.backend?.clientLoopback ? '本机网关（同机）' : '远端后端' }}
+            <span class="text-ink-3">v{{ netInfo.backend?.version }}</span>
+          </span>
+          <span>
+            <span class="text-ink-3">代理：</span>
+            <template v-if="netInfo.proxy?.enabled">
+              {{ netInfo.proxy?.scheme }}://{{ netInfo.proxy?.host }}:{{ netInfo.proxy?.port }}
+              <span class="text-ink-3">{{ netInfo.proxy?.auth ? '（带认证）' : '' }} · 局域网直连</span>
+            </template>
+            <span v-else class="text-ink-3">未配置（全部直连）</span>
+          </span>
+          <span>
+            <span class="text-ink-3">DNS：</span>
+            {{ netInfo.dns?.provider || '默认' }}
+            <span class="text-ink-3">
+              · {{ netInfo.dns?.safeDns ? '强制 DoH' : '系统优先、失败兜底' }}
+              · {{ netInfo.dns?.mobile ? '移动端' : '桌面' }} {{ netInfo.dns?.timeoutMs }}ms
+            </span>
+          </span>
+          <span>
+            <span class="text-ink-3">原生播放：</span>
+            {{ netInfo.play?.nativeViaProxy ? '经后端中转（代理生效）' : '直连源站' }}
+          </span>
+        </div>
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover disabled:opacity-50"
+            :disabled="egressBusy"
+            @click="runEgress"
+          >
+            {{ egressBusy ? '探测中…' : '测一次真实出站' }}
+          </button>
+          <span v-if="egress" class="text-[11px]" :class="egress.ok ? 'text-ok' : 'text-hot'">
+            {{ egress.ok ? '通' : '不通' }} · 出口 {{ egress.via }} · {{ egress.ms }}ms
+            <template v-if="egress.status"> · HTTP {{ egress.status }}</template>
+            <template v-if="egress.error"> · {{ egress.error }}</template>
+          </span>
+          <span v-else class="text-[11px] text-ink-3">
+            代理填对不等于能出网（订阅过期/端口错都会这样），这一项才作数。
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-if="netBlocked > 0"
+        class="rounded-md bg-warn/10 px-3 py-2 text-[11px] text-warn"
+      >
+        最近日志里有 {{ netBlocked }} 条请求被本机安全策略拦下（地址指向回环/内网/元数据）。
+        这不是站点封 IP：同一条线路用「原生播放器打开」通常能播。
+      </div>
+
+      <div class="overflow-auto rounded-lg border border-line bg-card">
+        <table class="w-full text-left text-[11px]">
+          <thead class="text-ink-3">
+            <tr class="border-b border-line">
+              <th class="px-3 py-2 font-normal">域名</th>
+              <th class="px-3 py-2 font-normal">系统解析</th>
+              <th class="px-3 py-2 font-normal">DoH</th>
+              <th class="px-3 py-2 text-right font-normal">耗时</th>
+              <th class="px-3 py-2 font-normal">采信</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in netProbes" :key="p.host" class="border-b border-line/50">
+              <td class="px-3 py-1.5 text-ink-2">{{ p.host }}</td>
+              <td class="px-3 py-1.5 text-ink-3">
+                <template v-if="p.system && p.system.length">
+                  <span :class="p.fakeIp ? 'text-warn' : ''">{{ p.system.join(', ') }}</span>
+                </template>
+                <span v-else class="text-hot">{{ p.systemError || '无结果' }}</span>
+              </td>
+              <td class="px-3 py-1.5 text-ink-3">
+                {{ p.doh || '未使用' }}
+              </td>
+              <td class="px-3 py-1.5 text-right text-ink-3">
+                {{ p.systemMs || 0 }}ms<template v-if="p.dohMs"> + {{ p.dohMs }}ms</template>
+              </td>
+              <td class="px-3 py-1.5">
+                <span
+                  :class="
+                    p.trusted === 'none'
+                      ? 'text-hot'
+                      : p.trusted === 'system-fake-ip'
+                        ? 'text-warn'
+                        : 'text-ok'
+                  "
+                >
+                  {{
+                    p.trusted === 'system'
+                      ? '系统'
+                      : p.trusted === 'system-fake-ip'
+                        ? '系统（fake-ip）'
+                        : p.trusted === 'doh'
+                          ? 'DoH 兜底'
+                          : '都没通'
+                  }}
+                </span>
+              </td>
+            </tr>
+            <tr v-if="!netProbes.length">
+              <td colspan="5" class="px-3 py-4 text-ink-3">
+                {{ netBusy ? '检测中…' : '点「重新检测」跑一次。' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="text-[11px] text-ink-3">
+        说明：解析到 198.18.x.x 说明这台设备在 TUN 代理（Clash/Surge 等）里，域名由隧道分配，
+        播放直接走系统解析；「都没通」才是真的没网。
+      </p>
     </div>
 
     <!-- 诊断包 -->
@@ -475,6 +963,7 @@ onMounted(() => {
       >
         下载诊断包
       </button>
+      <p v-if="bundleMsg" class="mt-2 text-[11px] text-ink-3">{{ bundleMsg }}</p>
     </div>
   </div>
 </template>

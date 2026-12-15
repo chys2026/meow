@@ -2247,6 +2247,10 @@ public class ApiServer {
                 handleDnsResolve(ex);
                 return;
             }
+            if ("/api/net".equals(path)) {
+                handleNet(ex);
+                return;
+            }
             if ("/api/search".equals(path)) {
                 String body = read(ex.getRequestBody());
                 /*
@@ -15605,6 +15609,16 @@ public class ApiServer {
             sendJson(ex, 400, "{\"code\":-1,\"msg\":\"host required\"}");
             return;
         }
+        /*
+         * detail=1：自检口径，返回"系统解析 / DoH / 谁被采信 / 各自耗时"。
+         *
+         * 诊断中心的「网络」页签要靠它给出人话结论。**不复用下面的缓存路径**：
+         * 缓存只存 DoH 结果，回答不了"这台机器是不是在 TUN 里"。
+         */
+        if (!q.getOrDefault("detail", "").isEmpty()) {
+            sendJson(ex, 200, core.Doh.probe(host, provider).toString());
+            return;
+        }
         String key = provider + "|" + host;
         Object[] hit = DNS_CACHE.get(key);
         long now = System.currentTimeMillis();
@@ -15627,6 +15641,63 @@ public class ApiServer {
             sendJson(ex, 200, new JSONObject().put("host", host).put("ip", "")
                     .put("msg", String.valueOf(e)).toString());
         }
+    }
+
+    // ---------------------------------------------------------------- 网络画像
+
+    /**
+     * `GET /api/net`：这台后端"实际生效"的网络画像。
+     *
+     * <p><b>为什么需要它</b>：以前前端只能看到 policy.json 里用户填了什么，
+     * 分不清这三件事——①代理填了但没生效（scheme/端口/密码解析失败）；
+     * ②后端在本机还是远端；③原生播放会不会也经代理。三条都直接影响
+     * "为什么搜索能通、播放不能播"，而它们只能由后端回答。
+     *
+     * <p>`clientLoopback=true` 表示这个请求来自本机（TV/PC 的本机网关、
+     * iOS 的端内网关）。这种形态下"原生播放走中转"是环回，成本几乎为零，
+     * 前端据此可以默认开启；而后端在 NAS 上时中转要过局域网，得用户自己选。
+     *
+     * <p>带 `egress=1` 会真出一次网（默认 gstatic 的 204），最多 5 秒。
+     * 不带就只回静态画像——诊断页打开时不该被一次网络探测卡住。
+     */
+    private static void handleNet(HttpExchange ex) throws Exception {
+        Map<String, String> q = query(ex);
+        JSONObject p = loadPolicy();
+        JSONObject o = new JSONObject();
+
+        JSONObject backend = new JSONObject();
+        boolean loop = false;
+        try {
+            loop = ex.getRemoteAddress() != null
+                    && ex.getRemoteAddress().getAddress() != null
+                    && ex.getRemoteAddress().getAddress().isLoopbackAddress();
+        } catch (Throwable ignored) {
+        }
+        backend.put("clientLoopback", loop);
+        backend.put("version", VERSION);
+        o.put("backend", backend);
+
+        o.put("proxy", core.Outbound.describe());
+
+        JSONObject dns = core.Doh.describe(p.optString("dnsProvider", "dnspub"));
+        dns.put("safeDns", p.optBoolean("safeDns", false));
+        o.put("dns", dns);
+
+        JSONObject play = new JSONObject();
+        play.put("viaProxy", p.optBoolean("playViaProxy", false));
+        /*
+         * 原生播放默认直连（ExoPlayer / VLCKit 自己建连）。三端一致的判据：
+         * 配了代理 + 开了中转 → 一定经后端；否则一定直连。中间态不存在，
+         * 前端不需要猜，也不会出现"网页能播、原生不能播"这种半生效。
+         */
+        play.put("nativeViaProxy", core.Outbound.enabled() && p.optBoolean("playViaProxy", false));
+        o.put("play", play);
+
+        String egress = q.getOrDefault("egress", "");
+        if (!egress.isEmpty()) {
+            o.put("egress", core.Outbound.egressTest(q.get("url")));
+        }
+        sendJson(ex, 200, o.toString());
     }
 
     // ---------------------------------------------------------------- stream

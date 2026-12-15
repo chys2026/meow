@@ -23,7 +23,8 @@ import {
   type LogsFetchState,
 } from '@/api/logs'
 import { confirmDialog } from '@/composables/useConfirm'
-import { tvInputDelegate } from '@/api/nativeBridge'
+import { tvInputDelegate, iosCopyText, iosSaveText, platformName } from '@/api/nativeBridge'
+import { qrSvg } from '@/utils/qr'
 import { uaText } from '@/compat/ua'
 import PillSelect from '@/components/common/PillSelect.vue'
 
@@ -68,6 +69,25 @@ const live = ref(true)
  *   文案与行为不一致会让用户以为"暂停了滚动"，结果新日志根本不来了。
  */
 const paused = ref(false)
+
+/**
+ * 是否在「全部」里也显示 cli:net 的 INFO 行。
+ *
+ * <p>默认关：这些是浏览器侧每个请求一行（`GET https://…`），一次搜索就能刷出
+ * 几百条，把真正有用的 warn/error 挤出屏幕。要看的时候勾上，或者点「网络」页签。
+ */
+const showNetInfo = ref(false)
+
+/** 复制/导出的可见反馈。原来只往日志里写一行，用户根本注意不到。 */
+const notice = ref('')
+let noticeTimer: number | undefined
+function flash(msg: string): void {
+  notice.value = msg
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = window.setTimeout(() => {
+    notice.value = ''
+  }, 4000)
+}
 
 /**
  * 渲染上限。
@@ -130,6 +150,8 @@ const filtered = computed(() => {
     if (lv === 'net') {
       if (it.tag !== 'net') return false
     } else if (lv !== 'all' && it.level !== lv) return false
+    // 「全部」默认不掺 cli:net 的 INFO：一次搜索几百行 GET 会把 warn/error 挤走
+    if (lv === 'all' && !showNetInfo.value && it.tag === 'net' && it.level === 'info') return false
     if (kw && !it.text.toLowerCase().includes(kw) && !it.tag.toLowerCase().includes(kw)) return false
     return true
   })
@@ -318,13 +340,116 @@ async function doCopy() {
   const text = filtered.value
     .map((i) => `${clock(i.at)} ${LEVEL_LABEL[i.level].padEnd(5)} [${i.origin === 'server' ? 'srv' : 'cli'}:${i.tag}] ${i.text}`)
     .join('\n')
+  if (!text) {
+    flash('当前筛选没有日志可复制')
+    return
+  }
+  /*
+   * 先走原生：WKWebView 里 navigator.clipboard 常被拒（没有 first responder、
+   * 页面是 http 源），失败时又只能记日志——用户体感就是"点了没反应"。
+   */
+  if (iosCopyText(text)) {
+    flash(`已复制 ${filtered.value.length} 条日志`)
+    logEvent('info', 'ui', `已复制 ${filtered.value.length} 条日志到剪贴板`)
+    return
+  }
   try {
     await navigator.clipboard.writeText(text)
+    flash(`已复制 ${filtered.value.length} 条日志`)
     logEvent('info', 'ui', `已复制 ${filtered.value.length} 条日志到剪贴板`)
   } catch {
-    // 老内核（TV Chrome 66）没有 clipboard API，退回选中提示
-    logEvent('warn', 'ui', '当前环境不支持剪贴板，请手动选中复制')
+    /*
+     * TV 的 WebView（Chrome 66 内核）既没有 clipboard API，也拿不到安全上下文，
+     * 上层两条路必然失败。execCommand('copy') 是那边唯一还能用的写法——它
+     * 依赖一次真实用户手势，而遥控器"OK"会被合成成 click，正好满足。
+     */
+    if (legacyCopy(text)) {
+      flash(`已复制 ${filtered.value.length} 条日志`)
+      logEvent('info', 'ui', `已复制 ${filtered.value.length} 条日志到剪贴板（兼容模式）`)
+      return
+    }
+    flash('当前环境不支持剪贴板，可点「手机上导出」用手机取走')
+    logEvent('warn', 'ui', '当前环境不支持剪贴板，请用「手机上导出」')
   }
+}
+
+/** 兼容复制：textarea + execCommand。失败返回 false。 */
+function legacyCopy(text: string): boolean {
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * TV 端"手机上导出"：复用设置页那个扫码推送服务，手机扫开直接落在日志区。
+ *
+ * <p>为什么 TV 端不自己补导出：电视上没有文件选择器、没有剪贴板、也没有
+ * 能装进兜里的文件——把日志导到电视本地对用户毫无用处。真正要做的是让
+ * 手机把文本取走（复制/存文件都由手机的浏览器 API 完成，那边是好的）。
+ *
+ * <p>为什么按钮不直接跳到推送页根路径：那一页默认滚在"设置电视"顶部，
+ * 用户要自己滑十几屏找日志。URL 带 `#log` 由 PushServer 负责滚过去。
+ */
+const isTv = computed(() => platformName() === 'tv')
+const phoneQr = ref<{ open: boolean; url: string; token: string; msg: string }>({
+  open: false,
+  url: '',
+  token: '',
+  msg: '',
+})
+
+function openPhoneQr(): void {
+  const b = (window as unknown as {
+    meowTv?: { togglePush?: () => string; pushRunning?: () => boolean; pushToken?: () => string }
+  }).meowTv
+  phoneQr.value = { open: true, url: '', token: '', msg: '' }
+  if (!b || typeof b.togglePush !== 'function') {
+    phoneQr.value.msg = '当前不在电视壳内，请直接用「导出」'
+    return
+  }
+  try {
+    /*
+     * togglePush 是**幂等开关**：已经在跑时调它等于关掉。所以先问 pushRunning，
+     * 开着但地址丢了（换页/重载）时只能先关再开——这是唯一能拿到 IP 的口子
+     * （与设置页 openScanDialog 同一套判据，别改单边）。
+     */
+    const running = typeof b.pushRunning === 'function' && b.pushRunning()
+    let url = ''
+    if (running) {
+      b.togglePush()
+      url = b.togglePush() || ''
+    } else {
+      url = b.togglePush() || ''
+    }
+    if (!url) {
+      phoneQr.value.msg = '启动推送失败：确认电视已连上 Wi-Fi'
+      return
+    }
+    phoneQr.value.url = `${url}#log`
+    phoneQr.value.token = b.pushToken?.() || ''
+  } catch {
+    phoneQr.value.msg = '启动推送失败：确认电视已连上 Wi-Fi'
+  }
+}
+
+function closePhoneQr(): void {
+  const b = (window as unknown as { meowTv?: { togglePush?: () => string } }).meowTv
+  try {
+    if (b?.togglePush && phoneQr.value.url) b.togglePush()
+  } catch {
+    /* 关不掉也不影响页面 */
+  }
+  phoneQr.value = { open: false, url: '', token: '', msg: '' }
 }
 
 /** 导出为 .txt（排查时给文件比贴文本更好） */
@@ -332,12 +457,27 @@ function doExport() {
   const text = filtered.value
     .map((i) => `${new Date(i.at).toISOString()} ${LEVEL_LABEL[i.level]} [${i.origin}:${i.tag}] ${i.text}`)
     .join('\n')
+  if (!text) {
+    flash('当前筛选没有日志可导出')
+    return
+  }
+  const name = `meow-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.txt`
+  /*
+   * iOS 壳：`<a download>` 在 WKWebView 里完全不生效（没实现 WKDownloadDelegate），
+   * 点击后连报错都没有。交给原生写 Documents + 弹分享面板。
+   */
+  if (iosSaveText(name, text)) {
+    flash(`已保存 ${name}（可在分享面板存到「文件」）`)
+    logEvent('info', 'ui', `已导出 ${filtered.value.length} 条日志到 ${name}`)
+    return
+  }
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
-  a.download = `meow-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.txt`
+  a.download = name
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+  flash(`已导出 ${filtered.value.length} 条日志`)
 }
 
 interface GatewayState {
@@ -525,6 +665,13 @@ onBeforeUnmount(() => {
           刷新
         </button>
         <button
+          v-if="isTv"
+          class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
+          @click="openPhoneQr"
+        >
+          手机上导出
+        </button>
+        <button
           class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
           @click="doCopy"
         >
@@ -568,7 +715,18 @@ onBeforeUnmount(() => {
         <input v-model="paused" type="checkbox" @change="schedule()" />
         暂停刷新
       </label>
+      <label
+        class="flex items-center gap-1 text-[11px] text-ink-3"
+        title="客户端每个请求一行的 GET 记录；默认不掺进「全部」，避免淹没 warn/error"
+      >
+        <input v-model="showNetInfo" type="checkbox" />
+        网络请求
+      </label>
     </div>
+
+    <p v-if="notice" class="mb-2 rounded-md bg-accent/10 px-3 py-1.5 text-[11px] text-accent">
+      {{ notice }}
+    </p>
 
     <p v-if="loading" class="py-10 text-center text-sm text-ink-3">正在读取…</p>
 
@@ -689,5 +847,38 @@ onBeforeUnmount(() => {
         重启后的现场去那里看。
       </template>
     </p>
+
+    <!--
+      TV 的「手机上导出」弹层：二维码 + 令牌。
+      电视机上没有剪贴板、没有文件选择器，导出到电视本地等于丢进黑洞；
+      让手机把文本取走才是这件事的正确形态（手机浏览器两个 API 都是好的）。
+    -->
+    <div
+      v-if="phoneQr.open"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      @click.self="closePhoneQr"
+    >
+      <div class="w-full max-w-[26rem] rounded-xl border border-line bg-elevated p-4">
+        <div class="flex items-center gap-2">
+          <span class="text-[13px] font-medium">手机上导出日志</span>
+          <button class="ml-auto text-[11px] text-ink-3 hover:text-ink" @click="closePhoneQr">
+            关闭
+          </button>
+        </div>
+        <p v-if="phoneQr.msg" class="mt-2 text-[11px] text-hot">{{ phoneQr.msg }}</p>
+        <template v-else>
+          <div class="mt-3 flex flex-col items-center gap-2">
+            <div class="rounded-lg bg-white p-2" v-html="qrSvg(phoneQr.url, 176)" />
+            <p v-if="phoneQr.token" class="font-mono text-[12px] tracking-widest text-ink-2">
+              令牌 {{ phoneQr.token }}
+            </p>
+            <p class="text-center text-[11px] leading-relaxed text-ink-3">
+              手机相机或微信扫上面的码（需与电视同一 Wi-Fi），打开后直接落在日志区，
+              在手机上「复制」或「导出」，比在电视上按遥控器方便。
+            </p>
+          </div>
+        </template>
+      </div>
+    </div>
   </div>
 </template>
