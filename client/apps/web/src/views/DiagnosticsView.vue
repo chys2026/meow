@@ -740,7 +740,15 @@ async function copyDoctor(): Promise<void> {
       <div class="rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
         <span class="font-medium text-ink">结论：</span>{{ metricsConclusion }}
       </div>
-      <div class="overflow-auto rounded-lg border border-line bg-card">
+      <!--
+        data-tv-scroll + tabindex=0：表格里没有任何可聚焦元素，遥控器上下键
+        落不到它身上；标成停靠点后焦点能停在表格上、上下键翻页（日志页同款）。
+      -->
+      <div
+        data-tv-scroll
+        tabindex="0"
+        class="max-h-[70vh] overflow-auto rounded-lg border border-line bg-card outline-none"
+      >
       <table class="w-full text-left text-[11px]">
         <thead class="text-ink-3">
           <tr class="border-b border-line">
@@ -797,15 +805,22 @@ async function copyDoctor(): Promise<void> {
         </span>
         <span v-if="copyMsg" class="text-[11px] text-ok">{{ copyMsg }}</span>
       </div>
+      <!-- 体检条目本身不可聚焦：TV 上靠这个停靠点翻页，否则一屏之后的项看不到 -->
       <div
-        v-for="c in checks"
-        :key="c.id"
-        class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-card px-3 py-2 text-[11px]"
+        data-tv-scroll
+        tabindex="0"
+        class="max-h-[70vh] space-y-1.5 overflow-auto outline-none"
       >
-        <span class="inline-block h-1.5 w-1.5 rounded-full" :class="c.ok ? 'bg-ok' : 'bg-hot'" />
-        <span class="w-28 shrink-0 text-ink">{{ c.title }}</span>
-        <span class="min-w-0 flex-1 truncate text-ink-3">{{ c.detail }}</span>
-        <span :class="c.ok ? 'text-ok' : 'text-hot'">{{ c.ok ? '通过' : '异常' }}</span>
+        <div
+          v-for="c in checks"
+          :key="c.id"
+          class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-card px-3 py-2 text-[11px]"
+        >
+          <span class="inline-block h-1.5 w-1.5 rounded-full" :class="c.ok ? 'bg-ok' : 'bg-hot'" />
+          <span class="w-28 shrink-0 text-ink">{{ c.title }}</span>
+          <span class="min-w-0 flex-1 truncate text-ink-3">{{ c.detail }}</span>
+          <span :class="c.ok ? 'text-ok' : 'text-hot'">{{ c.ok ? '通过' : '异常' }}</span>
+        </div>
       </div>
     </div>
 
@@ -887,7 +902,11 @@ async function copyDoctor(): Promise<void> {
         这不是站点封 IP：同一条线路用「原生播放器打开」通常能播。
       </div>
 
-      <div class="overflow-auto rounded-lg border border-line bg-card">
+      <div
+        data-tv-scroll
+        tabindex="0"
+        class="max-h-[70vh] overflow-auto rounded-lg border border-line bg-card outline-none"
+      >
         <table class="w-full text-left text-[11px]">
           <thead class="text-ink-3">
             <tr class="border-b border-line">

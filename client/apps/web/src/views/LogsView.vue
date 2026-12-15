@@ -858,7 +858,12 @@ onBeforeUnmount(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
       @click.self="closePhoneQr"
     >
-      <div class="w-full max-w-[26rem] rounded-xl border border-line bg-elevated p-4">
+      <div
+        class="w-full max-w-[26rem] rounded-xl border border-line bg-elevated p-4"
+        role="dialog"
+        aria-modal="true"
+        data-tv-scope
+      >
         <div class="flex items-center gap-2">
           <span class="text-[13px] font-medium">手机上导出日志</span>
           <button class="ml-auto text-[11px] text-ink-3 hover:text-ink" @click="closePhoneQr">
