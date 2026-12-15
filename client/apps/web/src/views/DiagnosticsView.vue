@@ -770,6 +770,7 @@ async function copyDoctor(): Promise<void> {
           </tr>
         </tbody>
       </table>
+      </div>
     </div>
 
     <!-- 体检 -->
