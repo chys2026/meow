@@ -20,6 +20,14 @@ describe('parseHlsError：hls 错误 → 用户文案映射表（2026-12-05 交�
     expect(r.httpCode).toBe(403)
   })
 
+  it('清单 451 → 本机代理拦截（不是源站拒绝，2026-12-15 咕噜 4K 案例）', () => {
+    const r = parseHlsError({ details: 'manifestLoadError', response: { code: 451 }, fatal: true })
+    expect(r.human).toContain('本机代理拦截')
+    expect(r.human).not.toContain('已被源站拒绝')
+    expect(r.kind).toBe('http')
+    expect(r.httpCode).toBe(451)
+  })
+
   it('清单 404 → 资源已下架', () => {
     const r = parseHlsError({ details: 'manifestLoadError', response: { code: 404 } })
     expect(r.human).toBe('这条线路的资源已下架（404）')

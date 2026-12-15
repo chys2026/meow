@@ -65,6 +65,10 @@ public final class Doh {
     private static final Map<String, Long> DOWN_UNTIL = new ConcurrentHashMap<>();
     private static final long DOWN_BACKOFF_MS = 120_000L;
 
+    /** "退回系统 fake-ip" 的告警去重：同一 host 只打一次，别把日志刷满。 */
+    private static final java.util.Set<String> FAKE_FALLBACK_WARNED =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
     /**
      * 降级顺序。
      *
@@ -235,18 +239,39 @@ public final class Doh {
      * @return 地址数组；两次都失败时返回空数组（**不抛**，由调用方决定怎么拒绝）
      */
     public static InetAddress[] resolveWithFallback(String host, String provider) {
+        InetAddress[] system = null;
         try {
             InetAddress[] got = InetAddress.getAllByName(host);
             if (got != null && got.length > 0) {
                 // 系统解析到了，但可能是 fake-ip（TUN 代理）。safeDns 开着时
                 // 仍用 DoH 覆盖，理由见 ApiServer.openStream 的注释。
                 if (!isFakeIp(got)) return got;
+                system = got;
             }
         } catch (Exception ignored) {
             /* 系统 DNS 挂了，落到 DoH */
         }
         java.util.List<String> ips = resolveAll(host, provider);
-        if (ips.isEmpty()) return new InetAddress[0];
+        /*
+         * DoH 也拿不到时退回系统答案（fake-ip）。
+         *
+         * ★ 2026-12-15 真机：iOS + TUN 代理（Clash fake-ip）下 DoH 一个 provider
+         *   都不通，DoH 空 → 这里返回空 → UrlSafety 判"不可达" → 播放地址被
+         *   403/451 拒掉。表现是"网页播放页 403，原生播放器却能播"——
+         *   原生走系统网络栈，fake-ip 映射原样保留。
+         *
+         * fake-ip（198.18/15）只在隧道内部有意义：连它等于把包交给 TUN，
+         * 不会真的打到内网/回环/云元数据，所以退回它不降低 SSRF 防护强度。
+         */
+        if (ips.isEmpty()) {
+            if (system != null) {
+                if (FAKE_FALLBACK_WARNED.add(host)) {
+                    LogBuffer.warn("dns", "DoH 不可用，退回系统解析（fake-ip）：" + host);
+                }
+                return system;
+            }
+            return new InetAddress[0];
+        }
         java.util.List<InetAddress> out = new java.util.ArrayList<>();
         for (String ip : ips) {
             try {

@@ -83,7 +83,18 @@ export function parseHlsError(data: HlsErrorShape): ParsedHlsError {
   else if (/timeout/i.test(d)) kind = 'network'
 
   let human: string
-  if (/keyload/i.test(d)) {
+  if (httpCode === 451) {
+    /*
+     * 451 = 我方代理的"本机拦截"（SSRF 防线挡了这个地址）。
+     *
+     * <p>2026-12-15：这些地址以前回 403，于是被当成"源站拒绝"，用户看到的
+     * 提示指向完全错误的方向（咕噜 4K 案例：原生播放器能播，网页播放页说源站
+     * 拒绝）。后端已改回 451 + `X-Meow-Block`，这里必须单独说人话。
+     */
+    human = playlist
+      ? '本机代理拦截了这个地址（安全策略），不是源站拒绝'
+      : '分片被本机代理拦下了（安全策略），不是源站防盗链'
+  } else if (/keyload/i.test(d)) {
     human = '解密密钥拿不到，该线路可能已失效'
   } else if (httpCode === 403 || httpCode === 418) {
     human = playlist

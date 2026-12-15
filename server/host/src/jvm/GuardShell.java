@@ -47,6 +47,9 @@ public final class GuardShell {
     private static final Set<ClassLoader> INITED =
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Map<String, Companion> COMPANIONS = new LinkedHashMap<>();
+    /** "缺 guard-helper" 告警按 payload 去重：同一份载荷只提醒一次。 */
+    private static final java.util.Set<String> HELPER_WARNED =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
     private GuardShell() {
     }
@@ -234,7 +237,14 @@ public final class GuardShell {
             File dir = guardDir();
             File helper = new File(guardLibs(), "guard-helper.jar");
             if (!helper.isFile()) {
-                LogBuffer.warn("guard", "缺少 guard-helper.jar（先跑 server/tools/guard/build-guard-helper）");
+                /*
+                 * iOS 上这条必然成立：没有 fork/exec，companion 永远起不来，
+                 * 站点调用一律走 in-process 兜底。以前每条 guard 请求都刷一行
+                 * （2026-12-15 实测日志面板 42 条 warn 里大半是它），纯噪声。
+                 */
+                if (!core.Transcode.isIos() && HELPER_WARNED.add(payload.getName())) {
+                    LogBuffer.warn("guard", "缺少 guard-helper.jar（先跑 server/tools/guard/build-guard-helper）");
+                }
                 return null;
             }
             File log = dir == null ? null : new File(dir, "serve-" + payload.getName() + ".log");

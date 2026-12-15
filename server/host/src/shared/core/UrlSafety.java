@@ -139,10 +139,15 @@ public final class UrlSafety {
     /**
      * 地址是否属于"出站代理绝不该连"的段。
      *
-     * <p>除 Java 自带标志外，额外挡住三类它认不出的：
+     * <p>除 Java 自带标志外，额外挡住两类它认不出的：
      * CGNAT 100.64/10（运营商级 NAT，常见于容器/云内网）、
-     * 198.18/15（benchmark 段，部分 fake-ip 代理会用它）、
      * 64:ff9b::/96（NAT64，IPv4 映射后可能绕过前几项判断）。
+     *
+     * <p><b>198.18/15 故意不再挡</b>（2026-12-15 改）：它同时是 benchmark 段和
+     * Clash/Surge 的 fake-ip 段。端上（iOS + TUN）几乎所有播放域名都解析到这里，
+     * 挡住它等于"网页播放页 403、原生播放器却能播"——原生走系统网络栈，
+     * 保留了 fake-ip 映射。而 fake-ip 只在隧道内部有意义：连 198.18.x.x 是把包
+     * 交给本地 TUN，不会真的打到内网/回环/云元数据，所以放行不降低防护强度。
      */
     public static boolean isBlockedAddress(InetAddress address) {
         if (address.isAnyLocalAddress() || address.isLoopbackAddress()
@@ -153,8 +158,7 @@ public final class UrlSafety {
             byte[] b = address.getAddress();
             int first = b[0] & 0xff;
             int second = b[1] & 0xff;
-            if (first == 100 && second >= 64 && second <= 127) return true;
-            return first == 198 && (second == 18 || second == 19);
+            return first == 100 && second >= 64 && second <= 127;
         }
         if (address instanceof Inet6Address) {
             byte[] b = address.getAddress();

@@ -325,6 +325,21 @@ static jstring meowNativeGuardDecrypt(JNIEnv *env, jclass cls, jstring jso, jstr
 
             /* 取证：stdout/stderr → Documents/jvm.log（append），再装信号处理器。 */
             NSString *logPath = jvmLogPath(dataDir);
+            /*
+             * 每次启动轮转一次（2026-12-15）：单次会话的 jvm.log 实测能到 34MB
+             * （壳载荷每个请求刷五行，心跳 1s 一次），不轮转会把设备空间和
+             * /api/debug/jvm-log 的读取一起拖累。只留一代 jvm.log.1，
+             * 崩溃现场的上一轮日志仍然在。
+             */
+            {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSDictionary *attr = [fm attributesOfItemAtPath:logPath error:NULL];
+                if ([attr[NSFileSize] unsignedLongLongValue] > 8ULL * 1024 * 1024) {
+                    NSString *old = [logPath stringByAppendingPathExtension:@"1"];
+                    [fm removeItemAtPath:old error:NULL];
+                    [fm moveItemAtPath:logPath toPath:old error:NULL];
+                }
+            }
             int fd = open(logPath.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND, 0644);
             if (fd >= 0) {
                 gJvmLogFd = fd;

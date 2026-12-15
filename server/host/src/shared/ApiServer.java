@@ -914,6 +914,12 @@ public class ApiServer {
         // 先把参数交给 DataPaths（它可能在任何静态初始化里被调用）
         core.DataPaths.MainArgs.set(args);
         /*
+         * 日志降噪要在加载 guard 载荷之前装：壳自带的迷你 HTTP 服务每个请求
+         * 刷五行（心跳 1s 一次），端上 jvm.log 单次会话能到几十 MB。
+         * 只丢已知固定前缀，见 core.OutNoise。
+         */
+        core.OutNoise.install();
+        /*
          * 代理认证器只装在 JVM 后端；TV local 有自己的 OkProxySelector 认证链，
          * 走 GatewayServer 反射启动（不经过 main），不会被这里覆盖。
          */
@@ -16523,7 +16529,16 @@ public class ApiServer {
             // 记一条 warn：诊断层要靠它判「分片被 SSRF 防线挡了」。
             // url 先 scrub 再落库，避免把带 token 的源地址写进日志面板。
             core.LogBuffer.warn("stream", "blocked ssrf " + core.LogBuffer.scrub(url));
-            sendJson(ex, 403, "{\"code\":-1,\"msg\":\"url not allowed\"}");
+            /*
+             * 451 而不是 403（2026-12-15）。
+             *
+             * 前端 playError 以前把 403 归一到「这条线路已被源站拒绝，大概率已失效」，
+             * 于是每次 SSRF 误挡都把一个能播的地址报成"源站拒绝"——诊断方向
+             * 完全指向错误的方向，真正的解决办法（换原生播放器 / 关掉代理）就藏起来了。
+             * 451 = 本机策略拦截，前端单独给文案。
+             */
+            ex.getResponseHeaders().set("X-Meow-Block", "ssrf");
+            sendJson(ex, 451, "{\"code\":\"ssrf_blocked\",\"msg\":\"本机安全策略拦截了这个地址\",\"ok\":false}");
             return;
         }
         String referer = q.getOrDefault("referer", "");
@@ -16663,9 +16678,10 @@ public class ApiServer {
                 }
                 String next = resolveUrl(current, loc);
                 if (!core.UrlSafety.isSafeHttpUrl(next)) {
-                    System.out.println("[proxy] blocked redirect " + current + " -> " + next);
                     core.LogBuffer.warn("proxy", "blocked redirect " + core.LogBuffer.scrub(current) + " -> " + core.LogBuffer.scrub(next));
-                    sendJson(ex, 403, "{\"code\":-1,\"msg\":\"redirect target not allowed\"}");
+                    // 451 见上面 ssrf 分支的注释：这个是"本机拦截"，不是源站拒绝
+                    ex.getResponseHeaders().set("X-Meow-Block", "redirect");
+                    sendJson(ex, 451, "{\"code\":\"ssrf_blocked\",\"msg\":\"本机安全策略拦截了跳转目标\",\"ok\":false}");
                     return;
                 }
                 current = next;
