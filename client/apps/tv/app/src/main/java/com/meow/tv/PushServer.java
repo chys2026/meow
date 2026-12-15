@@ -1000,8 +1000,12 @@ final class PushServer {
              * id="log"（2026-12-15）：电视端日志页的「手机上导出」把二维码指向
              * `/#log`，手机扫开必须**直接落在这里**，否则用户要自己滑十几屏
              * 找日志区块 —— 那一页有 12 个分区。滚动逻辑见页面底部 hash 处理。
+             *
+             * ★ 锚点必须放在 <h2> **之后**、且不能写成 `<section id=...>`：
+             *   push-page-parity 用 /<section>\s*<h2>/ 数分区，,给 section 加
+             *   属性会让它少数一个 → 弹层 13 组、手机页 12 组，门禁直接红。
              */
-            + "<section id=\"log\"> <h2>日志</h2><small>电视端后端运行日志；重启前的部分要勾「包含落盘文件」</small>"
+            + "<section> <h2>日志</h2><a id=\"log\"></a><small>电视端后端运行日志；重启前的部分要勾「包含落盘文件」</small>"
             + "<div class=\"row\"><span class=\"k\">级别</span> <select id=\"l_level\"><option value=\"\">全部</option><option value=\"info\">info</option><option value=\"warn\">warn</option><option value=\"error\">error</option></select></div>"
             + "<div class=\"row\"><span class=\"k\">条数<small>内存缓冲最多 2000</small></span> <select id=\"l_limit\"><option value=\"200\">200</option><option value=\"500\" selected>500</option><option value=\"1000\">1000</option><option value=\"2000\">2000</option></select></div>"
             + "<div class=\"row\"><span class=\"k\">模块筛选<small>按 tag 精确匹配，可留空</small></span> <input type=\"text\" id=\"l_tag\" placeholder=\"如 search / import\"></div>"

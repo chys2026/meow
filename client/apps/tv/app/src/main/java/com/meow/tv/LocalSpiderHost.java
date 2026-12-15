@@ -183,8 +183,14 @@ public final class LocalSpiderHost {
                 if (!download(jarUrl, jar, md5)) {
                     FAILED_AT.put(jarUrl, android.os.SystemClock.elapsedRealtime());
                     String why = downloadReason;
-                    lastError = (why.isEmpty() ? "源包下载失败" : "源包下载失败（" + why + "）")
-                            + "：" + jarUrl;
+                    /*
+                     * 无原因时保持「源包下载失败：<url>」连写：local-gateway-copy
+                     * 门禁按字面量找这句文案（那是给用户看的固定措辞）。
+                     * 有原因才插一段括号说明，别把固定措辞拆开。
+                     */
+                    lastError = why.isEmpty()
+                            ? "源包下载失败：" + jarUrl
+                            : "源包下载失败（" + why + "）：" + jarUrl;
                     return false;
                 }
             }
