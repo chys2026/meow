@@ -15684,13 +15684,24 @@ public class ApiServer {
         o.put("dns", dns);
 
         JSONObject play = new JSONObject();
-        play.put("viaProxy", p.optBoolean("playViaProxy", false));
+        /*
+         * 与前端同一套三态（PlayView.playNativeUrl）：policy 没写这个键 →
+         * 跟随代理开关；显式 true/false → 尊重用户。
+         *
+         * ★ 这里必须复刻前端的推导，不能直接 optBoolean(...,false)：
+         *   真机实测（2026-12-15）代理已开、前端也在中转，而 /api/net 却报
+         *   nativeViaProxy=false —— 诊断页会把用户引向"播放没走代理"的错误结论。
+         */
+        boolean viaProxy = p.has("playViaProxy")
+                ? p.optBoolean("playViaProxy", false)
+                : core.Outbound.enabled();
+        play.put("viaProxy", viaProxy);
         /*
          * 原生播放默认直连（ExoPlayer / VLCKit 自己建连）。三端一致的判据：
          * 配了代理 + 开了中转 → 一定经后端；否则一定直连。中间态不存在，
          * 前端不需要猜，也不会出现"网页能播、原生不能播"这种半生效。
          */
-        play.put("nativeViaProxy", core.Outbound.enabled() && p.optBoolean("playViaProxy", false));
+        play.put("nativeViaProxy", core.Outbound.enabled() && viaProxy);
         o.put("play", play);
 
         String egress = q.getOrDefault("egress", "");

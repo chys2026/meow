@@ -74,16 +74,29 @@ public final class GuardBreaker {
         JSONObject e = sites.optJSONObject(site);
         if (e == null) e = new JSONObject();
         int count = e.optInt("count", 0) + 1;
+        /*
+         * ★ 2026-12-15 真机教训：**第一次不封**。
+         *
+         * 装新包、侧载器重装、iOS 在请求中途挂起进程，都会留下一条没配对的
+         * call —— 与真崩溃在 trace 里长得一模一样。第一次就封会让用户装上
+         * 修好的包反而"某站打不开"（实测：咕噜 解禁后 home/category/detail
+         * 全部 200，说明根本没崩）。
+         *
+         * 连续两次（两次独立启动各留一条）才认为是真崩：偶发中断不会连着来。
+         */
+        boolean block = count >= 2;
         e.put("count", count);
         e.put("lastAction", action);
         e.put("at", System.currentTimeMillis());
-        e.put("blocked", true);
+        e.put("blocked", block);
         sites.put(site, e);
         save(store);
         LogBuffer.warn("guard", "上次进程在「" + site + " · " + action + "」中异常退出（第 "
-                + count + " 次），已自动禁用该源；恢复：POST /api/debug/guard-breaker {\"site\":\""
+                + count + " 次）" + (block ? "，已自动禁用该源" : "，暂不禁用（连续两次才禁用）")
+                + "；恢复/解禁：POST /api/debug/guard-breaker {\"site\":\""
                 + site + "\",\"clear\":true}");
-        System.err.println("[guard] crash-attributed " + site + " (x" + count + "), blocked");
+        System.err.println("[guard] crash-attributed " + site + " (x" + count
+                + (block ? "), blocked" : "), recorded only"));
         JSONObject r = new JSONObject();
         r.put("blocked", site);
         r.put("action", action);
@@ -157,7 +170,7 @@ public final class GuardBreaker {
     }
   }
 
-  /** 解除单个源的熔断（保留崩溃计数）。 */
+  /** 解除单个源的熔断，并把崩溃计数清零。 */
   public static boolean clear(String site) {
     if (site == null || site.isEmpty()) return false;
     synchronized (LOCK) {
@@ -166,9 +179,15 @@ public final class GuardBreaker {
         JSONObject sites = store.optJSONObject("sites");
         JSONObject e = sites == null ? null : sites.optJSONObject(site);
         if (e == null) return false;
+        /*
+         * 计数一起清零：用户手动解禁意味着"这次让我自己试"。
+         * 保留计数会让下一次安装/挂起的单次中断立刻又把它封上（count=2），
+         * 等于解禁形同虚设。
+         */
         e.put("blocked", false);
+        e.put("count", 0);
         save(store);
-        LogBuffer.info("guard", "已解禁源 " + site + "（历史崩溃 " + e.optInt("count", 0) + " 次）");
+        LogBuffer.info("guard", "已解禁源 " + site + "（计数已清零）");
         return true;
       } catch (Throwable t) {
         return false;
