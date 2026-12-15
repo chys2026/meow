@@ -26,7 +26,7 @@ const panel = read(join(WEB, 'src', 'components', 'common', 'RuntimeDepsPanel.vu
 
 describe('运行时口径：分区标题与命名', () => {
   it('TV 分区副标题按「谁执行什么」写，不再只写 Python 模块', () => {
-    expect(settings).toContain("'Node 运行时（弹幕）· QuickJS（.js）· Python 运行时（.py）'")
+    expect(settings).toContain("'Node 运行时（弹幕 + .js）· QuickJS（.js 兜底）· Python 运行时（.py）'")
     // 只看返回语句（注释里留着旧措辞做历史说明，不该被它误伤）
     const at = settings.indexOf('const runtimeHint')
     expect(at).toBeGreaterThan(-1)
@@ -36,7 +36,7 @@ describe('运行时口径：分区标题与命名', () => {
 
   it('Node 块有独立小标题，不会被读成分区标题', () => {
     expect(settings).toContain('>Node 运行时</span>')
-    expect(settings).toContain('弹幕服务（danmu_api）跑在它上面')
+    expect(settings).toContain('源的 Node 引擎')
   })
 
   it('插件显示名统一：引擎=运行时，业务包=组件', () => {
@@ -260,7 +260,7 @@ describe('运行时中期分层：jsRuntime / pyRuntimeAddr 分键', () => {
     // 协议抽成公共方法（js/py 同一套 POST）
     expect(api).toContain('private static String postToScriptRuntime(')
     // health 暴露地址，排障能看出是"分开配"还是"单地址"
-    expect(api).toContain('o.put("pyRuntimeAddr", pyRuntimeAddr())')
+    expect(api).toContain('o.put("pyRuntimeAddr", pyAddr)')
   })
 
   it('插件：drpy 独占 jsRuntime（force），pyrt 只写 pyRuntimeAddr', () => {
@@ -282,7 +282,7 @@ describe('运行时中期分层：jsRuntime / pyRuntimeAddr 分键', () => {
 
   it('tv-python 模块：pyrt.py 构建期从唯一真源同步，不再留 fork', () => {
     expect(pyGradle).toContain("tasks.register('syncPyrtPayload'")
-    expect(pyGradle).toContain("rootProject.file('../../../server/pyrt/pyrt.py')")
+    expect(pyGradle).toContain("rootProject.file('../../../server/pyrt')")
     expect(pyGradle).toContain("layout.buildDirectory.dir('generated/python')")
     // fork 文件不能回来
     expect(() => read(join(ROOT, 'client', 'apps', 'tv', 'runtime-python', 'src', 'main', 'python', 'pyrt.py'))).toThrow()

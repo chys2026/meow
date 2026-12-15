@@ -297,7 +297,7 @@ describe('透明 WebView 控制层', () => {
     expect(body).toContain('if (iosNativeLayer.value) {')
     expect(body).toContain('play.value = { url: libraryDirect.value } as PlayResult')
     // 换片仍然由监听 play.url 的那一处统一发 open（带这一集的 header）
-    expect(PLAY).toContain('iosNativeOpen(absoluteApi(u), play.value?.header, nativeSubUrl())')
+    expect(PLAY).toContain('iosNativeOpen(absoluteApi(nativePlayUrl(u)), play.value?.header, nativeSubUrl())')
     expect(PLAY).toContain('if (!iosNativeLayer.value || !u) return')
     // 原生侧两种 value 形态都收：纯 URL（老协议）与 {url, headers}
     expect(PLAYER).toContain('if let d = value as? [String: Any] {')
@@ -610,7 +610,7 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
     expect(PLAYER).toContain(':sub-file=')
     expect(PLAYER).toContain('private var pendingSubUrl')
     expect(PLAY).toContain('function nativeSubUrl()')
-    expect(PLAY).toContain('iosNativeOpen(absoluteApi(u), play.value?.header, nativeSubUrl())')
+    expect(PLAY).toContain('iosNativeOpen(absoluteApi(nativePlayUrl(u)), play.value?.header, nativeSubUrl())')
     expect(BRIDGE).toContain('sub: sub || ')
   })
 

@@ -12,9 +12,9 @@
 | 端内 `ApiServer`（Java）监听 9978 | ✅ 真机（静态链接 JDK9 Zero） |
 | `spider.jar`（class 形态）`URLClassLoader` 加载 | ✅ 路径已接好，需导入源包验证 |
 | dex 形态 jar | ✅ 端内 dex2jar（`core.Dex2JvmInProcess` + `vendor/dex2jar`，Zero 下较慢）；有 `spiderJvm` 时优先用它 |
-| 带 native `.so`/JNI 的 jar（Guard 加密） | ❌ iOS 加载不了 Android ELF |
+| 带 native `.so`/JNI 的 jar（Guard 加密） | ✅ 1.5.12 起：端内 Unicorn TCI 解释执行解密（仅 AArch64；纯 ARM32 壳包、guard 站点转发除外） |
 | 转码（ffmpeg） | ❌ 端上没有 ffmpeg，路由会报不可用 |
-| js / py 源（drpy 脚本） | ❌ 未接：`policy.json` 里没有 `jsRuntime`，端内 Node 只跑弹幕聚合。设计与执行清单见 [iOS 运行时](../../site/docs/dev/ios-runtime.md) |
+| js / py 源（drpy 脚本） | ✅ 端内 Node 跑 drpy 载荷 + 端内 CPython 跑 pyrt（均随包），见 [iOS 运行时](../../site/docs/dev/ios-runtime.md) |
 | App Store | ❌ 侧载（GPL OpenJDK + 动态 jar）；不打算上架 |
 
 ## 架构

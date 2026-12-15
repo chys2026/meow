@@ -27,7 +27,7 @@
 | 飞牛 fnOS | ✅ | 应用中心套件 |
 | NAS / 服务器 | ✅ | Docker 镜像 + 浏览器 |
 | macOS 桌面端 | ✅ | arm64 / x64 dmg（未签名，右键打开） |
-| iPhone / iPad | ✅ | 未签名 IPA（自签安装）；也可 Safari |
+| iPhone / iPad | ✅ | 未签名 IPA（自签安装）；端内后端，1.5.12 起支持 AArch64 加密源包；也可 Safari |
 | 电视自带系统（Tizen / webOS） | ⛔ | 不提供，见 [已知限制](/reference/limits) |
 
 ## 接下来（按主题）
@@ -42,6 +42,9 @@
 | Jellyfin 片库接入 | 📋 | [#8](https://github.com/upchr/meow/issues/8) 已回复「无强需求，暂不处理」；本地 / 远程 / 网盘目录挂载已覆盖主要场景 |
 | 端内 JVM 性能与兼容收口 | 📋 | 解释器比 JIT 慢，搜索扇出多时明显；缺真机矩阵验证，按 issue 反馈量排期 |
 | macOS universal dmg | 📋 | 可行：`lipo` 合并两份壳的 Mach-O（**合并后必须重签**，否则 arm64 拒绝启动）；插件仍按架构走 `packages-macos-<arch>.json`（jre / node / ffmpeg / pyrt 是原生二进制，不能合并），壳跑在哪台机器就拉哪份。CI 还能由 2 个 job 并为 1 个，缓解 macOS 并发池排队。签名公证未做，见 [dmg 落地方案](/dev/macos-dmg-plan) |
+
+> 已落地（1.5.12）：应用内代理与安全 DNS 四端统一配置，配了代理后原生播放一并中转（#23）；
+> iOS AArch64 加密源包端内解密；诊断中心一键排查与日志导出；反复失败的源自动跳过并记录。
 
 ## 计划怎么定
 

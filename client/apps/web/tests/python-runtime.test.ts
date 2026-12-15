@@ -68,7 +68,7 @@ describe('载荷组装', () => {
   })
 
   it('pyrt.py 随 runtime 一起打包', () => {
-    expect(prep).toContain('server/pyrt/pyrt.py')
+    expect(prep).toContain('server/pyrt/.')
     expect(prep).toContain('"$RT/pyrt.py"')
   })
 

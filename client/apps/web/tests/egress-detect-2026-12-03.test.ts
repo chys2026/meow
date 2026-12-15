@@ -164,7 +164,7 @@ describe('后端：源生命周期（刷新/检查更新/定时）', () => {
     expect(api).toContain('fetchTextAccel(base, IMPORT_TIMEOUT_MS, null)')
     expect(api).toContain('looksLikeHtml(raw)')
     expect(api).toContain('appendTvPath(base)')
-    expect(api).toContain('repoOf(urls, 0)')
+    expect(api).toContain('repoOf(urls, 0, base)')
   })
 
   it('定时检查默认关闭，只提示不自动应用', () => {

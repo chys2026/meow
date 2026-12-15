@@ -119,7 +119,7 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 | ------------- | -------------------------- | ------------------------------ | ----------------------- |
 | 苹果 CMS 直连     | ✅                          | ✅                              | ✅                       |
 | jar /dex（普通）  | ✅ Dex2Jvm → URLClassLoader | ✅ DexClassLoader               | ✅ 端内 JVM                |
-| Guard 加密源     | ✅ unidbg companion         | ✅ ART 直接吃 dex                  | ❌ 无 iOS 原生库、禁 fork/exec |
+| Guard 加密源     | ✅ unidbg companion         | ✅ ART 直接吃 dex                  | ✅ Unicorn TCI 端内解密（仅 AArch64；ARM32 壳包、guard 站点转发除外） |
 | drpy 规则 `.js` | ✅ Node worker              | ✅ QuickJS / node 载荷 drpy（装 Node 后默认 Node） | ✅ Node payload          |
 | Park 源        | ✅ drpy 内置引擎                | ✅ node 载荷 `park-server`（19332） | ✅ 同载荷                   |
 | `.py` 源       | ✅ pyrt                     | ✅ tv-python 模块（19351+）         | ✅ 内嵌 CPython            |
@@ -167,7 +167,7 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 | G5  | XBPQ 未启用 / 未实测                     | jar 有 `csp_XBPQ`，配置 0 启用                | 规则源生态少一块                            | **暂缓**（遇到启用 XBPQ 的配置再实测） |
 | G6  | HGhubX v1 源包                       | 本文                                      | 新协议，生态私源为主                          | ✅ 已实现，见 §十（2026-12-11）            |
 | G7  | GM userscript（WebView + jQuery）    | 无驱动层                                    | 少数源不可用                              | P4：暂不做                            |
-| G8  | iOS Guard                          | 平台限制                                    | iOS 上加密源不可用                         | 不做，明确报不支持                         |
+| G8  | iOS Guard                          | 已实现（1.5.12，Unicorn TCI 解释执行）       | 仅 AArch64 访客；纯 ARM32 壳包、guard 站点转发 companion 仍不可用 | 剩余边界随真实壳包补 |
 | G9  | TV x86\_64 无 QuickJS wrapper       | 只编了 arm64/armv7                         | 未装 Node 时 x86 模拟器 `.js` 不可用；装 Node 后走 drpy（同一份载荷，含 x86_64） | 已由 Node 通道兜住；QuickJS wrapper 不补 |
 | G10 | 按源媒体处理（封面 AES-CBC、HLS PNG chunk）   | 只有通用图片代理                                | 个别源封面 / 播放列表解不开                     | 随源补                               |
 | G11 | 账号 / 评论 / 榜单 / 图文类方法               | 前端无对应入口                                 | 即使宿主支持也用不上                          | 不做                                |

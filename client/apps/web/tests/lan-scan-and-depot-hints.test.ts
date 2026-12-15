@@ -319,7 +319,8 @@ describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () 
 
   it('加密源包在无解密能力的端上直说「本端不支持」，不再劝用户重导', () => {
     expect(jars).toContain('public static boolean guardSupported()')
-    expect(jars).toContain('return !Transcode.isIos();')
+    expect(jars).toContain('if (Transcode.isIos()) {')
+    expect(jars).toContain('core.GuardLocal.available()')
     expect(jars).toContain('"本端不支持加密源包"')
     expect(server).toContain('if (core.Jars.guardSupported()) caps.put("guard");')
   })

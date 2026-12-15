@@ -661,6 +661,34 @@ id 由我们自己的 `/list` 或 `/search` 生成，不依赖上游临时地址
 | 本地 | POST/GET | `/api/cache/batch`、`/api/cache/status`、`/api/cache/tasks`、`/api/cache/resume`、`/api/cache/control`、`/api/cache/grouped`、`/api/cache/poster` |
 | 本地 | GET/POST | `/api/cache/export`、`/api/cache/export-to` |
 
+### 附录 B 诊断 / 运维 / 内部端点
+
+下表是上表未展开的内部与诊断端点；形状以代码为准，调用方只按下面的用途对接。
+
+| 域 | 方法 | 路径 | 用途 |
+|---|---|---|---|
+| 心跳 | GET | `/api/_hb` | 前端心跳探测，回纯文本 `ok` |
+| 上报 | POST | `/api/_clientlog` | 前端客户端日志回传；120 次/分钟限流，超限 429 |
+| 链路 | GET / POST | `/api/trace`、`/api/trace/ingest` | 最近调用链路读取 / 前端链路上报 |
+| 指标 | GET | `/api/metrics` | 阶段指标（耗时 / 线程池 / 缓存） |
+| 诊断包 | GET | `/api/diagnostics/bundle`、`/api/diagnostics/client` | 诊断 zip 打包 / 前端诊断信息 |
+| 出站体检 | GET | `/api/egress`、`/api/egress/audit`、`/api/egress/scan`、`/api/egress/observe` | 真实出站探测 / 审计 / 扫描 / 出站观测上报（`observe` 为 POST） |
+| 网络 | GET | `/api/net`、`/api/net/lan`、`/api/net/scan` | 后端网络形态（后端 / 代理 / DNS / 播放中转）/ 局域网段 / 服务端代扫 |
+| 运行时 | GET | `/api/runtime/status?probe=1` | Node / Python 运行时状态；`probe=1` 跳过 15 秒探活缓存重探，不动熔断计数 |
+| 配置 | GET / DELETE | `/api/config/history`（`DELETE ?url=`） | 导入历史；DELETE 只删一条历史，不碰当前配置与备份 |
+| 配置 | POST | `/api/config/site/remove` | 从站点表移除单个站点 |
+| 配置 | GET / POST | `/api/config/packs`、`/api/config/packs/remove` | 源包清单 / 移除源包 |
+| 配置 | GET | `/api/config/export?pack=` | 导出指定包配置；包不存在 404 |
+| 源 | POST / GET | `/api/source/refresh`、`/api/source/check-update` | 刷新源 / 检查源更新 |
+| 搜索 | POST | `/api/search/cancel` | 取消异步搜索任务，body `{taskId}` |
+| 豆瓣 | GET | `/api/douban/credits` | 豆瓣 Credits 接口 |
+| 网盘 | GET / POST | `/api/pan/status`、`/api/pan/qrcode`、`/api/pan/qrcode/poll`、`/api/pan/cookie` | 网盘登录态 / 扫码创建 / 扫码轮询 / cookie 写入 |
+| 调试 | GET | `/api/debug/jvm-log`、`/api/debug/trace`、`/api/debug/guard-breaker`、`/api/_debug/lan` | JVM 日志 / 搜索面包屑 / 熔断状态与操作 / 局域网调试 |
+| 状态 | POST | `/api/state/player-events` | 播放事件上报 |
+| 选线 | GET / POST | `/api/line/probe` | 线路测速（测速选线） |
+| 投屏 | GET | `/api/cast/transfer`、`/api/cast/desc` | 投屏传输状态 / 接收端描述 |
+| 代理 | POST | `/api/proxy/prefetch` | 分片代理预取 |
+
 **兜底：** `/api/search/task/*`、`/api/library/*`、`/api/cache/*`、`/api/state/*`、
 `/api/health/*` 未知子路径 → 404；`/api/proxy/*` 未知 → 501 `proxy not implemented`；
 其余 `/api/*` 按 `{site}/{action}` 分派，段数不足 → 404。

@@ -124,6 +124,7 @@ macOS `MeowTV_05_macos_<arch>_*.dmg`、`MeowTV_04_win_*.zip` / `MeowTV_05_macos_
 ## 会重复踩的坑
 
 - **draft 忘 Publish**：资产对 API 不可见，客户端永远“已是最新”。
+- **Publish 必须显式 `--latest`**：裸 API PATCH 只翻 `draft=false` 不带 `make_latest` 时，GitHub 会保留旧 Latest（2026-12-15 1.5.12 踩过：徽章仍挂 1.5.11，`/releases/latest` 与 `releases/latest/download/...` 全指旧版）。发完必须复核：`gh api repos/<o>/<r>/releases/latest --jq .tag_name` 应等于目标版本。
 - **`actions/cache` 按 ref 隔离**：新 tag 首次跑是冷启动，慢属正常；
   插件缓存 key 含 `client/package.json` 版本号 → **每版必 miss**。
 - **同版本重打包守卫**：同 tag 重跑会因 `size 校验失败` 被挡；用新版本号或

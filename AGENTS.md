@@ -682,6 +682,25 @@ pwsh -NoProfile -File server/host/dev-clean.ps1 -Apply -IncludeUnregistered
 - 构建侧遗留（Gradle daemon / buildx builder）见 `deploy/README.md` 的清理段；
   Gradle 用 `gradlew --stop` 收尾。
 
+### 5.5 iOS 测试包（真机侧载）
+
+按 §5.0，CI 也要维护者开口才跑。流程固定：
+
+```bash
+git push --no-verify origin <分支>:ci/<主题>-<n>      # --no-verify 绕过只放行 main/tag 的 pre-push
+gh workflow run _ios.yml --ref ci/<主题>-<n> -f publish_test=true
+gh run watch <run-id> --exit-status --interval 15
+gh release view ipa-test --json assets --jq '.assets[] | "\(.name) \(.size) \(.updatedAt)"'
+git push --no-verify origin --delete ci/<主题>-<n>    # 出包后立刻删
+```
+
+- **同一个 ref 连跑会被 `concurrency: ios-ipa-${{ github.ref }}` + `cancel-in-progress: true` 取消** —— 每轮换新分支名（`ci/ipa-x-1`、`-2`…），否则前一个 run 直接 cancelled。
+- `_ios.yml` **没有 `push:` 触发**，只能 `gh workflow run --ref`。
+- `publish_test=true` 只覆盖 `ipa-test` Release 的 `.ipa` + `.json`，不建正式 Release、不写索引；**不是发版**。
+- 汇报给用户四件套：**版本 + 大小 + sha256 + 直链**。sha256 在 `Meow-unsigned-test.json` 里：`gh release download ipa-test -p '*.json' -O - | jq -r .sha256`。
+- 包版本号不随提交自动变，**靠 sha256 区分是哪一版**。
+- `gh run watch` 偶在 post-actions 阶段仍显示 `in_progress`，以 `gh run view --json status,conclusion` 为准；单次约 3~5 分钟。
+
 ---
 
 ## 六、这个用户要什么
