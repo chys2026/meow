@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
@@ -70,7 +71,7 @@ SYSTEM_RULES = """你是 MeowBot，猫窝 Meow 群里的常驻技术伙伴和答
 AGENT_RULES = """你是一个能独立思考和行动的 Agent，工具是你的手脚，不是流程脚本。工作方式：
 1. 先理解用户真正的问题，结合会话档案、最近对话、图片和用户已说过的信息；资料足够就直接自然回答；不够或没把握就主动调用工具，不要凭记忆猜。
 2. 系统给的预检索文档、预先匹配的手册卡片和预检结果只是起点/速查参考，不是限制，也不要求照抄。你可以用不同关键词 search_docs 多查几次；需要细节用 read_doc（支持 section/start/lines）；人工 FAQ 用 search_faq；不确定读哪篇用 outline_docs；已知问题/版本回归/FAQ 沉淀用 search_known_issues；固定入口和版本用 get_version_info。
-3. 用户贴了日志、报错或诊断文字时，可以用 parse_diagnostics 把版本号、端口、错误码和关键报错行先结构化，再决定查哪些文档。用户贴源地址、问某源为什么不能用时，用 inspect_source 检查配置和 jar；排障确实缺少平台、版本、报错原文、源地址等关键信息时，用 ask_user 只追问最关键的 1 个问题（本轮结束等待补充），不要一边追问一边瞎猜，也不要重复问用户已经说过的信息。注意：系统已经提供高频手册直答/固定事实且足以回答时，不要为了补设备/平台先追问，直接把卡片里的分场景步骤自然说清楚即可。
+3. 用户贴了日志、报错或诊断文字时，可以用 parse_diagnostics 把版本号、端口、错误码和关键报错行先结构化，再决定查哪些文档。用户直接发来图片/截图时，你本身就能看图：先看清图里的界面、弹窗、按钮和报错原文再回答，不要先让用户复述图片内容，也不要假装看不到；只有图里确实模糊到无法辨认时才追问。用户贴源地址、问某源为什么不能用时，用 inspect_source 检查配置和 jar；排障确实缺少平台、版本、报错原文、源地址等关键信息时，用 ask_user 只追问最关键的 1 个问题（本轮结束等待补充），不要一边追问一边瞎猜，也不要重复问用户已经说过的信息。注意：系统已经提供高频手册直答/固定事实且足以回答时，不要为了补设备/平台先追问，直接把卡片里的分场景步骤自然说清楚即可；手册里的结论、步骤、文件名、端口和链接必须保留，不能擅自改写或漏掉。
 4. 本轮了解到的用户关键信息（平台、版本、症状、已尝试步骤、待解决点）用 update_case 记到长期档案；如果用户换了新问题，就更新主题和症状，保留仍有效的平台/版本；不要写无关隐私。
 5. 文档确实没写实现细节时，如果提供了 search_code/read_code，可以查代码实现，再把结论转成用户能操作的步骤，不要贴大段源码。用户要反馈 bug、或确认文档没覆盖且需要维护者处理时，用 draft_issue 生成 issue 草稿链接。
 6. 回答前自己核对一遍：结论是否真的被资料或工具结果支撑，端口/路径/命令/版本号/URL 是否和资料一致；不确定就说明不确定或再查，不要把猜测写成事实。直接输出给群友看的最终答案，不要描述工具调用过程和内部思考。
@@ -392,3 +393,68 @@ def ask(
     if content.startswith("```") and content.endswith("```"):
         content = content.strip("`").strip()
     return content or None
+
+
+JUDGE_PROMPT = """你是严格的回答质检员。根据问题、给定资料和机器人回答，判断回答是否可靠。
+只输出一行 JSON，不要 Markdown、不要解释：
+{"ok": true/false, "issues": ["问题标签"], "reason": "不超过60字原因"}
+问题标签只能从这些里选：事实错误、答非所问、遗漏关键步骤、编造链接/路径、过度犹豫、语气不当、其他。
+规则：
+- 以给定资料为准，资料没有覆盖的内容只能作为建议/猜测，不能写成确定事实；
+- 知识型/简单操作题要检查关键步骤和链接是否与资料一致；
+- 闲聊、致歉、追问补充信息且合理时 ok=true；
+- 没有给资料且回答只是常识/礼貌说明时，不要苛求，ok=true。"""
+
+
+def judge_answer(
+    config,
+    question: str,
+    answer: str,
+    evidence: str = "",
+    settings=None,
+    *,
+    model: str | None = None,
+) -> dict | None:
+    """抽样语义复核：用模型判断一条回答是否事实正确/是否答非所问。
+
+    失败返回 None，不阻塞主回答流程；结果由调用方写入 MetricsStore。
+    """
+    if not deployments(config, settings):
+        return None
+    user = (
+        f"【用户问题】\n{str(question or '')[:600]}\n\n"
+        f"【给定资料】\n{str(evidence or '（无）')[:3500]}\n\n"
+        f"【机器人回答】\n{str(answer or '')[:3500]}"
+    )
+    msg = chat(
+        config,
+        [
+            {"role": "system", "content": JUDGE_PROMPT},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=220,
+        settings=settings,
+        model=model,
+        timeout=25,
+        retry=False,
+    )
+    raw = ((msg or {}).get("content") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`").strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or "ok" not in data:
+        return None
+    issues = data.get("issues") or []
+    if isinstance(issues, str):
+        issues = [issues]
+    return {
+        "ok": bool(data.get("ok")),
+        "issues": [str(x)[:40] for x in issues[:6]],
+        "reason": str(data.get("reason") or "")[:200],
+    }

@@ -24,6 +24,7 @@ from . import humanize
 from .alerts import AlertService
 from . import operations
 from .analytics import MetricsStore, build_dashboard
+from .audit import AuditLog
 from .memory import GroupMemoryStore
 from .announce import AnnouncementService, AnnouncementStore
 from .autoanswer import AutoAnswerer, AutoDecisionStore
@@ -421,6 +422,19 @@ class MeowClient(botpy.Client):
                         "定期维护：merged=%s pruned=%s drafts=%s",
                         result["merged"], result["pruned"], result["drafts"],
                     )
+                if bool(self.settings.value("semantic_review_auto")) and self.metrics is not None:
+                    try:
+                        review = await asyncio.to_thread(
+                            operations.run_semantic_reviews, self.status, 3
+                        )
+                        if review.get("reviewed") or review.get("failed"):
+                            log.info(
+                                "语义复核：reviewed=%s ok=%s bad=%s failed=%s",
+                                review.get("reviewed"), review.get("ok"),
+                                review.get("bad"), review.get("failed"),
+                            )
+                    except Exception:
+                        log.debug("语义复核失败", exc_info=True)
             except Exception:
                 log.exception("定期维护失败")
             await asyncio.sleep(3600)
@@ -765,6 +779,9 @@ class MeowClient(botpy.Client):
     ):
         """模型/工具慢时先回一句“稍等”，完成后从下一个 msg_seq 补最终答案。"""
         loop = asyncio.get_running_loop()
+        task_start = getattr(self.status, "task_start", None) if self.status is not None else None
+        task_end = getattr(self.status, "task_end", None) if self.status is not None else None
+        task_id = task_start("answer", group_id, question) if callable(task_start) else 0
         fut = loop.run_in_executor(
             None, self.engine.answer, group_id, member_id, question, images
         )
@@ -778,22 +795,31 @@ class MeowClient(botpy.Client):
         except (TypeError, ValueError):
             ack_delay = 8.0
         acked = False
-        if ack_enabled and ack_delay > 0 and message.id:
-            try:
-                answer = await asyncio.wait_for(asyncio.shield(fut), timeout=ack_delay)
-                return answer, 1
-            except asyncio.TimeoutError:
+        try:
+            if ack_enabled and ack_delay > 0 and message.id:
                 try:
-                    await self._send(
-                        message,
-                        humanize.ack_text(),
-                        prefer_image=False,
-                        allow_outbox=False,
-                    )
-                    acked = True
-                except Exception:
-                    log.debug("长任务回执发送失败", exc_info=True)
-        answer = await fut
+                    answer = await asyncio.wait_for(asyncio.shield(fut), timeout=ack_delay)
+                    if task_id and callable(task_end):
+                        task_end(task_id, "done", getattr(answer, "meta", {}).get("status", ""))
+                    return answer, 1
+                except asyncio.TimeoutError:
+                    try:
+                        await self._send(
+                            message,
+                            humanize.ack_text(),
+                            prefer_image=False,
+                            allow_outbox=False,
+                        )
+                        acked = True
+                    except Exception:
+                        log.debug("长任务回执发送失败", exc_info=True)
+            answer = await fut
+            if task_id and callable(task_end):
+                task_end(task_id, "done", getattr(answer, "meta", {}).get("status", ""))
+        except Exception as exc:
+            if task_id and callable(task_end):
+                task_end(task_id, "failed", str(exc))
+            raise
         return answer, (2 if acked else 1)
 
     async def _admin_command(self, group_id: str, member_id: str, text: str) -> str:
@@ -1930,6 +1956,7 @@ def main():
     status.metrics = metrics
     status.case_memory = case_memory
     status.outbox = outbox
+    status.audit = AuditLog(config.state_dir / "audit.sqlite3")
     auto = AutoAnswerer(
         config,
         settings,

@@ -75,6 +75,11 @@ def heuristic_reflect(question: str, answer: str, meta: dict | None = None) -> d
         issues.append("invalid_citation")
     if unverified:
         issues.append("unverified_citation")
+    guard = str(meta.get("faq_guard") or "")
+    if guard == "fallback":
+        issues.append("faq_guard_fallback")
+    if meta.get("multimodal"):
+        issues.append("image_answer")
     if evidence or (has_ref and not unverified):
         citation_state = "verified"
     elif unverified or invalid:
@@ -145,7 +150,34 @@ class MetricsStore:
             CREATE INDEX IF NOT EXISTS idx_faq_draft_status ON faq_drafts(status, updated_ts DESC);
             """
         )
+        self._migrate()
         self._db.commit()
+
+    def _migrate(self) -> None:
+        """旧库轻量迁移：保留历史自评，补齐回答原文/语义复核/FAQ 样例与依据列。"""
+        try:
+            eval_cols = {row[1] for row in self._db.execute("PRAGMA table_info(evals)")}
+            for col, ddl in (
+                ("reply_text", "ALTER TABLE evals ADD COLUMN reply_text TEXT NOT NULL DEFAULT ''"),
+                ("faq_guard", "ALTER TABLE evals ADD COLUMN faq_guard TEXT NOT NULL DEFAULT ''"),
+                ("judge_status", "ALTER TABLE evals ADD COLUMN judge_status TEXT NOT NULL DEFAULT 'pending'"),
+                ("judge_ok", "ALTER TABLE evals ADD COLUMN judge_ok INTEGER"),
+                ("judge_issue", "ALTER TABLE evals ADD COLUMN judge_issue TEXT NOT NULL DEFAULT ''"),
+                ("judge_reason", "ALTER TABLE evals ADD COLUMN judge_reason TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in eval_cols:
+                    self._db.execute(ddl)
+            draft_cols = {row[1] for row in self._db.execute("PRAGMA table_info(faq_drafts)")}
+            if "samples" not in draft_cols:
+                self._db.execute(
+                    "ALTER TABLE faq_drafts ADD COLUMN samples TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "evidence" not in draft_cols:
+                self._db.execute(
+                    "ALTER TABLE faq_drafts ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'"
+                )
+        except sqlite3.Error as exc:
+            log.debug("analytics migrate 失败：%s", exc)
 
     # -- 自评记录 -----------------------------------------------------------
 
@@ -166,8 +198,9 @@ class MetricsStore:
             with self._lock:
                 self._db.execute(
                     "INSERT INTO evals(ts,group_openid,user_openid,question,status,degraded,passed,"
-                    "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
+                    "reply_text,faq_guard,judge_status)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         time.time(), group or "", user or "", (question or "")[:500],
                         str(meta.get("status") or ""),
@@ -180,6 +213,9 @@ class MetricsStore:
                         len(answer or ""),
                         reply_id or "",
                         source or str(meta.get("tools") or "")[:120],
+                        (answer or "")[:4000],
+                        str(meta.get("faq_guard") or "")[:20],
+                        "pending",
                     ),
                 )
                 self._db.commit()
@@ -187,30 +223,100 @@ class MetricsStore:
             log.debug("eval record 失败：%s", exc)
         return result
 
-    def recent_evals(self, limit: int = 50, *, failed_only: bool = False) -> list[dict]:
+    @staticmethod
+    def _eval_row(r) -> dict:
+        return {
+            "id": int(r[0]), "ts": float(r[1]), "group": r[2], "user": r[3],
+            "question": r[4], "status": r[5], "degraded": bool(r[6]),
+            "passed": bool(r[7]), "citation_ok": bool(r[8]),
+            "citation_state": r[9], "issues": json.loads(r[10] or "[]"),
+            "total_ms": int(r[11]), "reply_len": int(r[12]),
+            "reply_id": r[13], "source": r[14], "answer": r[15] or "",
+            "faq_guard": r[16] or "", "judge_status": r[17] or "",
+            "judge_ok": None if r[18] is None else bool(r[18]),
+            "judge_issue": r[19] or "", "judge_reason": r[20] or "",
+        }
+
+    def recent_evals(
+        self, limit: int = 50, *, failed_only: bool = False,
+        group: str = "", days: int = 0,
+    ) -> list[dict]:
         sql = (
             "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,citation_ok,"
-            "citation_state,issues,total_ms,reply_len,reply_id,source FROM evals"
+            "citation_state,issues,total_ms,reply_len,reply_id,source,reply_text,faq_guard,"
+            "judge_status,judge_ok,judge_issue,judge_reason FROM evals"
         )
+        clauses, args = [], []
         if failed_only:
-            sql += " WHERE passed=0"
+            clauses.append("passed=0")
+        if group:
+            clauses.append("group_openid=?")
+            args.append(group)
+        if days and int(days) > 0:
+            clauses.append("ts>=?")
+            args.append(time.time() - int(days) * 86400)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY ts DESC LIMIT ?"
+        args.append(max(1, min(500, limit)))
         try:
             with self._lock:
-                rows = self._db.execute(sql, (max(1, min(500, limit)),)).fetchall()
+                rows = self._db.execute(sql, args).fetchall()
         except sqlite3.Error:
             return []
-        return [
-            {
-                "id": int(r[0]), "ts": float(r[1]), "group": r[2], "user": r[3],
-                "question": r[4], "status": r[5], "degraded": bool(r[6]),
-                "passed": bool(r[7]), "citation_ok": bool(r[8]),
-                "citation_state": r[9], "issues": json.loads(r[10] or "[]"),
-                "total_ms": int(r[11]), "reply_len": int(r[12]),
-                "reply_id": r[13], "source": r[14],
-            }
-            for r in rows
-        ]
+        return [self._eval_row(r) for r in rows]
+
+    def get_eval(self, eval_id: int) -> dict | None:
+        try:
+            with self._lock:
+                r = self._db.execute(
+                    "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,"
+                    "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
+                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason"
+                    " FROM evals WHERE id=?",
+                    (int(eval_id),),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        return self._eval_row(r) if r else None
+
+    def pending_judges(self, limit: int = 3) -> list[dict]:
+        """等待语义复核的近期回答（最新优先；只抽模型/直答类，不判空问题）。"""
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,"
+                    "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
+                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason"
+                    " FROM evals WHERE judge_status='pending' AND status NOT IN ('empty','blocked')"
+                    " AND ts>=? ORDER BY ts ASC LIMIT ?",
+                    (time.time() - 86400, max(1, min(50, limit))),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        return [self._eval_row(r) for r in rows]
+
+    def record_judge(
+        self, eval_id: int, ok: bool | None, issues: list[str] | None = None,
+        reason: str = "", status: str = "done",
+    ) -> bool:
+        try:
+            with self._lock:
+                cur = self._db.execute(
+                    "UPDATE evals SET judge_status=?, judge_ok=?, judge_issue=?, judge_reason=?"
+                    " WHERE id=?",
+                    (
+                        status,
+                        None if ok is None else (1 if ok else 0),
+                        json.dumps(list(issues or []), ensure_ascii=False)[:600],
+                        str(reason or "")[:300],
+                        int(eval_id),
+                    ),
+                )
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
 
     def dashboard(self, days: int = 7, group: str = "") -> dict:
         since = time.time() - max(1, int(days)) * 86400
@@ -222,7 +328,8 @@ class MetricsStore:
         try:
             with self._lock:
                 rows = self._db.execute(
-                    "SELECT ts,status,degraded,passed,citation_ok,citation_state,total_ms,issues FROM evals"
+                    "SELECT ts,status,degraded,passed,citation_ok,citation_state,total_ms,issues,"
+                    "judge_status,judge_ok FROM evals"
                     + where + " ORDER BY ts",
                     args,
                 ).fetchall()
@@ -232,15 +339,24 @@ class MetricsStore:
         if not total:
             return {
                 "days": days, "total": 0, "model_rate": None, "degrade_rate": None,
-                "selfcheck_pass_rate": None, "citation_accuracy": None, "hedge_rate": None,
+                "selfcheck_pass_rate": None, "rule_pass_rate": None,
+                "judge_total": 0, "judge_rate": None, "judge_pass_rate": None,
+                "judge_issue_rate": None, "citation_accuracy": None, "hedge_rate": None,
                 "avg_ms": 0, "p95_ms": 0, "statuses": {}, "issues": {}, "daily": [],
             }
         statuses: dict[str, int] = {}
         issues_count: dict[str, int] = {}
         daily: dict[str, dict] = {}
         degraded = passed = cited = hes = 0
+        judged = judged_ok = judged_fail = 0
         latencies: list[int] = []
-        for ts, status, deg, ok, cok, cstate, total_ms, issues_raw in rows:
+        for ts, status, deg, ok, cok, cstate, total_ms, issues_raw, jstatus, jok in rows:
+            if jstatus == "done" and jok is not None:
+                judged += 1
+                if jok:
+                    judged_ok += 1
+                else:
+                    judged_fail += 1
             statuses[status or "-"] = statuses.get(status or "-", 0) + 1
             degraded += int(deg or 0)
             passed += int(ok or 0)
@@ -262,12 +378,18 @@ class MetricsStore:
         latencies.sort()
         p95 = latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))] if latencies else 0
         model_count = sum(statuses.get(s, 0) for s in _MODEL_STATUSES)
+        pass_rate = round(passed / total, 3)
         return {
             "days": days,
             "total": total,
             "model_rate": round(model_count / total, 3),
             "degrade_rate": round(degraded / total, 3),
-            "selfcheck_pass_rate": round(passed / total, 3),
+            "selfcheck_pass_rate": pass_rate,
+            "rule_pass_rate": pass_rate,
+            "judge_total": judged,
+            "judge_rate": round(judged / total, 3),
+            "judge_pass_rate": round(judged_ok / judged, 3) if judged else None,
+            "judge_issue_rate": round(judged_fail / judged, 3) if judged else None,
             "citation_accuracy": round(cited / total, 3),
             "hedge_rate": round(hes / total, 3),
             "avg_ms": int(sum(latencies) / total),
@@ -281,13 +403,16 @@ class MetricsStore:
 
     def add_faq_draft(
         self, question: str, answer: str = "", *, source: str = "miss",
-        cluster_count: int = 1, note: str = "",
+        cluster_count: int = 1, note: str = "", samples: list[str] | None = None,
+        evidence: list[dict] | None = None,
     ) -> dict | None:
         question = (question or "").strip()[:300]
         if not question:
             return None
         norm = _norm(question)
         now = time.time()
+        samples_json = json.dumps(list(samples or [])[:12], ensure_ascii=False)
+        evidence_json = json.dumps(list(evidence or [])[:8], ensure_ascii=False)
         try:
             with self._lock:
                 row = self._db.execute(
@@ -297,20 +422,29 @@ class MetricsStore:
                 ).fetchone()
                 if row:
                     draft_id = int(row[0])
-                    if answer.strip() and not row[2].strip():
+                    if row[3] == "deleted" or answer.strip() and not row[2].strip():
                         self._db.execute(
-                            "UPDATE faq_drafts SET answer=?, updated_ts=? WHERE id=?",
-                            (answer.strip()[:4000], now, draft_id),
+                            "UPDATE faq_drafts SET answer=?, status=CASE WHEN status='deleted' THEN 'draft' ELSE status END,"
+                            " samples=?, evidence=?, updated_ts=? WHERE id=?",
+                            (
+                                (answer.strip()[:4000] or row[2]),
+                                samples_json or "[]", evidence_json or "[]", now, draft_id,
+                            ),
+                        )
+                    else:
+                        self._db.execute(
+                            "UPDATE faq_drafts SET samples=?, evidence=?, updated_ts=? WHERE id=?",
+                            (samples_json or "[]", evidence_json or "[]", now, draft_id),
                         )
                     self._db.commit()
                 else:
                     cur = self._db.execute(
                         "INSERT INTO faq_drafts(question,answer,norm,status,source,cluster_count,"
-                        "note,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?)",
+                        "note,created_ts,updated_ts,samples,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             question, (answer or "").strip()[:4000], norm,
                             "draft", source[:40], max(1, int(cluster_count)),
-                            note[:300], now, now,
+                            note[:300], now, now, samples_json, evidence_json,
                         ),
                     )
                     draft_id = int(cur.lastrowid or 0)
@@ -320,33 +454,38 @@ class MetricsStore:
             log.warning("FAQ 草稿写入失败：%s", exc)
             return None
 
-    def get_faq_draft(self, draft_id: int) -> dict | None:
-        try:
-            with self._lock:
-                r = self._db.execute(
-                    "SELECT id,question,answer,status,source,cluster_count,note,created_ts,updated_ts"
-                    " FROM faq_drafts WHERE id=?",
-                    (int(draft_id),),
-                ).fetchone()
-        except sqlite3.Error:
-            return None
-        if not r:
-            return None
+    @staticmethod
+    def _draft_row(r) -> dict:
         return {
             "id": int(r[0]), "question": r[1], "answer": r[2], "status": r[3],
             "source": r[4], "cluster_count": int(r[5]), "note": r[6],
             "created_ts": float(r[7]), "updated_ts": float(r[8]),
+            "samples": json.loads(r[9] or "[]"), "evidence": json.loads(r[10] or "[]"),
         }
+
+    def get_faq_draft(self, draft_id: int) -> dict | None:
+        try:
+            with self._lock:
+                r = self._db.execute(
+                    "SELECT id,question,answer,status,source,cluster_count,note,created_ts,"
+                    "updated_ts,samples,evidence FROM faq_drafts WHERE id=?",
+                    (int(draft_id),),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        return self._draft_row(r) if r else None
 
     def list_faq_drafts(self, status: str = "", limit: int = 100) -> list[dict]:
         sql = (
-            "SELECT id,question,answer,status,source,cluster_count,note,created_ts,updated_ts"
-            " FROM faq_drafts"
+            "SELECT id,question,answer,status,source,cluster_count,note,created_ts,"
+            "updated_ts,samples,evidence FROM faq_drafts"
         )
         args: list = []
         if status:
             sql += " WHERE status=?"
             args.append(status)
+        else:
+            sql += " WHERE status != 'deleted'"
         sql += " ORDER BY updated_ts DESC LIMIT ?"
         args.append(max(1, min(500, limit)))
         try:
@@ -354,18 +493,12 @@ class MetricsStore:
                 rows = self._db.execute(sql, args).fetchall()
         except sqlite3.Error:
             return []
-        return [
-            {
-                "id": int(r[0]), "question": r[1], "answer": r[2], "status": r[3],
-                "source": r[4], "cluster_count": int(r[5]), "note": r[6],
-                "created_ts": float(r[7]), "updated_ts": float(r[8]),
-            }
-            for r in rows
-        ]
+        return [self._draft_row(r) for r in rows]
 
     def update_faq_draft(
         self, draft_id: int, *, question: str | None = None, answer: str | None = None,
         status: str | None = None, note: str | None = None,
+        samples: list[str] | None = None, evidence: list[dict] | None = None,
     ) -> bool:
         sets, args = [], []
         now = time.time()
@@ -379,13 +512,19 @@ class MetricsStore:
             sets.append("answer=?")
             args.append(answer.strip()[:4000])
         if status is not None:
-            if status not in ("draft", "approved", "rejected"):
+            if status not in ("draft", "approved", "rejected", "deleted", "draft"):
                 return False
             sets.append("status=?")
             args.append(status)
         if note is not None:
             sets.append("note=?")
             args.append(note[:300])
+        if samples is not None:
+            sets.append("samples=?")
+            args.append(json.dumps(list(samples)[:12], ensure_ascii=False))
+        if evidence is not None:
+            sets.append("evidence=?")
+            args.append(json.dumps(list(evidence)[:8], ensure_ascii=False))
         if not sets:
             return False
         sets.append("updated_ts=?")
@@ -402,13 +541,8 @@ class MetricsStore:
             return False
 
     def delete_faq_draft(self, draft_id: int) -> bool:
-        try:
-            with self._lock:
-                cur = self._db.execute("DELETE FROM faq_drafts WHERE id=?", (int(draft_id),))
-                self._db.commit()
-                return bool(cur.rowcount)
-        except sqlite3.Error:
-            return False
+        """软删除，保留审计与恢复入口（恢复时把 status 改回 draft 即可）。"""
+        return self.update_faq_draft(draft_id, status="deleted")
 
     # -- 聚类生成草稿 -------------------------------------------------------
 
@@ -451,6 +585,7 @@ class MetricsStore:
                 source=cluster["source"],
                 cluster_count=cluster["count"],
                 note="自动聚类生成，请补充答案并核对文档后通过",
+                samples=cluster.get("samples") or [],
             )
             if draft:
                 created.append(draft)
@@ -515,7 +650,7 @@ def build_dashboard(metrics: MetricsStore, feedback=None, interactions=None, *, 
     data = metrics.dashboard(days=days, group=group)
     if feedback is not None:
         try:
-            stats = feedback.stats()
+            stats = feedback.stats(group=group, days=days)
             data["feedback"] = stats
         except Exception:
             pass

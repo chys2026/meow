@@ -171,6 +171,82 @@ class OutboxStore:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def recent(self, limit: int = 50, *, only_pending: bool = False) -> list[dict]:
+        sql = (
+            "SELECT id,created_ts,group_openid,member_openid,msg_id,question,status,"
+            "attempts,next_retry_ts,last_error,delivered_ts,delivery,text"
+            " FROM outbox"
+        )
+        if only_pending:
+            sql += " WHERE delivered_ts=0"
+        sql += " ORDER BY created_ts DESC LIMIT ?"
+        try:
+            with self._lock:
+                rows = self._db.execute(sql, (max(1, min(200, int(limit))),)).fetchall()
+        except sqlite3.Error:
+            return []
+        return [
+            {
+                "id": int(r[0]), "created_ts": float(r[1]), "group": r[2],
+                "member": r[3] or "", "msg_id": r[4], "question": r[5] or "",
+                "status": r[6] or "", "attempts": int(r[7] or 0),
+                "next_retry_ts": float(r[8] or 0), "last_error": r[9] or "",
+                "delivered_ts": float(r[10] or 0), "delivery": r[11] or "",
+                "text": r[12] or "",
+            }
+            for r in rows
+        ]
+
+    def stats(self, now: float | None = None) -> dict:
+        ts = time.time() if now is None else float(now)
+        try:
+            with self._lock:
+                pending = self._db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE delivered_ts=0 AND created_ts>=? AND attempts<?",
+                    (ts - self.ttl, self.max_attempts),
+                ).fetchone()[0]
+                dead = self._db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE delivered_ts=0 AND (attempts>=? OR created_ts<?)",
+                    (self.max_attempts, ts - self.ttl),
+                ).fetchone()[0]
+                delivered = self._db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE delivered_ts>0"
+                ).fetchone()[0]
+        except sqlite3.Error:
+            return {"pending": 0, "dead": 0, "delivered": 0}
+        return {"pending": int(pending), "dead": int(dead), "delivered": int(delivered)}
+
+    def retry(self, row_id: int | None = None) -> int:
+        """立即重试：把指定行或全部待补发行的 attempts/next_retry_ts 重置。"""
+        now = time.time()
+        try:
+            with self._lock:
+                if row_id is None:
+                    cur = self._db.execute(
+                        "UPDATE outbox SET attempts=0, next_retry_ts=? WHERE delivered_ts=0",
+                        (now,),
+                    )
+                else:
+                    cur = self._db.execute(
+                        "UPDATE outbox SET attempts=0, next_retry_ts=? WHERE id=? AND delivered_ts=0",
+                        (now, int(row_id)),
+                    )
+                self._db.commit()
+                return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            return 0
+
+    def discard(self, row_id: int) -> bool:
+        try:
+            with self._lock:
+                cur = self._db.execute(
+                    "DELETE FROM outbox WHERE id=? AND delivered_ts=0", (int(row_id),)
+                )
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
+
     def close(self) -> None:
         with self._lock:
             self._db.close()

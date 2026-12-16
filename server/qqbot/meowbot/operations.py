@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import sqlite3
 import time
 from pathlib import Path
 
+from . import llm
 from .analytics import build_dashboard
 
 log = logging.getLogger("meowbot.operations")
@@ -52,8 +55,13 @@ def build_weekly_report(
                 f"问答 {total} 次｜模型回答 {pct(data.get('model_rate'))}｜降级 {pct(data.get('degrade_rate'))}"
             )
             lines.append(
-                f"引用可验证 {pct(data.get('citation_accuracy'))}｜自评通过 {pct(data.get('selfcheck_pass_rate'))}"
-                f"｜平均 {data.get('avg_ms', 0)}ms"
+                f"引用可验证 {pct(data.get('citation_accuracy'))}｜规则自检通过 {pct(data.get('selfcheck_pass_rate'))}"
+                + (
+                    f"｜语义复核通过 {pct(data.get('judge_pass_rate'))}（{data.get('judge_total')} 条）"
+                    if data.get("judge_total")
+                    else "｜语义复核暂无"
+                )
+                + f"｜平均 {data.get('avg_ms', 0)}ms"
             )
             issues = data.get("issues") or {}
             if issues:
@@ -102,9 +110,87 @@ def build_weekly_report(
     return "\n".join(lines).strip()
 
 
+def suggest_docs(engine, question: str, top_k: int = 3) -> list[dict]:
+    """给 FAQ 草稿编辑器提供当前检索命中的文档依据。"""
+    if engine is None or not hasattr(engine, "store") or not question.strip():
+        return []
+    try:
+        chunks = engine.store.search(question, top_k=max(1, min(5, top_k)))
+    except Exception:
+        return []
+    out: list[dict] = []
+    for c in chunks:
+        source = c.source
+        try:
+            url = engine.config.doc_url(source) if not source.startswith("faq/") else ""
+        except Exception:
+            url = ""
+        out.append(
+            {
+                "source": source,
+                "title": c.doc_title or c.title or source,
+                "url": url,
+                "score": round(float(c.score or 0), 2),
+                "snippet": " ".join(str(c.body or "").split())[:260],
+            }
+        )
+    return out
+
+
+def run_semantic_reviews(status, limit: int = 3) -> dict:
+    """抽样语义复核：让模型对照检索资料检查近期回答是否事实正确/答非所问。"""
+    result = {"reviewed": 0, "ok": 0, "bad": 0, "failed": 0}
+    metrics = getattr(status, "metrics", None)
+    engine = getattr(status, "engine", None)
+    if metrics is None or engine is None:
+        return result
+    try:
+        rows = metrics.pending_judges(limit=max(1, min(10, int(limit))))
+    except Exception:
+        return result
+    for row in rows:
+        evidence = ""
+        try:
+            chunks = engine.store.search(row.get("question") or "", top_k=3)
+            evidence = "\n\n".join(
+                f"【{c.doc_title or c.title}｜{c.source}】\n{str(c.body or '')[:900]}"
+                for c in chunks
+            )
+        except Exception:
+            evidence = ""
+        try:
+            verdict = llm.judge_answer(
+                engine.config,
+                row.get("question") or "",
+                row.get("answer") or "",
+                evidence,
+                getattr(engine, "settings", None),
+            )
+        except Exception:
+            verdict = None
+        if verdict is None:
+            metrics.record_judge(row["id"], None, [], "模型不可用或返回无法解析", status="failed")
+            result["failed"] += 1
+            continue
+        metrics.record_judge(
+            row["id"],
+            bool(verdict.get("ok")),
+            verdict.get("issues") or [],
+            verdict.get("reason") or "",
+            status="done",
+        )
+        result["reviewed"] += 1
+        if verdict.get("ok"):
+            result["ok"] += 1
+        else:
+            result["bad"] += 1
+    return result
+
+
 def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
     """返回健康摘要 + 问题列表；用于管理面板和异常播报。"""
     issues: list[str] = []
+    warnings: list[str] = []
     gateway_ready = bool(getattr(status, "gateway_ready", False))
     paused = bool(getattr(status, "gateway_paused", False))
     if paused:
@@ -115,11 +201,19 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
     if last_event and time.time() - float(last_event) > 3600:
         issues.append("1 小时无新事件")
     pending_outbox = 0
+    dead_outbox = 0
     if outbox is not None:
         try:
             pending_outbox = int(outbox.pending_count())
             if pending_outbox > 0:
                 issues.append(f"待补发消息 {pending_outbox} 条")
+            try:
+                ostats = outbox.stats()
+                dead_outbox = int(ostats.get("dead") or 0)
+                if dead_outbox > 0:
+                    issues.append(f"补发彻底失败 {dead_outbox} 条")
+            except Exception:
+                pass
         except Exception:
             pass
     dash = {}
@@ -128,16 +222,76 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
             dash = build_dashboard(metrics, days=1)
             if dash.get("total", 0) >= 5 and (dash.get("degrade_rate") or 0) >= 0.8:
                 issues.append(f"近 24h 降级率偏高 {round((dash.get('degrade_rate') or 0) * 100)}%")
+            if dash.get("judge_total", 0) >= 3 and (dash.get("judge_issue_rate") or 0) >= 0.5:
+                issues.append("语义复核异常率偏高 50%+")
+        except Exception:
+            pass
+    engine = getattr(status, "engine", None)
+    model = {}
+    if engine is not None:
+        try:
+            configured = bool(engine._model_configured())
+            healthy = bool(engine._model_healthy())
+            cooldown = max(0, int((engine._model_down_until - time.monotonic())))
+            model = {
+                "configured": configured,
+                "healthy": healthy,
+                "cooldown_sec": cooldown,
+            }
+            if configured and not healthy:
+                warnings.append(f"模型冷却中（约 {max(1, cooldown)} 秒后重试），当前走文档兜底")
+            if not configured:
+                warnings.append("模型未配置，当前只走文档/FAQ 兜底")
         except Exception:
             pass
     return {
         "ok": not issues,
         "issues": issues,
+        "warnings": warnings,
         "gateway_ready": gateway_ready,
         "outbox_pending": pending_outbox,
+        "outbox_dead": dead_outbox,
         "metrics_24h": dash,
         "memory": memory.stats() if memory is not None else {},
+        "model": model,
     }
+
+
+def backup_state(state_dir, keep: int = 5) -> dict:
+    """用 SQLite 在线备份 API 把 state 下所有数据库备份到 backups/<时间>/。"""
+    root = Path(state_dir)
+    folder = root / "backups" / time.strftime("%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True, exist_ok=True)
+    files = 0
+    errors: list[str] = []
+    for db_path in sorted(root.glob("*.sqlite3")):
+        try:
+            dst = sqlite3.connect(str(folder / db_path.name))
+            src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            files += 1
+        except Exception as exc:
+            errors.append(f"{db_path.name}: {exc}")
+    for extra in ("maintenance.json", "brief.json", "weekly.json", "eval_candidates.md"):
+        src = root / extra
+        if src.exists():
+            try:
+                shutil.copy2(src, folder / extra)
+                files += 1
+            except OSError:
+                pass
+    backups = sorted(
+        [p for p in (root / "backups").iterdir() if p.is_dir()],
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for old in backups[max(1, int(keep)):]:
+        shutil.rmtree(old, ignore_errors=True)
+    return {"path": str(folder), "files": files, "errors": errors}
 
 
 def regression_candidates(metrics=None, limit: int = 20) -> list[str]:

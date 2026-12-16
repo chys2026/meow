@@ -213,6 +213,36 @@ class ViewPageTest(unittest.TestCase):
         self.assertIn("保存全局", page)
         self.assertIn("继承", page)
 
+    def test_insights_new_panels_and_group_filter(self):
+        from meowbot.analytics import MetricsStore
+        from meowbot.memory import GroupMemoryStore
+
+        metrics = MetricsStore(Path(self.tmp.name) / "analytics.sqlite3")
+        store = GroupMemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(metrics.close)
+        self.addCleanup(store.close)
+        self.status.metrics = metrics
+        self.status.memory = store
+        metrics.record_eval(
+            group="g1", user="u1", question="g1群友的奇怪失败问题", answer="",
+            meta={"status": "fallback"},
+        )
+        metrics.record_eval(
+            group="g2", user="u2", question="g2群友的正常问题",
+            answer="按文档安装应用即可。",
+            meta={"status": "agent", "faq_guard": "passed"},
+        )
+        store.add_memory("g2", "g2专属注入测试记忆内容", kind="fact", pinned=True)
+        page = _page(self.status, "insights", {"group": "g2", "days": "30"})
+        for text in (
+            "规则自检通过率", "语义复核", "FAQ 草稿审核", "注入预览",
+            "跨群共享知识", "补发队列（Outbox）", "任务中心", "操作审计",
+            "openDraft(", "openEval(", "openMemoryAdd(", "memoryPreview(",
+            "g2专属注入测试记忆内容", "近 30 天",
+        ):
+            self.assertIn(text, page)
+        self.assertNotIn("g1群友的奇怪失败问题", page)
+
     def test_html_is_escaped(self):
         self.status.interactions.record(
             group="g1", user="u9", question="<script>alert(1)</script>", status="llm",

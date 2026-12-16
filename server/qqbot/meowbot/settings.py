@@ -224,6 +224,8 @@ def build_specs(config) -> dict[str, Spec]:
              help="开关/版本异常时把巡检结论排进简报群；默认关"),
         Spec("faq_draft_auto", "自动聚类 FAQ 草稿", "bool", True, "brief", per_group=False,
              help="定时把未命中/差评聚类成待审核 FAQ 草稿（不会直接生效）"),
+        Spec("semantic_review_auto", "自动语义复核回答", "bool", True, "brief", per_group=False,
+             help="每小时抽样让模型对照资料复核近期回答；仅记录看板，不阻塞回复"),
 
         Spec("llm_config", "模型与降级", "str", "", "llm", per_group=False,
              help="留空=沿用 .env 单模型；面板里用结构化编辑器改"),

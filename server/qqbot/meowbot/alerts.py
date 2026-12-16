@@ -10,6 +10,8 @@ import asyncio
 import logging
 import time
 
+from . import operations
+
 log = logging.getLogger("meowbot.alerts")
 
 
@@ -21,6 +23,7 @@ class AlertService:
         self._last_sent: dict[str, float] = {}
         self._down_since: float | None = None
         self._last_error = ""
+        self._active: set[str] = set()
 
     def _groups(self) -> list[str]:
         raw = str(self.settings.value("alert_groups") or "")
@@ -53,6 +56,37 @@ class AlertService:
         if error and error != self._last_error:
             self._last_error = error
             await self._send(send, groups, "error", f"⚠️ MeowBot 最近错误：{error[:300]}")
+        health = operations.health_snapshot(
+            self.status,
+            outbox=getattr(self.status, "outbox", None),
+            metrics=getattr(self.status, "metrics", None),
+            memory=getattr(self.status, "memory", None),
+        )
+        current: dict[str, str] = {}
+        if health.get("outbox_pending"):
+            current["outbox_pending"] = f"⚠️ MeowBot 有 {health['outbox_pending']} 条消息待补发，处理后会自动重试/恢复。"
+        if health.get("outbox_dead"):
+            current["outbox_dead"] = f"⚠️ MeowBot 有 {health['outbox_dead']} 条补发彻底失败，请到控制台补发队列处理。"
+        dash = health.get("metrics_24h") or {}
+        if dash.get("total", 0) >= 5 and (dash.get("degrade_rate") or 0) >= 0.8:
+            current["high_degrade"] = (
+                f"⚠️ MeowBot 近 24h 降级率 {round((dash.get('degrade_rate') or 0) * 100)}%，"
+                "当前主要靠文档兜底，请检查模型网关。"
+            )
+        if dash.get("judge_total", 0) >= 3 and (dash.get("judge_issue_rate") or 0) >= 0.5:
+            current["judge_bad"] = "⚠️ MeowBot 语义复核异常率偏高（50%+），建议看「智能运营」自评异常。"
+        for kind, text in current.items():
+            await self._send(send, groups, kind, text)
+        recovered = self._active - set(current)
+        for kind in sorted(recovered):
+            labels = {
+                "outbox_pending": "待补发队列已清空",
+                "outbox_dead": "补发失败队列已处理",
+                "high_degrade": "降级率已恢复",
+                "judge_bad": "语义复核异常率已恢复",
+            }
+            await self._send(send, groups, "recover_" + kind, f"✅ MeowBot 已恢复：{labels.get(kind, kind)}。")
+        self._active = set(current)
 
     async def _send(self, send, groups, kind: str, text: str) -> None:
         now = time.time()

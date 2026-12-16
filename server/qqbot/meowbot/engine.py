@@ -494,6 +494,34 @@ class Engine:
         )
 
     @staticmethod
+    def _quick_guard(canonical: str, answer: str) -> tuple[bool, str]:
+        """手册/固定事实守门：模型可以自然表达，但不能把关键链接和步骤改没。"""
+        canonical = (canonical or "").strip()
+        answer = (answer or "").strip()
+        if not canonical or not answer:
+            return False, "empty"
+        links = re.findall(r"https?://[^\s，。；）)]+", canonical)
+        for url in links:
+            if url.rstrip(".,;)") not in answer:
+                return False, "missing_link"
+        terms = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{2,}|\b\d+(?:\.\d+)*\b", canonical)
+        }
+        if terms:
+            covered = sum(1 for t in terms if t in answer.lower())
+            if covered / len(terms) < 0.45:
+                return False, "coverage_low"
+        cjk = re.sub(r"[^\u4e00-\u9fff]", "", canonical)
+        if len(cjk) >= 8:
+            grams = {cjk[i : i + 2] for i in range(len(cjk) - 1)}
+            a_low = answer
+            covered = sum(1 for g in grams if g in a_low)
+            if covered / max(1, len(grams)) < 0.25:
+                return False, "coverage_low"
+        return True, ""
+
+    @staticmethod
     def _docs_missing(reply: str) -> bool:
         text = reply or ""
         return any(
@@ -632,6 +660,12 @@ class Engine:
                 if can_read_code:
                     system += " / read_code"
                 system += " 查实现细节（只读资料，不要把大段源码贴给用户）。"
+            if images:
+                system += (
+                    "\n本轮用户附带了图片。你本身具备多模态视觉能力：直接看图里的界面、弹窗、"
+                    "按钮、报错文字和状态来判断，不要要求用户把图里的文字复述一遍；"
+                    "只有确实看不清时才追问，并把看到的报错作为检索依据。"
+                )
         agent_history = self._compact_history(history)
         messages = [{"role": "system", "content": system}]
         messages.extend(agent_history)
@@ -894,6 +928,19 @@ class Engine:
             body = polish_reply(body)
         except Exception:
             pass
+        if quick_answer.strip():
+            guard_ok, guard_reason = self._quick_guard(quick_answer, body)
+            if guard_ok:
+                meta["faq_guard"] = "passed"
+            else:
+                # 手册/固定事实是权威结论；模型表达偏离时回退到确定性答案，避免答歪。
+                body = format_reply(plainify(quick_answer))
+                meta["faq_guard"] = "fallback"
+                meta["faq_guard_reason"] = guard_reason
+                log.info(
+                    "quick answer guard fallback group=%s reason=%s q=%s",
+                    group_openid, guard_reason, question[:80],
+                )
         if len(body) > max_chars:
             body = body[:max_chars].rstrip() + "…"
         if remember and body:
@@ -901,6 +948,8 @@ class Engine:
         if body:
             self._note_case(group_openid, member_openid, question, body)
         meta["status"] = "agent"
+        if images:
+            meta["multimodal"] = 1
         return Answer(body + citations, meta)
 
     def remember_exchange(

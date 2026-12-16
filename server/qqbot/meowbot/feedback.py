@@ -201,15 +201,34 @@ class FeedbackStore:
             "items": items,
         }
 
-    def stats(self) -> dict:
+    def stats(self, *, group: str = "", days: int = 0) -> dict:
+        """赞/踩统计；支持按群和最近天数过滤，供看板与群筛选联动。"""
+        where = " WHERE 1=1"
+        args: list = []
+        if group:
+            where += " AND group_openid=?"
+            args.append(group)
+        if days and int(days) > 0:
+            where += " AND ts>=?"
+            args.append(time.time() - int(days) * 86400)
         try:
             with self._lock:
                 rows = self._db.execute(
-                    "SELECT vote, COUNT(*) FROM votes GROUP BY vote"
+                    "SELECT vote, COUNT(*) FROM votes" + where + " GROUP BY vote", args
                 ).fetchall()
-                answered = self._db.execute("SELECT COUNT(*) FROM answers").fetchone()[0]
+                awhere = " WHERE 1=1"
+                aargs: list = []
+                if group:
+                    awhere += " AND group_openid=?"
+                    aargs.append(group)
+                if days and int(days) > 0:
+                    awhere += " AND ts>=?"
+                    aargs.append(time.time() - int(days) * 86400)
+                answered = self._db.execute(
+                    "SELECT COUNT(*) FROM answers" + awhere, aargs
+                ).fetchone()[0]
         except sqlite3.Error:
-            return {"answered": 0, "up": 0, "down": 0, "rate": None}
+            return {"answered": 0, "up": 0, "down": 0, "rate": None, "votes": 0}
         counts = dict(rows)
         up, down = counts.get("up", 0), counts.get("down", 0)
         total = up + down
@@ -217,6 +236,7 @@ class FeedbackStore:
             "answered": answered,
             "up": up,
             "down": down,
+            "votes": total,
             "rate": round(up / total, 3) if total else None,
         }
 

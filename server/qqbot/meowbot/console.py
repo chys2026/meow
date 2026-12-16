@@ -91,6 +91,37 @@ DELIVERY_LABEL = {
 
 MODE_LABEL = {"off": "关闭", "shadow": "影子", "on": "开启"}
 
+ISSUE_LABEL = {
+    "empty": "空回答",
+    "degraded": "降级路径",
+    "hedged": "回答犹豫",
+    "invalid_citation": "引用无效",
+    "unverified_citation": "引用未验证",
+    "faq_guard_fallback": "手册守门回退",
+    "image_answer": "看图回答",
+    "off_topic": "疑似跑题",
+}
+
+JUDGE_STATUS_LABEL = {
+    "pending": "待复核",
+    "done": "已复核",
+    "failed": "复核失败",
+}
+
+MEM_KIND_LABEL = {
+    "fact": "群事实",
+    "faq": "FAQ 摘要",
+    "config": "配置备注",
+    "user": "群友备注",
+}
+
+MEM_VIEW_LABEL = {
+    "active": "生效中",
+    "expired": "已过期",
+    "deleted": "回收站",
+    "all": "全部",
+}
+
 TABS = [
     ("overview", "概览"),
     ("qa", "问答"),
@@ -259,6 +290,7 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font
 .pill.ok{color:var(--ok);border-color:#1f4d2b;background:#0e1d13}
 .pill.off{color:var(--err);border-color:#5a2525;background:#1e1010}
 .pill.warn{color:var(--warn);border-color:#4d3a10;background:#1d1708}
+.pill.err{color:var(--err);border-color:#5a2525;background:#1e1010}
 .badge{display:inline-flex;align-items:center;font-size:11px;padding:1px 8px;border-radius:999px;
   border:1px solid var(--line2);color:var(--muted);white-space:nowrap}
 .badge.ok{color:var(--ok);border-color:#1f4d2b;background:#0e1d13}
@@ -821,18 +853,296 @@ async function insightsAction(action, body, btn){
   }
 }
 window.insightsAction = insightsAction;
-async function approveDraft(id, current, btn){
-  const answer = prompt('确认或修改 FAQ 答案（至少 8 个字）', current || '');
-  if (answer === null) return;
-  await insightsAction('faqdraft.approve', {id, answer}, btn);
+
+/* ---- 智能运营：异常回答详情 / FAQ 草稿审核 / 记忆治理 / 共享知识 / Outbox ---- */
+const ISSUE_LABELS = {
+  empty:'空回答', degraded:'降级路径', hedged:'回答犹豫', invalid_citation:'引用无效',
+  unverified_citation:'引用未验证', faq_guard_fallback:'手册守门回退', image_answer:'看图回答', off_topic:'疑似跑题'
+};
+const JUDGE_LABELS = {pending:'待复核', done:'已复核', failed:'复核失败'};
+function issueText(raw){
+  if(!raw) return '-';
+  let arr = Array.isArray(raw) ? raw : String(raw).replace(/，/g, ',').split(',');
+  arr = arr.map(x => String(x).trim()).filter(Boolean);
+  return arr.length ? arr.map(x => ISSUE_LABELS[x] || x).join('、') : '-';
 }
-window.approveDraft = approveDraft;
-async function addMemory(group, btn){
-  const content = prompt('要记在本群长期记忆里的内容：', '');
-  if (!content || content.trim().length < 2) return;
-  await insightsAction('memory.add', {group, content}, btn);
+function simRender(d){
+  const docs = (d.docs || d.suggested_docs || []);
+  const hits = (d.faq_hits || d.faq || []);
+  const docHtml = docs.length ? '<ul style="margin:6px 0 0 18px">' + docs.map(x =>
+    `<li><b>${esc(x.title || x.source || '文档')}</b>${x.url ? ` · <a href="${esc(x.url)}" target="_blank">打开</a>` : ''}
+      <div class="muted" style="font-size:12px">${esc(x.snippet || '')}</div></li>`).join('') + '</ul>' : '<span class="muted">没有检到相关文档</span>';
+  const hitHtml = hits.length ? hits.map(h =>
+    `<div style="margin-top:4px"><span class="pill ok">FAQ ${esc(h.score ?? '')}</span> ${esc(h.title || h.question || h.id || '')}</div>`).join('') : '<span class="muted">没有命中现成 FAQ</span>';
+  return `<div style="margin-top:8px">
+    ${d.warning ? `<p class="err">${esc(d.warning)}</p>` : ''}
+    <div><b>意图：</b>${esc(d.intent || d.intent_name || '-')} ${d.direct ? '<span class="pill ok">可直答</span>' : ''}</div>
+    <div style="margin-top:8px"><b>试答回答：</b><pre class="dtext" style="margin-top:4px">${esc(d.answer || d.reply || '（无直答，会走模型 + 文档）')}</pre></div>
+    <div style="margin-top:8px"><b>命中文档：</b>${docHtml}</div>
+    <div style="margin-top:8px"><b>命中 FAQ：</b>${hitHtml}</div>
+  </div>`;
 }
-window.addMemory = addMemory;
+async function openEval(id){
+  drawerOpen('<p class="muted">加载中…</p>', '评测详情');
+  try {
+    const r = await fetch('/api/eval?id=' + encodeURIComponent(id));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const judgeLine = `${JUDGE_LABELS[d.judge_status] || d.judge_status || '-'}${d.judge_ok === true ? ' · 通过' : (d.judge_ok === false ? ' · 不通过' : '')}`;
+    drawerOpen(`
+      ${dmeta([esc(d.group_name || d.group || '-'), esc(d.intent || '-'), `<span class="badge">${esc(d.status || '-')}</span>`])}
+      <h4>问题</h4><pre class="dtext">${esc(d.question || '')}</pre>
+      <h4>回答全文</h4><pre class="dtext">${esc(d.answer || d.reply_text || '（未保存回答原文）')}</pre>
+      <div class="row-actions" style="margin:12px 0">
+        <button class="btn sm" onclick="copyText(${esc(JSON.stringify(d.answer || d.reply_text || ''))})">复制回答</button>
+        <button class="btn primary sm" onclick="evalToDraft(${Number(d.id)},this)">转成 FAQ 草稿</button>
+      </div>
+      ${kvHtml([
+        ['规则自检', esc(d.status || '-')],
+        ['问题项', esc(issueText(d.issues))],
+        ['语义复核', esc(judgeLine)],
+        ['复核说明', esc(d.judge_reason || d.judge_issue || '-')],
+        ['FAQ 守门', esc(d.faq_guard || '-')],
+        ['多模态', d.multimodal ? '是（直接看图）' : '否'],
+        ['耗时', `${((d.latency_ms || d.total_ms || 0) / 1000).toFixed(1)}s`],
+        ['模型', esc(d.model || '-')],
+        ['命中文档', esc(d.top || '-')],
+      ])}
+    `, '评测详情');
+  } catch(e){ drawerOpen('<p class="err">加载失败：' + esc(e.message) + '</p>', '评测详情'); }
+}
+window.openEval = openEval;
+async function evalToDraft(id, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('faqdraft.from_eval', {id});
+    toast(d.message || '已生成草稿');
+    setTimeout(() => { drawerClose(); location.reload(); }, 700);
+  } catch(e){ toast('操作失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.evalToDraft = evalToDraft;
+
+async function openDraft(id){
+  drawerOpen('<p class="muted">加载中…</p>', 'FAQ 草稿审核');
+  try {
+    const r = await fetch('/api/faq-draft?id=' + encodeURIComponent(id));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const samples = Array.isArray(d.samples) ? d.samples : [];
+    const sampleHtml = samples.length ? '<ul style="margin:6px 0 0 18px">' + samples.slice(0, 8).map(s => `<li>${esc(typeof s === 'string' ? s : JSON.stringify(s))}</li>`).join('') + '</ul>' : '';
+    const docs = d.suggested_docs || [];
+    const docHtml = docs.length ? '<ul style="margin:6px 0 0 18px">' + docs.map(x =>
+      `<li><b>${esc(x.title || x.source || '文档')}</b>${x.url ? ` · <a href="${esc(x.url)}" target="_blank">打开</a>` : ''} <span class="muted">${x.score ? Number(x.score).toFixed(1) : ''}</span>
+       <div class="muted" style="font-size:12px">${esc(x.snippet || '')}</div></li>`).join('') + '</ul>' : '<p class="muted">暂无关联文档，可点「试答」再查。</p>';
+    drawerOpen(`
+      ${dmeta([`#${d.id}`, `出现 ${d.cluster_count || 0} 次`, esc(d.source || '')])}
+      <h4>用户真实问法（可修正为标准问法）</h4>
+      <input id="draft-question" class="txt" style="width:100%" value="${esc(d.question || '')}">
+      ${samples.length ? `<h4>相近问法样例</h4>${sampleHtml}` : ''}
+      <h4>站点文档依据</h4>${docHtml}
+      <h4>回答（必须真实、可操作；≥8 字才能入库）</h4>
+      <textarea id="draft-answer" rows="10" style="width:100%">${esc(d.answer || '')}</textarea>
+      <h4>备注</h4>
+      <input id="draft-note" class="txt" style="width:100%" value="${esc(d.note || '')}" placeholder="为什么补这条 / 注意事项">
+      <div class="row-actions" style="margin:12px 0;flex-wrap:wrap;gap:6px">
+        <button class="btn sm" onclick="draftSimulate(${Number(d.id)},this)">试答 &amp; 查依据</button>
+        <button class="btn sm" onclick="draftSave(${Number(d.id)},false,this)">保存草稿</button>
+        <button class="btn primary sm" onclick="draftSave(${Number(d.id)},true,this)">通过入库</button>
+        <button class="btn sm" onclick="draftSendTest(${Number(d.id)},this)">发送到 hhh 测试群</button>
+        <button class="btn ghost sm" onclick="draftStatus(${Number(d.id)},'rejected',this)">忽略</button>
+        <button class="btn danger sm" onclick="draftStatus(${Number(d.id)},'deleted',this)">删除</button>
+      </div>
+      <div id="draft-sim-out" class="muted">点「试答 &amp; 查依据」会显示命中文档、现有 FAQ 与直答结果。</div>
+    `, 'FAQ 草稿审核');
+  } catch(e){ drawerOpen('<p class="err">加载失败：' + esc(e.message) + '</p>', 'FAQ 草稿审核'); }
+}
+window.openDraft = openDraft;
+async function draftSimulate(id, btn){
+  const q = (document.getElementById('draft-question') || {}).value || '';
+  const out = document.getElementById('draft-sim-out');
+  if (btn) btn.disabled = true;
+  if (out) out.innerHTML = '<span class="muted">试答中…</span>';
+  try {
+    const d = await postAction('faqdraft.simulate', {id, question: q});
+    if (out) out.innerHTML = simRender(d);
+  } catch(e){ if (out) out.innerHTML = '<span class="err">试答失败：' + esc(e.message) + '</span>'; toast('试答失败：' + e.message, true); }
+  if (btn) btn.disabled = false;
+}
+window.draftSimulate = draftSimulate;
+async function draftSave(id, approve, btn){
+  const question = ((document.getElementById('draft-question') || {}).value || '').trim();
+  const answer = ((document.getElementById('draft-answer') || {}).value || '').trim();
+  const note = ((document.getElementById('draft-note') || {}).value || '').trim();
+  if (!question) { toast('问题不能为空', true); return; }
+  if (approve && answer.length < 8) { toast('答案至少 8 个字才能通过入库', true); return; }
+  if (btn) btn.disabled = true;
+  try {
+    await postAction('faqdraft.update', {id, question, answer, note});
+    if (approve) {
+      await postAction('faqdraft.approve', {id, answer});
+      toast('已通过并写入 FAQ，下轮检索生效');
+      drawerClose(); setTimeout(() => location.reload(), 650);
+    } else {
+      toast('草稿已保存');
+      if (btn) btn.disabled = false;
+    }
+  } catch(e){ toast('保存失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.draftSave = draftSave;
+async function draftSendTest(id, btn){
+  const answer = ((document.getElementById('draft-answer') || {}).value || '').trim();
+  if (answer.length < 8) { toast('先填写完整答案再测试发送', true); return; }
+  if (!confirm('把这个问题和答案发送到 hhh 测试群？')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('faqdraft.send_test', {id, answer});
+    toast(d.message || '已排入测试群发送队列');
+  } catch(e){ toast('发送失败：' + e.message, true); }
+  if (btn) btn.disabled = false;
+}
+window.draftSendTest = draftSendTest;
+async function draftStatus(id, state, btn){
+  const label = state === 'deleted' ? '删除这条草稿？' : '忽略这条草稿？';
+  if (!confirm(label)) return;
+  if (btn) btn.disabled = true;
+  try {
+    await postAction(state === 'deleted' ? 'faqdraft.delete' : 'faqdraft.reject', {id});
+    toast(state === 'deleted' ? '已删除' : '已忽略');
+    drawerClose(); setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('操作失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.draftStatus = draftStatus;
+
+function memKindSel(v){
+  return [['fact','群事实'],['faq','FAQ 摘要'],['config','配置备注'],['user','群友备注']]
+    .map(([k,l]) => `<option value="${k}" ${k === (v||'fact') ? 'selected' : ''}>${l}</option>`).join('');
+}
+function memFormHtml(m, group){
+  const ttl = m && m.expires_ts ? Math.max(1, Math.round((m.expires_ts - Date.now()/1000) / 86400)) : '';
+  return `<div class="an-form">
+    <label class="muted" style="font-size:12px">类型</label>
+    <select id="mem-kind">${memKindSel((m || {}).kind)}</select>
+    <label class="muted" style="font-size:12px">内容（模型会按需注入）</label>
+    <textarea id="mem-content" rows="5" placeholder="例如：本群常用… / 常见问题标准答复…">${esc((m || {}).content || '')}</textarea>
+    <div class="frow">
+      <input id="mem-source" class="txt" style="flex:1" placeholder="来源（如 manual / panel / 群聊）" value="${esc((m || {}).source || 'panel')}">
+      <input id="mem-ttl" class="txt" type="number" min="0" style="width:130px" placeholder="有效天数/0=永久" value="${esc(ttl)}">
+    </div>
+    <label class="muted" style="font-size:12px"><input type="checkbox" id="mem-pinned" ${!m || m.pinned ? 'checked' : ''}> 置顶（优先注入）</label>
+    <div class="frow" style="margin-top:8px">
+      <button class="btn primary sm" onclick="memorySave(${m ? m.id : 0}, ${esc(JSON.stringify(group || ''))}, ${m ? 'false' : 'true'}, this)">保存</button>
+      <span class="muted" style="font-size:12px">删除为软删，可在「回收站」恢复</span>
+    </div>
+  </div>`;
+}
+function openMemoryAdd(group){
+  drawerOpen(memFormHtml(null, group), '新增群记忆 · ' + (group || '').slice(-8));
+}
+window.openMemoryAdd = openMemoryAdd;
+async function openMemoryEdit(id, group){
+  drawerOpen('<p class="muted">加载中…</p>', '编辑群记忆');
+  try {
+    const r = await fetch('/api/memory-item?id=' + encodeURIComponent(id));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    drawerOpen(memFormHtml(d, group || d.group) + `<p class="muted" style="font-size:12px;margin-top:8px">#${d.id} · ${d.deleted ? '回收站中' : (d.expired ? '已过期' : '生效中')} · 更新于 ${esc(new Date((d.updated_ts || 0) * 1000).toLocaleString())}</p>`, '编辑群记忆');
+  } catch(e){ drawerOpen('<p class="err">加载失败：' + esc(e.message) + '</p>', '编辑群记忆'); }
+}
+window.openMemoryEdit = openMemoryEdit;
+async function memorySave(id, group, isNew, btn){
+  const content = ((document.getElementById('mem-content') || {}).value || '').trim();
+  const kind = (document.getElementById('mem-kind') || {}).value || 'fact';
+  const source = ((document.getElementById('mem-source') || {}).value || '').trim() || 'panel';
+  const ttlRaw = Number((document.getElementById('mem-ttl') || {}).value || 0);
+  const pinned = !!(document.getElementById('mem-pinned') || {}).checked;
+  if (content.length < 2) { toast('内容至少 2 个字', true); return; }
+  const payload = {kind, content, source, pinned, ttl_days: ttlRaw > 0 ? ttlRaw : 0};
+  if (isNew) payload.group = group; else { payload.id = id; payload.group = group; }
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction(isNew ? 'memory.add' : 'memory.update', payload);
+    toast(d.message || '已保存');
+    drawerClose(); setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('保存失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.memorySave = memorySave;
+async function memoryPreview(group, btn){
+  const out = document.getElementById('mem-preview-out');
+  const user = ((document.getElementById('mem-preview-user') || {}).value || '').trim();
+  const question = ((document.getElementById('mem-preview-q') || {}).value || '').trim();
+  if (btn) btn.disabled = true;
+  if (out) out.innerHTML = '<span class="muted">生成中…</span>';
+  try {
+    const d = await postAction('memory.preview', {group, user, question});
+    if (out) out.innerHTML = `<div class="muted" style="font-size:12px">约 ${d.chars || 0} 字 / ${d.approx_tokens || 0} tokens · 记忆 ${esc(JSON.stringify(d.memory_ids || []))} · 主题 ${esc(JSON.stringify(d.topic_ids || []))} · 共享 ${esc(JSON.stringify(d.shared_ids || []))}${d.relationship ? ' · 关系：' + esc(d.relationship) : ''}</div>
+      <pre class="dtext" style="margin-top:6px;max-height:320px;overflow:auto">${esc(d.text || '（无注入内容）')}</pre>`;
+  } catch(e){ if (out) out.innerHTML = '<span class="err">预览失败：' + esc(e.message) + '</span>'; toast('预览失败：' + e.message, true); }
+  if (btn) btn.disabled = false;
+}
+window.memoryPreview = memoryPreview;
+async function batchDeleteMemories(group, btn){
+  const ids = [...document.querySelectorAll('.mem-check:checked')].map(x => Number(x.value)).filter(Boolean);
+  if (!ids.length) { toast('先勾选要删除的记忆', true); return; }
+  if (!confirm(`把勾选的 ${ids.length} 条记忆移入回收站？`)) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('memory.batch_delete', {group, ids});
+    toast(d.message || '已移入回收站');
+    setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('操作失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.batchDeleteMemories = batchDeleteMemories;
+async function memoryRestore(id, group, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('memory.restore', {id, group});
+    toast(d.message || '已恢复');
+    setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('恢复失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.memoryRestore = memoryRestore;
+async function sharedAdd(btn){
+  const content = ((document.getElementById('shared-content') || {}).value || '').trim();
+  const kind = (document.getElementById('shared-kind') || {}).value || 'fact';
+  const pinned = !!(document.getElementById('shared-pinned') || {}).checked;
+  if (content.length < 4) { toast('共享知识至少 4 个字', true); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('memory.shared_add', {content, kind, pinned});
+    toast(d.sanitized ? '已写入（已自动脱敏隐私）' : (d.message || '已写入共享知识'));
+    setTimeout(() => location.reload(), 650);
+  } catch(e){ toast('写入失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.sharedAdd = sharedAdd;
+async function sharedDel(id, btn){
+  if (!confirm('删除这条跨群共享知识？')) return;
+  if (btn) btn.disabled = true;
+  try {
+    await postAction('memory.shared_delete', {id});
+    toast('已删除');
+    setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('删除失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.sharedDel = sharedDel;
+async function outboxRetry(id, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('outbox.retry', {id: id || 0});
+    toast(d.message || '已重置');
+    setTimeout(() => location.reload(), 700);
+  } catch(e){ toast('重试失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.outboxRetry = outboxRetry;
+async function outboxDiscard(id, btn){
+  if (!confirm('丢弃这条待补发消息？丢弃后不会自动重发。')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction('outbox.discard', {id});
+    toast(d.ok ? '已丢弃' : '未找到或已处理');
+    setTimeout(() => location.reload(), 600);
+  } catch(e){ toast('丢弃失败：' + e.message, true); if (btn) btn.disabled = false; }
+}
+window.outboxDiscard = outboxDiscard;
 
 /* 窄屏表格变卡片：用表头给每个 td 标注字段名。 */
 function labelTables(){
@@ -1775,6 +2085,40 @@ def _shell(status, snap: dict, tab: str, body: str) -> str:
         f' title="{"启动网关" if paused else "停止网关"}"'
         f' aria-label="{"启动网关" if paused else "停止网关"}"><span></span></button>'
     )
+    model = snap.get("model") or {}
+    if not model:
+        model_pill = '<span class="pill off">模型状态未知</span>'
+    elif not model.get("configured"):
+        model_pill = '<span class="pill warn">模型未配置 · 文档兜底</span>'
+    elif model.get("healthy"):
+        model_pill = '<span class="pill ok">模型正常</span>'
+    else:
+        model_pill = f'<span class="pill warn">模型冷却 {int(model.get("cooldown_sec") or 0)}s · 文档兜底</span>'
+    ostats = snap.get("outbox") or {}
+    opending = int(ostats.get("pending") or 0)
+    odead = int(ostats.get("dead") or 0)
+    if odead:
+        outbox_pill = f'<span class="pill err">补发死信 {odead}</span>'
+    elif opending:
+        outbox_pill = f'<span class="pill warn">待补发 {opending}</span>'
+    else:
+        outbox_pill = '<span class="pill ok">补发队列空</span>'
+    today_data = snap.get("today") or {}
+    last_age = snap.get("last_event_age_sec")
+    last_txt = f"{last_age}s 前" if last_age is not None else "尚无"
+    tasks = (snap.get("tasks") or {}).get("active") or []
+    strip = (
+        '<div class="statusbar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:-4px 0 14px">'
+        + gw
+        + model_pill
+        + outbox_pill
+        + f'<span class="pill {"ok" if today_data.get("total") else "off"}">今日问答 {int(today_data.get("total") or 0)}</span>'
+        + f'<span class="pill off">最近事件 {html.escape(last_txt)}</span>'
+        + (f'<span class="pill warn">进行中任务 {len(tasks)}</span>' if tasks else "")
+        + f'<span class="muted" style="font-size:12px">运行 {html.escape(_uptime(int(snap.get("uptime_sec") or 0)))}</span>'
+        + '<a class="btn ghost sm" style="margin-left:auto" href="/?tab=insights">打开智能运营</a>'
+        + "</div>"
+    )
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} · MeowBot 控制台</title>
@@ -1795,6 +2139,7 @@ def _shell(status, snap: dict, tab: str, body: str) -> str:
       <div><h1>{html.escape(title)}</h1><p>{html.escape(subtitle)}</p></div>
       <div class="actions"><a class="btn ghost" href="/?tab={tab}">刷新</a></div>
     </div>
+    {strip}
     {body}
   </main>
 </div>
@@ -2748,7 +3093,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + "</table></div>"
     )
 
-    # 智能运营：评测看板 / 记忆 / FAQ 草稿 / 巡检
+    # 智能运营：状态 / 评测看板 / 语义复核 / FAQ 草稿 / 记忆与共享知识 / outbox / 任务 / 审计
     import json as _json
 
     from . import operations as _operations
@@ -2756,132 +3101,405 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
 
     metrics_obj = getattr(status, "metrics", None)
     memory_obj = getattr(status, "memory", None)
+    outbox_obj = getattr(status, "outbox", None)
+    audit_obj = getattr(status, "audit", None)
+
     insight_group = str(params.get("group") or "").strip()
     if not insight_group and known:
         insight_group = list(known)[0]
+    try:
+        insight_days = int(params.get("days") or 7)
+    except ValueError:
+        insight_days = 7
+    insight_days = min(90, max(1, insight_days))
+    mem_view = str(params.get("mem_view") or "active").strip()
+    if mem_view not in ("active", "expired", "deleted", "all"):
+        mem_view = "active"
+    group_json = html.escape(_json.dumps(insight_group), quote=True)
 
     def _pct(v):
         return "-" if v is None else f"{round(v * 100)}%"
 
+    def _issue_label(name: str) -> str:
+        return ISSUE_LABEL.get(name, name)
+
+    def _issues_text(raw) -> str:
+        if not raw:
+            return "-"
+        if isinstance(raw, str):
+            parts = [x.strip() for x in raw.replace("，", ",").split(",") if x.strip()]
+        elif isinstance(raw, (list, tuple)):
+            parts = [str(x) for x in raw]
+        else:
+            parts = [str(raw)]
+        return "、".join(_issue_label(p) for p in parts) or "-"
+
+    # ---- 顶部：健康巡检与快捷动作 ----
     health = _operations.health_snapshot(
-        status, outbox=getattr(status, "outbox", None), metrics=metrics_obj, memory=memory_obj
+        status, outbox=outbox_obj, metrics=metrics_obj, memory=memory_obj
     )
+    issues = list(health.get("issues") or [])
+    warnings = list(health.get("warnings") or [])
+    if health.get("ok") and not warnings:
+        health_body = '<p class="ok">一切正常：网关、模型、补发队列与近 24h 质量指标均在阈值内。</p>'
+    else:
+        blocks = []
+        if issues:
+            blocks.append(
+                '<div class="err" style="margin:8px 0"><b>需要处理：</b><ul style="margin:6px 0 0 18px">'
+                + "".join(f"<li>{html.escape(str(x))}</li>" for x in issues)
+                + "</ul></div>"
+            )
+        if warnings:
+            blocks.append(
+                '<div style="margin:8px 0;color:var(--warn,#e0a030)"><b>注意：</b><ul style="margin:6px 0 0 18px">'
+                + "".join(f"<li>{html.escape(str(x))}</li>" for x in warnings)
+                + "</ul></div>"
+            )
+        if health.get("ok") and not issues:
+            blocks.insert(0, '<p class="ok">核心链路正常，仅有提示项。</p>')
+        health_body = "".join(blocks)
     health_html = (
-        '<div class="panel"><div class="panel-head"><div><h2>健康巡检</h2>'
-        + (
-            '<p>当前网关、待补发队列与近 24h 降级率正常。</p></div></div>'
-            '<p class="ok">一切正常</p></div>'
-            if health.get("ok")
-            else '<p class="err">发现异常：</p></div></div>'
-            + '<ul>' + "".join(f"<li>{html.escape(x)}</li>" for x in health.get("issues") or []) + "</ul></div>"
+        '<div class="panel"><div class="panel-head"><div><h2>健康巡检与待办</h2>'
+        '<p>模型不可用时按文档/FAQ/意图降级；模型可用时 Agent 会调用文档与工具增强。这里汇总当前真实风险。</p>'
+        '</div><div class="panel-actions">'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.health\',{},this)">重新巡检</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.review\',{limit:3},this)">语义复核 3 条</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'system.backup\',{},this)">备份数据</button>'
+        '</div></div>'
+        + health_body
+        + "</div>"
+    )
+
+    # ---- 筛选：群 + 时间范围 ----
+    def _ins_link(group: str, days: int, mem: str = mem_view) -> str:
+        q = [f"tab=insights"]
+        if group:
+            q.append(f"group={quote(group)}")
+        q.append(f"days={days}")
+        if mem:
+            q.append(f"mem_view={mem}")
+        return "/?" + "&amp;".join(q)
+
+    group_chips = "".join(
+        f'<a class="chip {"checked" if g == insight_group else ""}"'
+        f' href="{_ins_link(g, insight_days)}">{html.escape(_group_name(g))}</a>'
+        for g in known
+    )
+    day_chips = (
+        f'<a class="chip {"checked" if insight_group == "" else ""}" href="{_ins_link("", insight_days)}">全部群</a>'
+        + "".join(
+            f'<a class="chip {"checked" if d == insight_days else ""}" href="{_ins_link(insight_group, d)}">{d} 天</a>'
+            for d in (1, 7, 30)
         )
     )
+
     dash = (
-        _build_dashboard(metrics_obj, status.feedback_store, status.interactions, days=7)
+        _build_dashboard(
+            metrics_obj, status.feedback_store, status.interactions,
+            days=insight_days, group=insight_group,
+        )
         if metrics_obj is not None
         else {}
     )
+    judge_total = int(dash.get("judge_total") or 0)
+    feedback_rate = dash.get("feedback_positive_rate")
+    if feedback_rate is None:
+        feedback_rate = dash.get("positive_rate")
     dash_kpi = kpis(
         [
-            ("近 7 天问答", f'{dash.get("total", 0)} <small>次</small>'),
+            (f"近 {insight_days} 天问答", f'{dash.get("total", 0)} <small>次</small>'),
             ("模型回答率", _pct(dash.get("model_rate"))),
             ("降级率", _pct(dash.get("degrade_rate"))),
             ("引用可验证", _pct(dash.get("citation_accuracy"))),
-            ("自评通过率", _pct(dash.get("selfcheck_pass_rate"))),
+            ("规则自检通过率", _pct(dash.get("rule_pass_rate", dash.get("selfcheck_pass_rate")))),
+            (f"语义复核通过率（{judge_total} 条）", _pct(dash.get("judge_pass_rate"))),
+            ("群友好评率", _pct(feedback_rate) + (f' <small>{dash.get("votes", 0)} 票</small>' if dash.get("votes") else "")),
             ("P95 耗时", f'{(dash.get("p95_ms") or 0) / 1000:.1f}s' if dash.get("p95_ms") else "-"),
         ],
-        "k3",
+        "k4",
     )
     issue_counts = dash.get("issues") or {}
     issues_html = "、".join(
-        f"{html.escape(str(k))}×{v}" for k, v in list(issue_counts.items())[:8]
+        f"{html.escape(_issue_label(str(k)))}×{v}" for k, v in list(issue_counts.items())[:10]
     )
     daily_rows = "".join(
         f'<tr><td>{html.escape(str(r.get("day") or "-"))}</td><td>{r.get("total", 0)}</td>'
         f'<td>{r.get("degraded", 0)}</td><td>{r.get("passed", 0)}</td></tr>'
         for r in dash.get("daily") or []
     )
-    failed_evals = metrics_obj.recent_evals(limit=10, failed_only=True) if metrics_obj is not None else []
+
+    # ---- 最近异常回答（规则自检 / 语义复核）----
+    recent_all = (
+        metrics_obj.recent_evals(limit=40, group=insight_group, days=insight_days)
+        if metrics_obj is not None
+        else []
+    )
+    abnormal = [
+        r for r in recent_all
+        if r.get("status") != "passed" or r.get("judge_ok") is False
+    ][:12]
     failed_rows = "".join(
-        f'<tr><td>{_ts(r.get("ts") or 0)}</td><td>{html.escape(str(r.get("question") or "")[:80])}</td>'
-        f'<td>{html.escape(str(r.get("status") or ""))}</td>'
-        f'<td>{html.escape(str(r.get("issues") or ""))}</td></tr>'
-        for r in failed_evals
-    )
-    drafts = metrics_obj.list_faq_drafts("draft", limit=50) if metrics_obj is not None else []
-    draft_rows = "".join(
-        "<tr><td>#{}</td><td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
-        "<td>{}</td><td>{}</td><td style=\"white-space:nowrap\">"
-        "<button class=\"btn sm\" onclick='approveDraft({}, {}, this)'>通过入库</button> "
-        "<button class=\"btn ghost sm\" onclick=\"insightsAction('faqdraft.reject',{{id:{}}},this)\">忽略</button> "
-        "<button class=\"btn danger sm\" onclick=\"insightsAction('faqdraft.delete',{{id:{}}},this)\">删除</button>"
-        "</td></tr>".format(
-            d["id"],
-            html.escape(d["question"][:120]),
-            html.escape((d.get("note") or "")[:120]),
-            d.get("cluster_count", 0),
-            html.escape((d.get("answer") or "")[:80] or "（待补答案）"),
-            d["id"],
-            html.escape(_json.dumps(d.get("answer") or "", ensure_ascii=False), quote=True),
-            d["id"],
-            d["id"],
+        "<tr><td>{}</td><td>{}</td><td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
+        "<td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
+        "<td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
+        "<td><button class=\"btn ghost sm\" onclick=\"openEval({})\">查看</button></td></tr>".format(
+            _ts(r.get("ts") or 0),
+            html.escape(_group_name(r.get("group") or "") or "-"),
+            html.escape(str(r.get("question") or "")[:80]),
+            _issues_text(r.get("issues")),
+            html.escape(str(r.get("status") or "-")),
+            html.escape(str(r.get("intent") or "")),
+            html.escape(JUDGE_STATUS_LABEL.get(str(r.get("judge_status") or ""), str(r.get("judge_status") or "-"))),
+            html.escape(str(r.get("judge_reason") or r.get("judge_issue") or "")[:80]),
+            r.get("id") or 0,
         )
-        for d in drafts
+        for r in abnormal
     )
-    memory_items = (
-        memory_obj.list_memories(insight_group, limit=100) if memory_obj is not None and insight_group else []
+
+    # ---- FAQ 草稿：只列待审核，编辑/试答/通过/测试发送在抽屉里 ----
+    drafts = metrics_obj.list_faq_drafts("draft", limit=50) if metrics_obj is not None else []
+    draft_rows = []
+    for d in drafts:
+        samples = d.get("samples") or []
+        sample_txt = " / ".join(str(x)[:40] for x in samples[:3]) if isinstance(samples, list) else ""
+        draft_rows.append(
+            "<tr data-draft=\"{}\"><td>#{}</td><td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
+            "<td>{}</td><td>{}</td><td style=\"white-space:nowrap\">"
+            "<button class=\"btn primary sm\" onclick=\"openDraft({})\">编辑审核</button> "
+            "<button class=\"btn ghost sm\" onclick=\"insightsAction('faqdraft.reject',{{id:{}}},this)\">忽略</button> "
+            "<button class=\"btn danger sm\" onclick=\"insightsAction('faqdraft.delete',{{id:{}}},this)\">删除</button>"
+            "</td></tr>".format(
+                d["id"],
+                d["id"],
+                html.escape(str(d["question"])[:140]),
+                html.escape(sample_txt or (d.get("note") or "")[:100]),
+                d.get("cluster_count", 0),
+                html.escape(str(d.get("answer") or "")[:100] or "（待补答案）"),
+                d["id"], d["id"], d["id"],
+            )
+        )
+    draft_rows_html = "".join(draft_rows)
+    try:
+        approved_count = len(metrics_obj.list_faq_drafts("approved", limit=500)) if metrics_obj is not None else 0
+    except Exception:
+        approved_count = 0
+
+    # ---- 漏斗 ----
+    unanswered = snap.get("unanswered") or {}
+    funnel_html = (
+        '<div class="panel" style="padding:12px 16px"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px">'
+        f'<span class="pill off">群消息未命中 {int(unanswered.get("total") or 0)}</span><span class="muted">→</span>'
+        f'<span class="pill warn">待审核 FAQ 草稿 {len(drafts)}</span><span class="muted">→</span>'
+        f'<span class="pill ok">已入库 FAQ {approved_count}</span><span class="muted">→</span>'
+        f'<span class="pill off">评测样本 {dash.get("total", 0)} · 语义复核 {judge_total}</span>'
+        '</div></div>'
     )
-    mem_rows = "".join(
-        f'<tr><td>#{m["id"]}</td><td>{html.escape(m["kind"])}</td>'
-        f'<td>{html.escape(m["content"][:200])}</td>'
-        f'<td>{html.escape(m.get("source") or "")}</td>'
-        f'<td>{"📌" if m.get("pinned") else "-"}</td>'
-        f'<td><button class="btn ghost sm" onclick="insightsAction(\'memory.pin\','
-        f'{{id:{m["id"]},group:{html.escape(_json.dumps(insight_group), quote=True)},'
-        f'pinned:{str(not m.get("pinned")).lower()}}},this)">'
-        f'{"取消置顶" if m.get("pinned") else "置顶"}</button> '
-        f'<button class="btn danger sm" onclick="insightsAction(\'memory.delete\','
-        f'{{id:{m["id"]},group:{html.escape(_json.dumps(insight_group), quote=True)}}},this)">删除</button></td></tr>'
-        for m in memory_items
+
+    # ---- 记忆治理 / 用户画像 / 共享知识 ----
+    mem_stats = memory_obj.stats(insight_group) if memory_obj is not None else {}
+    if memory_obj is not None and insight_group:
+        if mem_view == "active":
+            memory_items = memory_obj.list_memories(insight_group, limit=100)
+        elif mem_view == "expired":
+            memory_items = [
+                m for m in memory_obj.list_memories(insight_group, include_expired=True, limit=200)
+                if m.get("expired")
+            ]
+        elif mem_view == "deleted":
+            memory_items = memory_obj.list_memories(insight_group, deleted_only=True, limit=100)
+        else:
+            memory_items = memory_obj.list_memories(insight_group, include_expired=True, include_deleted=True, limit=150)
+    else:
+        memory_items = []
+    mem_rows = []
+    for m in memory_items:
+        flags = []
+        if m.get("pinned"):
+            flags.append("📌 置顶")
+        if m.get("deleted"):
+            flags.append("🗑️ 回收站")
+        elif m.get("expired"):
+            flags.append("⌛ 已过期")
+        elif m.get("expiring_soon"):
+            flags.append("⏳ 即将过期")
+        flag_html = " ".join(f'<span class="pill {"warn" if ("过期" in f or "回收站" in f) else "off"}">{html.escape(f)}</span>' for f in flags)
+        if m.get("deleted"):
+            ops_html = (
+                f'<button class="btn sm" onclick="memoryRestore({m["id"]},{group_json},this)">恢复</button>'
+            )
+        else:
+            ops_html = (
+                f'<button class="btn ghost sm" onclick="openMemoryEdit({m["id"]},{group_json})">编辑</button> '
+                f'<button class="btn ghost sm" onclick="insightsAction(\'memory.pin\',{{id:{m["id"]},group:{group_json},pinned:{str(not m.get("pinned")).lower()}}},this)">'
+                f'{"取消置顶" if m.get("pinned") else "置顶"}</button> '
+                f'<button class="btn danger sm" onclick="insightsAction(\'memory.delete\',{{id:{m["id"]},group:{group_json}}},this)">删除</button>'
+            )
+        user_txt = f'<div class="muted" style="font-size:11px">{html.escape(str(m.get("user") or "")[-8:])}</div>' if m.get("user") else ""
+        mem_rows.append(
+            f'<tr><td><input type="checkbox" class="mem-check" value="{m["id"]}" {"disabled" if m.get("deleted") else ""}></td>'
+            f'<td>#{m["id"]}</td>'
+            f'<td>{html.escape(MEM_KIND_LABEL.get(str(m.get("kind")), str(m.get("kind") or "")))}</td>'
+            f'<td>{html.escape(str(m["content"])[:240])} {flag_html}{user_txt}</td>'
+            f'<td>{html.escape(str(m.get("source") or ""))}</td>'
+            f'<td>{_ts(m.get("updated_ts") or 0)}</td>'
+            f'<td style="white-space:nowrap">{ops_html}</td></tr>'
+        )
+    mem_view_chips = "".join(
+        f'<a class="chip {"checked" if k == mem_view else ""}" href="{_ins_link(insight_group, insight_days, k)}">'
+        + (
+            label
+            if k == "all"
+            else f'{label} ({mem_stats.get("memories" if k == "active" else k, 0)})'
+        )
+        + "</a>"
+        for k, label in (("active", "生效中"), ("expired", "已过期"), ("deleted", "回收站"), ("all", "全部"))
     )
-    insight_group_chips = "".join(
-        f'<a class="chip {"checked" if g == insight_group else ""}"'
-        f' href="/?tab=insights&group={quote(g)}">{html.escape(_group_name(g))}</a>'
-        for g in known
+    user_stats = memory_obj.list_user_stats(insight_group, limit=20) if memory_obj is not None and insight_group else []
+    user_rows = "".join(
+        f'<tr><td>…{html.escape(str(u.get("user") or "")[-8:])}</td><td>{html.escape(str(u.get("relation") or ""))}</td>'
+        f'<td>{u.get("msg_count", 0)}</td><td>{_ts(u.get("last_ts") or 0)}</td>'
+        f'<td>{html.escape(str(u.get("notes") or "")[:120])}</td></tr>'
+        for u in user_stats
     )
+    shared_items = memory_obj.list_shared_memories(100) if memory_obj is not None else []
+    shared_rows = "".join(
+        f'<tr><td>#{s["id"]}</td><td>{html.escape(str(s.get("content") or "")[:200])}</td>'
+        f'<td>{html.escape(MEM_KIND_LABEL.get(str(s.get("kind")), str(s.get("kind") or "")))}</td>'
+        f'<td>{"📌" if s.get("pinned") else "-"}</td><td>{_ts(s.get("updated_ts") or 0)}</td>'
+        f'<td><button class="btn danger sm" onclick="sharedDel({s["id"]},this)">删除</button></td></tr>'
+        for s in shared_items
+    )
+    mem_section = (
+        '<div class="panel"><div class="panel-head"><div><h2>群记忆与用户画像</h2>'
+        '<p>群级长期事实/备注会注入模型提示词；删除为软删（30 天可恢复）。共享知识跨群生效但会自动脱敏。</p></div>'
+        '<div class="panel-actions">'
+        f'<button class="btn primary sm" onclick="openMemoryAdd({group_json})">新增记忆</button>'
+        f'<button class="btn danger sm" onclick="batchDeleteMemories({group_json},this)">批量删除</button>'
+        '</div></div>'
+        f'<div class="frow" style="flex-wrap:wrap">{group_chips or "<span class=muted>还没有已知群</span>"}</div>'
+        f'<div class="frow" style="flex-wrap:wrap;margin-top:6px">{mem_view_chips}</div>'
+        '<table class="compact"><tr><th></th><th>#</th><th>类型</th><th>内容</th><th>来源</th><th>更新时间</th><th>操作</th></tr>'
+        + ("".join(mem_rows) or '<tr><td colspan=7 class="muted">这个筛选下没有记忆</td></tr>')
+        + '</table>'
+        + '<div class="panel" style="box-shadow:none;margin:12px 0 0;padding:12px">'
+        '<div class="panel-head"><div><h3>注入预览</h3>'
+        '<p>模拟某位群友提问时，模型实际会看到的记忆/共享知识片段（排查“模型为什么知道/不知道”）。</p></div></div>'
+        f'<div class="frow"><input id="mem-preview-user" class="txt" style="min-width:160px" placeholder="群友 openid 后 8 位（可留空）">'
+        '<input id="mem-preview-q" class="txt" style="flex:1;min-width:200px" placeholder="模拟提问，如：怎么安装应用">'
+        f'<button class="btn sm" onclick="memoryPreview({group_json},this)">预览注入</button></div>'
+        '<div id="mem-preview-out" class="muted" style="margin-top:8px">尚未预览</div></div>'
+        '</div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>群友画像</h2>'
+        '<p>根据群消息自动累计的发言数、关系与备注；可用于排查冷启动/老熟人差异。</p></div></div>'
+        '<table class="compact"><tr><th>群友</th><th>关系</th><th>发言数</th><th>最近发言</th><th>备注</th></tr>'
+        + (user_rows or '<tr><td colspan=5 class="muted">这个群还没有用户画像</td></tr>')
+        + '</table></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>跨群共享知识</h2>'
+        '<p>例如通用安装步骤、产品常识。所有群可见；写入时会自动移除 openid、QQ/手机号、@昵称等隐私。</p></div></div>'
+        '<div class="an-form">'
+        '<textarea id="shared-content" rows="3" placeholder="要共享给所有群的稳定知识（不要粘贴用户隐私）"></textarea>'
+        '<div class="frow"><select id="shared-kind"><option value="fact">群事实</option><option value="faq">FAQ 摘要</option><option value="config">配置备注</option></select>'
+        '<label class="muted" style="font-size:12px"><input type="checkbox" id="shared-pinned"> 置顶</label>'
+        '<button class="btn primary sm" onclick="sharedAdd(this)">写入共享知识</button></div></div>'
+        '<table class="compact"><tr><th>#</th><th>内容</th><th>类型</th><th>置顶</th><th>更新时间</th><th>操作</th></tr>'
+        + (shared_rows or '<tr><td colspan=6 class="muted">还没有共享知识</td></tr>')
+        + '</table></div>'
+    )
+
+    # ---- Outbox / 任务中心 / 审计 ----
+    ostats = outbox_obj.stats() if outbox_obj is not None else (snap.get("outbox") or {})
+    outbox_rows_src = outbox_obj.recent(20) if outbox_obj is not None else []
+    outbox_rows = "".join(
+        f'<tr><td>#{o.get("id")}</td><td>{_ts(o.get("created_ts") or 0)}</td>'
+        f'<td>{html.escape(_group_name(o.get("group") or "") or "-")}</td>'
+        f'<td>{html.escape(str(o.get("question") or "")[:80])}</td>'
+        f'<td>{int(o.get("attempts") or 0)}</td>'
+        f'<td>{html.escape(str(o.get("status") or ""))}<div class="muted" style="font-size:11px">{html.escape(str(o.get("last_error") or "")[:90])}</div></td>'
+        f'<td style="white-space:nowrap">'
+        + (
+            f'<button class="btn sm" onclick="outboxRetry({o.get("id")},this)">重试</button> '
+            f'<button class="btn danger sm" onclick="outboxDiscard({o.get("id")},this)">丢弃</button>'
+            if not o.get("delivered_ts") else '<span class="muted">-</span>'
+        )
+        + '</td></tr>'
+        for o in outbox_rows_src
+    )
+    task_data = snap.get("tasks") or {}
+    task_rows_list = []
+    for t in (task_data.get("active") or []):
+        task_rows_list.append(
+            f'<tr><td>#{t.get("id")}</td><td>{html.escape(str(t.get("kind") or ""))}</td>'
+            f'<td>{html.escape(_group_name(t.get("group") or "") or "-")}</td>'
+            f'<td>{html.escape(str(t.get("question") or "")[:80])}</td>'
+            f'<td><span class="pill warn">进行中</span></td><td>{_ts(t.get("start_ts") or 0)}</td><td>-</td></tr>'
+        )
+    for t in (task_data.get("recent") or []):
+        task_rows_list.append(
+            f'<tr><td>#{t.get("id")}</td><td>{html.escape(str(t.get("kind") or ""))}</td>'
+            f'<td>{html.escape(_group_name(t.get("group") or "") or "-")}</td>'
+            f'<td>{html.escape(str(t.get("question") or "")[:80])}</td>'
+            f'<td>{html.escape(str(t.get("state") or ""))}</td><td>{_ts(t.get("start_ts") or 0)}</td>'
+            f'<td>{html.escape(str(t.get("detail") or "")[:80])}</td></tr>'
+        )
+    task_rows = "".join(task_rows_list)
+    audit_rows = "".join(
+        f'<tr><td>{_ts(a.get("ts") or 0)}</td><td>{html.escape(str(a.get("actor") or ""))}</td>'
+        f'<td><code>{html.escape(str(a.get("action") or ""))}</code></td>'
+        f'<td>{html.escape(str(a.get("target") or ""))}</td>'
+        f'<td class="mono-wrap">{html.escape(str(a.get("detail") or "")[:160])}</td></tr>'
+        for a in (audit_obj.recent(30) if audit_obj is not None else [])
+    )
+    ops_section = (
+        '<div class="panel"><div class="panel-head"><div><h2>补发队列（Outbox）</h2>'
+        f'<p>待补发 {int(ostats.get("pending") or 0)} · 死信 {int(ostats.get("dead") or 0)} · 已送达 {int(ostats.get("delivered") or 0)}。'
+        '模型/网关恢复后会自动补发；死信可在这里人工重试或丢弃。</p></div>'
+        '<div class="panel-actions"><button class="btn ghost sm" onclick="outboxRetry(0,this)">全部重试</button></div></div>'
+        '<table class="compact"><tr><th>#</th><th>创建</th><th>群</th><th>问题</th><th>次数</th><th>状态</th><th>操作</th></tr>'
+        + (outbox_rows or '<tr><td colspan=7 class="muted">补发队列为空</td></tr>')
+        + '</table></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>任务中心</h2>'
+        '<p>最近 30 条处理任务：正在回答、完成或失败都会记录，用来判断是否卡住/超时。</p></div></div>'
+        '<table class="compact"><tr><th>#</th><th>类型</th><th>群</th><th>问题</th><th>状态</th><th>开始</th><th>详情</th></tr>'
+        + (task_rows or '<tr><td colspan=7 class="muted">暂无任务记录</td></tr>')
+        + '</table></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>操作审计</h2>'
+        '<p>控制台动作（记忆、草稿、重试、备份等）的最近记录，便于回溯谁改了什么。</p></div></div>'
+        '<table class="compact"><tr><th>时间</th><th>操作者</th><th>动作</th><th>对象</th><th>结果摘要</th></tr>'
+        + (audit_rows or '<tr><td colspan=5 class="muted">暂无审计记录</td></tr>')
+        + '</table></div>'
+    )
+
     insights_section = (
         health_html
-        + '<div class="panel"><div class="panel-head"><div><h2>评测看板（近 7 天）</h2>'
-        '<p>每轮回答后自动自评：引用是否可验证、是否答非所问、降级/犹豫/空白等。'
-        f'{"主要问题：" + issues_html if issues_html else "暂无自评问题。"}</p></div>'
-        '<div class="panel-actions">'
+        + funnel_html
+        + '<div class="panel"><div class="panel-head"><div><h2>评测看板（近 ' + str(insight_days) + ' 天）</h2>'
+        '<p>规则自检看引用/空白/降级/犹豫；语义复核由模型对照资料独立判断是否答歪。'
+        + (f'主要问题：{issues_html}' if issues_html else '暂无规则自检问题。')
+        + '</p></div><div class="panel-actions">'
         '<button class="btn ghost sm" onclick="insightsAction(\'analytics.weekly\',{},this)">预览周报</button>'
         '<button class="btn ghost sm" onclick="insightsAction(\'analytics.maintenance\',{},this)">立即维护</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.review\',{limit:3},this)">语义复核</button>'
         '</div></div>'
+        f'<div class="frow" style="flex-wrap:wrap">{day_chips}</div>'
+        f'<div class="frow" style="flex-wrap:wrap;margin-top:6px">{group_chips or "<span class=muted>还没有已知群</span>"}</div>'
         + dash_kpi
-        + (f'<table class="compact"><tr><th>日期</th><th>问答</th><th>降级</th><th>自评通过</th></tr>{daily_rows}</table>'
-           if daily_rows else '<p class="muted">还没有自评数据。</p>')
+        + (f'<table class="compact"><tr><th>日期</th><th>问答</th><th>降级</th><th>规则通过</th></tr>{daily_rows}</table>'
+           if daily_rows else '<p class="muted">还没有评测数据。</p>')
         + '</div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>最近异常回答</h2>'
+        '<p>规则自检未通过或语义复核不通过；点「查看」看回答全文、问题项与处置入口。</p></div></div>'
+        '<table class="compact"><tr><th>时间</th><th>群</th><th>问题 / 问题项</th><th>规则自检</th><th>语义复核</th><th></th></tr>'
+        + (failed_rows or '<tr><td colspan=6 class="muted">暂无异常</td></tr>')
+        + '</table></div>'
         + '<div class="panel"><div class="panel-head"><div><h2>FAQ 草稿审核</h2>'
-        '<p>来自未命中与差评问题聚类；只生成草稿，人工确认答案后才会进入检索。</p></div>'
+        '<p>来自未命中与差评聚类；编辑答案后可「试答」看命中文档/意图，再通过入库或发到测试群验证。</p></div>'
         '<div class="panel-actions"><button class="btn sm" onclick="insightsAction(\'faqdraft.generate\',{},this)">从缺口生成草稿</button></div></div>'
-        '<table class="compact"><tr><th>#</th><th>问题</th><th>次数</th><th>答案</th><th>操作</th></tr>'
-        + (draft_rows or '<tr><td colspan=5 class="muted">暂时没有待审核草稿</td></tr>')
+        '<table class="compact"><tr><th>#</th><th>问题 / 样例</th><th>次数</th><th>答案预览</th><th>操作</th></tr>'
+        + (draft_rows_html or '<tr><td colspan=5 class="muted">暂时没有待审核草稿</td></tr>')
         + '</table></div>'
-        + '<div class="panel"><div class="panel-head"><div><h2>群记忆与用户画像</h2>'
-        '<p>群级长期事实、FAQ、备注；模型回答时自动注入，管理员可随时修正。</p></div>'
-        '<div class="panel-actions"><button class="btn sm" onclick="addMemory('
-        + html.escape(_json.dumps(insight_group), quote=True)
-        + ',this)">新增记忆</button></div></div>'
-        f'<div class="frow" style="flex-wrap:wrap">{insight_group_chips or "<span class=muted>还没有已知群</span>"}</div>'
-        '<table class="compact"><tr><th>#</th><th>类型</th><th>内容</th><th>来源</th><th>置顶</th><th>操作</th></tr>'
-        + (mem_rows or '<tr><td colspan=6 class="muted">这个群还没有长期记忆</td></tr>')
-        + '</table></div>'
-        + '<div class="panel"><div class="panel-head"><div><h2>最近自评异常</h2>'
-        '<p>自评没通过的问答，用于复盘补 FAQ / 调提示词。</p></div></div>'
-        '<table class="compact"><tr><th>时间</th><th>问题</th><th>状态</th><th>问题项</th></tr>'
-        + (failed_rows or '<tr><td colspan=4 class="muted">暂无异常</td></tr>')
-        + '</table></div>'
+        + mem_section
+        + ops_section
     )
 
     sections = {

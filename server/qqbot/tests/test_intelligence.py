@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -8,7 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from meowbot import analytics, humanize, intents, memory, operations, persona, richmedia, webtool
+from meowbot import (
+    alerts, analytics, audit, engine as engine_mod, humanize, intents, llm, memory,
+    operations, outbox as outbox_mod, persona, richmedia, webtool,
+)
 
 
 class HumanizeTest(unittest.TestCase):
@@ -241,6 +245,176 @@ class NewIntentTest(unittest.TestCase):
         # 诊断类“转码很卡怎么办”交给模型 + 文档，不应被直答抢走
         hit = intents.match("转码很卡怎么办")
         self.assertFalse(bool(hit and hit.direct))
+
+
+class GuardAndJudgeTest(unittest.TestCase):
+    def test_quick_guard(self):
+        canonical = "打开设置 → 应用管理 → 安装，然后访问 https://meow.example/guide/install.html 查看步骤。"
+        ok, reason = engine_mod.Engine._quick_guard(
+            canonical,
+            "先打开设置里的应用管理点安装，详细图文看 https://meow.example/guide/install.html 。",
+        )
+        self.assertTrue(ok, reason)
+        bad, reason = engine_mod.Engine._quick_guard(canonical, "你可以试试重启设备。")
+        self.assertFalse(bad)
+        self.assertEqual(reason, "missing_link")
+        bad_link, reason = engine_mod.Engine._quick_guard(canonical, "完全无关的答案，什么都不提。")
+        self.assertFalse(bad_link)
+
+    def test_judge_answer_parses_json(self):
+        cfg = SimpleNamespace()
+        with patch.object(llm, "deployments", return_value=[object()]), patch.object(
+            llm, "chat", return_value={"content": '```json\n{"ok": false, "issues": "答非所问", "reason": "没回答安装步骤"}\n```'}
+        ):
+            verdict = llm.judge_answer(cfg, "怎么安装", "去重启", "安装文档")
+        self.assertIsNotNone(verdict)
+        self.assertFalse(verdict["ok"])
+        self.assertEqual(verdict["issues"], ["答非所问"])
+        with patch.object(llm, "deployments", return_value=[object()]), patch.object(
+            llm, "chat", return_value={"content": "不是 JSON"}
+        ):
+            self.assertIsNone(llm.judge_answer(cfg, "q", "a"))
+
+
+class GovernanceExtendedTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_memory_soft_delete_preview_and_shared(self):
+        store = memory.GroupMemoryStore(self.root / "m.sqlite3")
+        self.addCleanup(store.close)
+        mid = store.add_memory("g1", "安装应用要去设置里的应用管理", kind="fact", pinned=True)
+        self.assertTrue(store.delete_memory(mid, "g1"))
+        self.assertEqual(store.list_memories("g1"), [])
+        deleted = store.list_memories("g1", deleted_only=True)
+        self.assertEqual(len(deleted), 1)
+        self.assertTrue(deleted[0]["deleted"])
+        self.assertTrue(store.restore_memory(mid, "g1"))
+        self.assertEqual(len(store.list_memories("g1")), 1)
+        store.observe_user("g1", "u1")
+        preview = store.injection_preview("g1", "u1", "怎么安装应用")
+        self.assertIn("安装应用", preview["text"])
+        self.assertIn(mid, preview["memory_ids"])
+        self.assertIn("relationship", preview)
+        self.assertTrue(store.list_user_stats("g1"))
+
+        sid = store.add_shared_memory("安装通用步骤，联系 QQ 123456789 或 @张三 看 openid ABCD1234ABCD1234EF")
+        self.assertGreater(sid, 0)
+        content = store.list_shared_memories()[0]["content"]
+        self.assertNotIn("123456789", content)
+        self.assertNotIn("@张三", content)
+        self.assertNotIn("ABCD1234ABCD1234EF", content)
+        self.assertIn("[已脱敏]", content)
+        self.assertTrue(store.delete_shared_memory(sid))
+
+    def test_analytics_judge_and_faq_draft_extended(self):
+        metrics = analytics.MetricsStore(self.root / "a.sqlite3")
+        self.addCleanup(metrics.close)
+        metrics.record_eval(
+            group="g1", user="u1", question="怎么安装应用",
+            answer="完整回答内容示例",
+            meta={"status": "agent", "faq_guard": "passed", "total_ms": 100},
+        )
+        pending = metrics.pending_judges(5)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["answer"], "完整回答内容示例")
+        self.assertTrue(metrics.record_judge(pending[0]["id"], False, ["off_topic"], "答歪了", "done"))
+        ev = metrics.get_eval(pending[0]["id"])
+        self.assertFalse(ev["judge_ok"])
+        self.assertEqual(ev["faq_guard"], "passed")
+        dash = metrics.dashboard(days=7, group="g1")
+        self.assertEqual(dash["judge_total"], 1)
+        self.assertEqual(dash["judge_pass_rate"], 0.0)
+        self.assertEqual(dash["judge_issue_rate"], 1.0)
+
+        draft = metrics.add_faq_draft(
+            "怎么导入源", "打开设置 → 源管理 → 导入", source="miss",
+            samples=["源怎么导入", "如何导入源"],
+            evidence=[{"source": "guide/source.md", "score": 9.2}],
+        )
+        item = metrics.get_faq_draft(draft["id"])
+        self.assertEqual(item["samples"], ["源怎么导入", "如何导入源"])
+        self.assertEqual(item["evidence"][0]["source"], "guide/source.md")
+        self.assertTrue(metrics.delete_faq_draft(draft["id"]))
+        self.assertEqual(metrics.list_faq_drafts("draft"), [])
+        self.assertTrue(metrics.list_faq_drafts("deleted"))
+
+    def test_outbox_admin_operations(self):
+        box = outbox_mod.OutboxStore(self.root / "o.sqlite3", ttl=600, max_attempts=3)
+        self.addCleanup(box.close)
+        row_id = box.enqueue(group="g1", member="u1", msg_id="m1", text="回答", question="问题")
+        self.assertEqual(box.pending_count(), 1)
+        self.assertEqual(box.stats()["pending"], 1)
+        recent = box.recent(10)
+        self.assertEqual(recent[0]["id"], row_id)
+        self.assertEqual(recent[0]["status"], "")
+        self.assertEqual(box.retry(row_id), 1)
+        self.assertTrue(box.discard(row_id))
+        self.assertEqual(box.pending_count(), 0)
+
+    def test_health_backup_alerts_and_audit(self):
+        box = outbox_mod.OutboxStore(self.root / "o.sqlite3", ttl=600, max_attempts=1)
+        self.addCleanup(box.close)
+        box.enqueue(group="g1", member="u1", msg_id="m1", text="回答", question="问题")
+        status = SimpleNamespace(
+            gateway_ready=True, gateway_paused=False, last_event_at=time.time(),
+            last_error="", faq=None, outbox=box, metrics=None, memory=None,
+            snapshot=lambda: {"gateway_ready": True, "last_error": ""},
+        )
+        snap = operations.health_snapshot(status, outbox=box)
+        self.assertEqual(snap["outbox_pending"], 1)
+        self.assertIn("待补发消息 1 条", snap["issues"])
+        self.assertTrue(snap["issues"])
+
+        # backup_state 在线备份 sqlite 并保留有限份
+        conn = sqlite3.connect(str(self.root / "state_demo.sqlite3"))
+        conn.execute("CREATE TABLE t(x)")
+        conn.execute("INSERT INTO t VALUES(1)")
+        conn.commit()
+        res = operations.backup_state(self.root, keep=2)
+        self.assertGreaterEqual(res["files"], 1)
+        self.assertTrue(Path(res["path"]).exists())
+        self.assertTrue(list(Path(res["path"]).glob("state_demo.sqlite3")))
+        conn.close()
+
+        # audit 记录
+        log = audit.AuditLog(self.root / "audit.sqlite3")
+        self.addCleanup(log.close)
+        self.assertGreater(log.record("memory.add", "g1", '{"ok":true}'), 0)
+        self.assertEqual(log.recent(5)[0]["action"], "memory.add")
+
+    def test_alerts_pending_and_recovery(self):
+        box = outbox_mod.OutboxStore(self.root / "o.sqlite3", ttl=600, max_attempts=1)
+        self.addCleanup(box.close)
+        box.enqueue(group="g1", member="u1", msg_id="m1", text="回答")
+        status = SimpleNamespace(
+            gateway_ready=True, gateway_paused=False, last_event_at=time.time(),
+            last_error="", faq=None, outbox=box, metrics=None, memory=None,
+            snapshot=lambda: {"gateway_ready": True, "last_error": ""},
+        )
+        settings = SimpleNamespace(
+            value=lambda key: {"alert_enabled": True, "alert_groups": "g1"}.get(key, "")
+        )
+        service = alerts.AlertService(SimpleNamespace(), settings, status)
+        sent: list[tuple[str, str]] = []
+
+        async def send(group, text):
+            sent.append((group, text))
+
+        import asyncio
+
+        async def scenario():
+            await service.check(send)
+            self.assertTrue(any("待补发" in text for _, text in sent))
+            for row in box.recent(5):
+                box.discard(row["id"])
+            service._last_sent.clear()
+            await service.check(send)
+            self.assertTrue(any("已恢复" in text for _, text in sent))
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

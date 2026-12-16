@@ -219,7 +219,10 @@ class ModelFirstTest(unittest.TestCase):
         self.assertIn("高频问题手册直答", captured["system"])
         self.assertIn("按你的设备选一条路装", captured["system"])
         self.assertIn("官方文档片段", captured["system"])
-        self.assertIn("看你的设备选", answer.text)
+        # 模型改写时漏掉手册关键链接/步骤会被 FAQ 守门拉回手册原文
+        self.assertEqual(answer.meta.get("faq_guard"), "fallback")
+        self.assertIn("按你的设备选一条路装", answer.text)
+        self.assertIn("https://upchr.github.io/meow/guide/quick-start.html", answer.text)
         self.assertIn("guide/quick-start", answer.text)
 
     def test_direct_intent_blocks_unnecessary_ask_user(self):
@@ -240,7 +243,8 @@ class ModelFirstTest(unittest.TestCase):
         self.assertEqual(answer.meta["status"], "agent")
         self.assertEqual(chat.call_count, 2)
         self.assertNotIn("你用的是哪种设备", answer.text)
-        self.assertIn("看你用什么设备", answer.text)
+        self.assertEqual(answer.meta.get("faq_guard"), "fallback")
+        self.assertIn("按你的设备选一条路装", answer.text)
         self.assertIn("ask_user", answer.meta["tools"])
         second_messages = chat.call_args_list[1].args[1]
         self.assertIn("不需要追问设备", second_messages[-1]["content"])

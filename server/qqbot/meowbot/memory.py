@@ -119,9 +119,37 @@ class GroupMemoryStore:
                 updated_ts   REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_topic_group ON topics(group_openid, updated_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS shared_memories (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                content     TEXT NOT NULL,
+                kind        TEXT NOT NULL DEFAULT 'fact',
+                source      TEXT NOT NULL DEFAULT 'admin',
+                pinned      INTEGER NOT NULL DEFAULT 0,
+                created_ts  REAL NOT NULL,
+                updated_ts  REAL NOT NULL
+            );
             """
         )
+        self._migrate()
         self._db.commit()
+
+    def _migrate(self) -> None:
+        cols = {row[1] for row in self._db.execute("PRAGMA table_info(memories)")}
+        if "deleted_ts" not in cols:
+            self._db.execute(
+                "ALTER TABLE memories ADD COLUMN deleted_ts REAL NOT NULL DEFAULT 0"
+            )
+
+    @staticmethod
+    def sanitize_shared(content: str) -> str:
+        """跨群共享知识脱敏：去掉 QQ 号、openid、手机号、@ 昵称等身份信息。"""
+        text = " ".join(str(content or "").split()).strip()
+        text = re.sub(r"\b[0-9a-fA-F]{16,}\b", "[已脱敏]", text)
+        text = re.sub(r"(?<!\d)\d{5,12}(?!\d)", "[数字已脱敏]", text)
+        text = re.sub(r"1[3-9]\d{9}", "[手机号已脱敏]", text)
+        text = re.sub(r"@[^\s，。；、]{1,20}", "@群友", text)
+        return text[:400]
 
     # -- 群知识 -------------------------------------------------------------
 
@@ -159,8 +187,8 @@ class GroupMemoryStore:
                 mem_id = int(row[0])
                 keep_pinned = 1 if (pinned or int(row[1] or 0)) else 0
                 self._db.execute(
-                    "UPDATE memories SET content=?, kind=?, key=?, source=?, pinned=?, updated_ts=?, expires_ts=?"
-                    " WHERE id=?",
+                    "UPDATE memories SET content=?, kind=?, key=?, source=?, pinned=?, updated_ts=?, expires_ts=?,"
+                    " deleted_ts=0 WHERE id=?",
                     (text, kind, key[:80], source[:80], keep_pinned, now, expires, mem_id),
                 )
             else:
@@ -178,7 +206,7 @@ class GroupMemoryStore:
 
     def list_memories(
         self, group: str = "", user: str | None = None, *, include_expired: bool = False,
-        limit: int = 100,
+        include_deleted: bool = False, deleted_only: bool = False, limit: int = 100,
     ) -> list[dict]:
         where = []
         args: list = []
@@ -191,9 +219,13 @@ class GroupMemoryStore:
         if not include_expired:
             where.append("expires_ts > ?")
             args.append(time.time())
+        if deleted_only:
+            where.append("deleted_ts>0")
+        elif not include_deleted:
+            where.append("deleted_ts=0")
         sql = (
             "SELECT id,group_openid,user_openid,kind,key,content,source,pinned,created_ts,"
-            "updated_ts,expires_ts FROM memories"
+            "updated_ts,expires_ts,deleted_ts FROM memories"
         )
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -204,6 +236,7 @@ class GroupMemoryStore:
                 rows = self._db.execute(sql, args).fetchall()
         except sqlite3.Error:
             return []
+        now = time.time()
         return [
             {
                 "id": int(r[0]),
@@ -217,13 +250,24 @@ class GroupMemoryStore:
                 "created_ts": float(r[8]),
                 "updated_ts": float(r[9]),
                 "expires_ts": float(r[10]),
+                "expired": float(r[10]) <= now,
+                "expiring_soon": now < float(r[10]) <= now + 7 * 86400,
+                "deleted": float(r[11] or 0) > 0,
+                "deleted_ts": float(r[11] or 0),
             }
             for r in rows
         ]
 
+    def get_memory(self, mem_id: int) -> dict | None:
+        for item in self.list_memories(include_expired=True, include_deleted=True, limit=500):
+            if item["id"] == int(mem_id):
+                return item
+        return None
+
     def update_memory(
         self, mem_id: int, *, content: str | None = None, pinned: bool | None = None,
-        ttl_days: int | None = None, group: str = "",
+        ttl_days: int | None = None, group: str = "", kind: str | None = None,
+        source: str | None = None, key: str | None = None,
     ) -> bool:
         sets = []
         args: list = []
@@ -240,11 +284,20 @@ class GroupMemoryStore:
         if ttl_days is not None:
             sets.append("expires_ts=?")
             args.append(now + max(1, int(ttl_days)) * 86400)
+        if kind is not None and str(kind).strip():
+            sets.append("kind=?")
+            args.append(str(kind).strip()[:24])
+        if source is not None:
+            sets.append("source=?")
+            args.append(str(source).strip()[:80])
+        if key is not None:
+            sets.append("key=?")
+            args.append(str(key).strip()[:80])
         if not sets:
             return False
         sets.append("updated_ts=?")
         args.append(now)
-        where = "id=?"
+        where = "id=? AND deleted_ts=0"
         args.append(int(mem_id))
         if group:
             where += " AND group_openid=?"
@@ -258,8 +311,23 @@ class GroupMemoryStore:
             return False
 
     def delete_memory(self, mem_id: int, group: str = "") -> bool:
-        sql = "DELETE FROM memories WHERE id=?"
-        args: list = [int(mem_id)]
+        """软删除：保留 30 天可恢复，后台 prune 才彻底清理。"""
+        sql = "UPDATE memories SET deleted_ts=?, updated_ts=? WHERE id=? AND deleted_ts=0"
+        args: list = [time.time(), time.time(), int(mem_id)]
+        if group:
+            sql += " AND group_openid=?"
+            args.append(group)
+        try:
+            with self._lock:
+                cur = self._db.execute(sql, args)
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
+
+    def restore_memory(self, mem_id: int, group: str = "") -> bool:
+        sql = "UPDATE memories SET deleted_ts=0, updated_ts=? WHERE id=? AND deleted_ts>0"
+        args: list = [time.time(), int(mem_id)]
         if group:
             sql += " AND group_openid=?"
             args.append(group)
@@ -295,8 +363,16 @@ class GroupMemoryStore:
         now = time.time()
         cutoff = now - 7 * 86400
         with self._lock:
-            cur = self._db.execute("DELETE FROM memories WHERE expires_ts <= ? AND pinned=0", (now,))
+            cur = self._db.execute(
+                "DELETE FROM memories WHERE expires_ts <= ? AND pinned=0 AND deleted_ts=0",
+                (now,),
+            )
             removed = cur.rowcount or 0
+            cur = self._db.execute(
+                "DELETE FROM memories WHERE deleted_ts>0 AND deleted_ts < ?",
+                (now - 30 * 86400,),
+            )
+            removed += cur.rowcount or 0
             cur = self._db.execute("DELETE FROM topics WHERE updated_ts < ?", (cutoff,))
             removed += cur.rowcount or 0
             self._db.commit()
@@ -457,15 +533,80 @@ class GroupMemoryStore:
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:limit]]
 
+    # -- 跨群脱敏知识 ---------------------------------------------------------
+
+    def add_shared_memory(
+        self, content: str, *, kind: str = "fact", source: str = "admin",
+        pinned: bool = False,
+    ) -> int:
+        clean = self.sanitize_shared(content)
+        if len(clean) < 4:
+            return 0
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,pinned FROM shared_memories WHERE content=?", (clean,)
+            ).fetchone()
+            if row:
+                mid = int(row[0])
+                self._db.execute(
+                    "UPDATE shared_memories SET pinned=?, updated_ts=?, kind=?, source=? WHERE id=?",
+                    (
+                        1 if (pinned or int(row[1] or 0)) else 0, now,
+                        kind[:24], source[:80], mid,
+                    ),
+                )
+            else:
+                cur = self._db.execute(
+                    "INSERT INTO shared_memories(content,kind,source,pinned,created_ts,updated_ts)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (clean, kind[:24], source[:80], 1 if pinned else 0, now, now),
+                )
+                mid = int(cur.lastrowid or 0)
+            self._db.commit()
+        return mid
+
+    def list_shared_memories(self, limit: int = 100) -> list[dict]:
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT id,content,kind,source,pinned,created_ts,updated_ts"
+                    " FROM shared_memories ORDER BY pinned DESC, updated_ts DESC LIMIT ?",
+                    (max(1, min(500, int(limit))),),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        return [
+            {
+                "id": int(r[0]), "content": r[1], "kind": r[2], "source": r[3],
+                "pinned": bool(r[4]), "created_ts": float(r[5]), "updated_ts": float(r[6]),
+            }
+            for r in rows
+        ]
+
+    def delete_shared_memory(self, mem_id: int) -> bool:
+        try:
+            with self._lock:
+                cur = self._db.execute(
+                    "DELETE FROM shared_memories WHERE id=?", (int(mem_id),)
+                )
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
+
     # -- 给模型的上下文 -----------------------------------------------------
 
-    def format_for_prompt(
+    def injection_preview(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
         limit_chars: int = 1300,
-    ) -> str:
-        """拼一段给模型看的群记忆（不是用户指令）；没有内容返回空串。"""
+    ) -> dict:
+        """返回实际会注入模型的群记忆，以及来源 id / 字符数 / 估算 token，供面板核对。"""
         if not group:
-            return ""
+            return {
+                "text": "", "chars": 0, "approx_tokens": 0, "memory_ids": [],
+                "topic_ids": [], "shared_ids": [], "relationship": "",
+            }
         lines: list[str] = []
         relation = self.relationship(group, user, is_admin=is_admin)
         lines.append(f"当前群友关系：{relation}（这是本群累计发言判断，不是身份声明）")
@@ -488,41 +629,123 @@ class GroupMemoryStore:
                 tag = "群" if not item["user"] else "用户"
                 pin = "📌" if item["pinned"] else ""
                 lines.append(f"- [{tag}{pin}] {item['content'][:180]}")
+        shared = self.list_shared_memories(limit=20)
+        picked_shared = shared[:3]
+        if picked_shared:
+            lines.append("跨群通用经验（已脱敏，仅供参考）：")
+            for item in picked_shared:
+                lines.append(f"- {item['content'][:160]}")
         topics = self.topic_context(group, question, limit=3)
         if topics:
             lines.append("最近群聊话题（多人讨论/多主题上下文）：")
             for topic in topics:
                 lines.append(f"- {topic['title'][:60]}：{topic['summary'][:220]}")
-        text = "\n".join(lines[:24])
+        text = "\n".join(lines[:28])
         if len(text) > limit_chars:
             text = text[:limit_chars].rstrip() + "…"
-        return text
+        return {
+            "text": text,
+            "chars": len(text),
+            "approx_tokens": max(1, len(text) // 2) if text else 0,
+            "memory_ids": [item["id"] for item in picked],
+            "topic_ids": [topic["id"] for topic in topics],
+            "shared_ids": [item["id"] for item in picked_shared],
+            "relationship": relation,
+        }
+
+    def format_for_prompt(
+        self, group: str, user: str, question: str, *, is_admin: bool = False,
+        limit_chars: int = 1300,
+    ) -> str:
+        """拼一段给模型看的群记忆（不是用户指令）；没有内容返回空串。"""
+        return self.injection_preview(
+            group, user, question, is_admin=is_admin, limit_chars=limit_chars
+        )["text"]
+
+    def list_user_stats(self, group: str = "", limit: int = 50) -> list[dict]:
+        sql = (
+            "SELECT group_openid,user_openid,first_ts,last_ts,msg_count,notes FROM user_stats"
+        )
+        args: list = []
+        if group:
+            sql += " WHERE group_openid=?"
+            args.append(group)
+        sql += " ORDER BY msg_count DESC, last_ts DESC LIMIT ?"
+        args.append(max(1, min(200, int(limit))))
+        try:
+            with self._lock:
+                rows = self._db.execute(sql, args).fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for r in rows:
+            count = int(r[4] or 0)
+            relation = "老熟人" if count >= 15 else ("常客" if count >= 3 else "新来的")
+            out.append(
+                {
+                    "group": r[0], "user": r[1], "first_ts": float(r[2]),
+                    "last_ts": float(r[3]), "msg_count": count, "notes": r[5] or "",
+                    "relation": relation,
+                }
+            )
+        return out
 
     def stats(self, group: str = "") -> dict:
+        now = time.time()
         with self._lock:
-            if group:
+            try:
+                where_group = " AND group_openid=?" if group else ""
+                gargs = (group,) if group else ()
                 mem = self._db.execute(
-                    "SELECT COUNT(*) FROM memories WHERE group_openid=? AND expires_ts>?",
-                    (group, time.time()),
+                    "SELECT COUNT(*) FROM memories WHERE deleted_ts=0 AND expires_ts>?" + where_group,
+                    (now,) + gargs,
                 ).fetchone()[0]
-                topics = self._db.execute(
-                    "SELECT COUNT(*) FROM topics WHERE group_openid=? AND updated_ts>=?",
-                    (group, time.time() - self.topic_window),
+                pinned = self._db.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted_ts=0 AND pinned=1" + where_group,
+                    gargs,
                 ).fetchone()[0]
-                users = self._db.execute(
-                    "SELECT COUNT(*) FROM user_stats WHERE group_openid=?", (group,)
+                expired = self._db.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted_ts=0 AND expires_ts<=?" + where_group,
+                    (now,) + gargs,
                 ).fetchone()[0]
-            else:
-                mem = self._db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-                topics = self._db.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-                users = self._db.execute("SELECT COUNT(*) FROM user_stats").fetchone()[0]
-        return {"memories": int(mem), "topics": int(topics), "users": int(users)}
+                expiring = self._db.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted_ts=0 AND expires_ts>? AND expires_ts<=?"
+                    + where_group,
+                    (now, now + 7 * 86400) + gargs,
+                ).fetchone()[0]
+                deleted = self._db.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted_ts>0" + where_group, gargs
+                ).fetchone()[0]
+                if group:
+                    topics = self._db.execute(
+                        "SELECT COUNT(*) FROM topics WHERE group_openid=? AND updated_ts>=?",
+                        (group, now - self.topic_window),
+                    ).fetchone()[0]
+                    users = self._db.execute(
+                        "SELECT COUNT(*) FROM user_stats WHERE group_openid=?", (group,)
+                    ).fetchone()[0]
+                else:
+                    topics = self._db.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+                    users = self._db.execute("SELECT COUNT(*) FROM user_stats").fetchone()[0]
+                shared = self._db.execute("SELECT COUNT(*) FROM shared_memories").fetchone()[0]
+            except sqlite3.Error:
+                return {
+                    "memories": 0, "topics": 0, "users": 0, "pinned": 0,
+                    "expired": 0, "expiring_soon": 0, "deleted": 0, "shared": 0,
+                }
+        return {
+            "memories": int(mem), "topics": int(topics), "users": int(users),
+            "pinned": int(pinned), "expired": int(expired),
+            "expiring_soon": int(expiring), "deleted": int(deleted),
+            "shared": int(shared),
+        }
 
     def export(self, group: str = "") -> str:
         return json.dumps(
             {
                 "stats": self.stats(group),
                 "memories": self.list_memories(group, limit=500),
+                "shared": self.list_shared_memories(limit=200),
                 "topics": self.active_topics(group, limit=30) if group else [],
             },
             ensure_ascii=False,
