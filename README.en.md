@@ -7,9 +7,20 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/upchr/meow/releases/latest"><img src="https://img.shields.io/github/v/release/upchr/meow?label=release" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/upchr/meow?label=license" alt="License" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20fnOS%20%7C%20Docker-2ea44f" alt="Platforms" />
+  <a href="https://github.com/upchr/meow/stargazers"><img src="https://img.shields.io/github/stars/upchr/meow?label=stars" alt="Stars" /></a>
+</p>
+
+<p align="center">
   <a href="https://upchr.github.io/meow/">Docs</a>
   ·
   <a href="https://github.com/upchr/meow/releases/latest">Download</a>
+  ·
+  <a href="https://upchr.github.io/meow/reference/changelog.html">Changelog</a>
+  ·
+  <a href="https://upchr.github.io/meow/reference/contributing.html">Contributing</a>
   ·
   <a href="#community">Community</a>
   ·
@@ -18,41 +29,32 @@
 
 # Meow
 
-> **⚠️ AI end-to-end development notice**
-> Code, documentation, tests and releases in this project are developed end-to-end with AI assistance, and the author has limited capacity to verify every release. Evaluate upgrade risks yourself: file an issue if you hit a problem, or roll back to an earlier version.
+**A cross-platform media client: phone, desktop, TV and NAS share the same sources and playback progress.** Danmaku, live TV, a personal media library, in-app casting and DLNA casting.
 
-A cross-platform media client: **phone, desktop, TV and NAS share the same sources and playback progress**, with danmaku, live TV, a personal media library, in-app casting and DLNA casting.
+- 🎨 **One UI**: the browser, Windows / macOS, iOS and Android TV share a single Vue frontend — identical layout, interactions and settings.
+- ⚙️ **One feature set**: playback, danmaku, live TV, library cache and the AI assistant ship across every client together, with no forks.
+- 🔌 **One source stack**: the same spider jar and config semantics, and the same source pack loads on every client.
 
-One JVM host plus one spider jar serves the browser, Windows / macOS desktop, iOS and Android TV at the same time. The backend loads third-party content sources, aggregates search, danmaku and proxied playback; all clients share the same Vue frontend, with unified features and styling.
-
-> This project ships no content sources. You are responsible for the compliance of what you import. Media, site configs and danmaku all come from third parties and are imported by you; this project only provides playback and loading capabilities.
+> This project ships no content sources; media, site configs and danmaku are imported by you.
 
 <p align="center">
-  <img src="site/docs/public/screenshots/preview-1.jpg" width="32%" alt="Home · Continue watching and categories" />
-  <img src="site/docs/public/screenshots/preview-4.jpg" width="32%" alt="Player · Danmaku and episodes" />
-  <img src="site/docs/public/screenshots/preview-2.jpg" width="32%" alt="Search · Multi-source results" />
+  <img src="docs/screenshots/readme-home.jpg" width="32%" alt="Home · Continue watching and categories" />
+  <img src="docs/screenshots/readme-player.jpg" width="32%" alt="Player · Danmaku and episodes" />
+  <img src="docs/screenshots/readme-search.jpg" width="32%" alt="Search · Multi-source results" />
 </p>
-
-```
-Browser / PC / TV / phone / NAS ──→ one JVM host + one spider jar + one set of config semantics
-                │
-                └─→ all clients share the same Vue frontend (features and styling)
-```
 
 ---
 
 ## What it does
 
-| Area | Capability |
-|---|---|
-| Cross-device state | Favorites, progress, history, watch stats and preferences sync across devices; WebDAV backup and restore |
-| Browse & search | Home recommendations, categories, detail pages, aggregated search, search history, favorites and follow-up updates |
-| Playback | HLS/DASH, resolved playback, automatic/manual line switching, resume, speed control, intro/outro skip, subtitles, picture-in-picture, DLNA |
-| Danmaku & live | Multi-source danmaku fallback, blocking and density control, live channel switching, auto-skip of dead channels, IPTV m3u/txt |
-| Library & cache | WebDAV / local / SMB library, poster scraping, single-episode / whole-season offline cache, resumable downloads |
-| Sources & config | CatVod spider jar, drpy JS, Apple CMS, multi-repo index, `/config.json` import; site health and disable |
-| Settings & AI | Appearance / network / danmaku / playback / search / data maintenance; AI assistant (rules + retrieval + model layer) |
-| Client forms | Web: four containers; PC: plugins + built-in MCP; TV: on-device gateway + remote navigation + QR config, and the same APK also installs on Android phones / tablets |
+1. 🔍 **Find: search every source at once** — Home recommendations, paginated categories and detail pages; aggregated search with result cache and automatic dead-source skipping; search history, favorites and follow-up updates are kept.
+2. ▶️ **Play: click and play, auto-switch when stuck** — HLS / DASH and resolved sources; resume, 0.5–3x speed, intro/outro and mid-roll skip, episode autoplay, subtitles (SRT / ASS / embedded), picture-in-picture and DLNA casting.
+3. 💬 **Danmaku: multi-source fallback, tuned your way** — Aggregated danmaku falls back automatically and can be searched manually; blocking words, density, opacity, size and speed are adjustable and cached locally.
+4. 📺 **Live TV: skip dead channels, switch lines left/right** — Aggregated live sites + IPTV m3u/txt; channel switching, dead-channel skipping and left/right line switching.
+5. 🗂️ **Library & offline: your media, even offline** — WebDAV / local / SMB library with poster scraping and on-demand transcoding; per-episode or whole-season cache with resumable downloads and offline-first playback.
+6. 🔄 **Same state everywhere: start on phone, finish on TV** — Favorites, progress, history, watch stats and preferences sync across devices; WebDAV snapshot backup and restore.
+7. 🤖 **AI assistant: finds media and diagnoses problems** — Queries search, source health, playback URLs, logs and cache to give actionable answers; works locally without a model and scales up when you add one.
+8. 🧩 **Every client: one frontend, same experience** — Web (four Docker containers), Windows / macOS desktop (plugins + built-in MCP + in-app updates), iPhone / iPad, Android TV / projector (on-device gateway + remote navigation + QR config; the same APK also installs on phones / tablets), fnOS.
 
 Known limitations:
 
@@ -70,12 +72,12 @@ All installers are on [GitHub Releases · latest](https://github.com/upchr/meow/
 
 | Device | What to get | How to install |
 |---|---|---|
-| NAS / server / browser | Nothing to download: run the backend with Docker, open `http://<host>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
 | fnOS (Feiniu) | `MeowTV_01_fnos_x86_*.fpk` / `MeowTV_01_fnos_arm_*.fpk` | [fnOS guide](https://upchr.github.io/meow/guide/fnos.html) |
+| Android TV / projector / phone | `MeowTV_02_tv_*.apk` | [TV guide](https://upchr.github.io/meow/guide/tv.html) |
+| iPhone / iPad | `MeowTV_03_ios_*.ipa` (unsigned; self-sign required) | [iPhone / iPad guide](https://upchr.github.io/meow/guide/ios.html) |
 | Windows | `MeowTV_04_win_setup_*.exe` (installer) / `MeowTV_04_win_portable_*.zip` (portable) | [PC guide](https://upchr.github.io/meow/guide/pc.html) |
 | macOS | `MeowTV_05_macos_arm64_*.dmg` (Apple silicon) / `MeowTV_05_macos_x64_*.dmg` (Intel) | [macOS guide](https://upchr.github.io/meow/guide/macos.html) |
-| iPhone / iPad | `MeowTV_03_ios_*.ipa` (unsigned; self-sign required) | [iPhone / iPad guide](https://upchr.github.io/meow/guide/ios.html) |
-| Android TV / projector / phone | `MeowTV_02_tv_*.apk` | [TV guide](https://upchr.github.io/meow/guide/tv.html) |
+| NAS / server / browser | Nothing to download: run the backend with Docker, open `http://<host>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
 
 Not sure which one? See [Quick start · choose a route](https://upchr.github.io/meow/guide/quick-start.html). Full asset list and checksums: [Downloads & versions](https://upchr.github.io/meow/reference/downloads.html).
 
@@ -89,6 +91,8 @@ For build, source-pack and deployment details, see the [docs site](https://upchr
 
 Source packs are prepared by you; the repo ships no site config, spider jar or third-party token. Compatible with CatVod / TVBox / Fongmi spider jars, drpy `.js`, Apple CMS direct, multi-repo index and `/config.json`.
 
+Import entry: `Settings → 搜索与源` (Search & Sources): enter the config URL → Read → Confirm import. For TV local execution use `Settings → 本机执行` to start the on-device gateway or import to device.
+
 Import steps, config format reference and validation scripts:
 
 - [Import source pack](https://upchr.github.io/meow/guide/source-pack.html)
@@ -101,18 +105,39 @@ Import steps, config format reference and validation scripts:
 
 ```
 meow/
-├── client/          frontend + desktop shell + TV shell
+├── client/          frontend + client shells
 │   ├── apps/web/       Vue 3 + TypeScript + Vite + Tailwind v4
-│   ├── apps/desktop/   Tauri 2 shell
+│   ├── apps/desktop/   Tauri 2 shell (Windows / macOS)
 │   ├── apps/tv/        Android WebView shell + on-device ExoPlayer + local jar execution
+│   ├── apps/ios/       iOS shell (in-app OpenJDK + the same frontend)
+│   ├── apps/fnos/      fnOS suite (meowd + fpk packaging)
 │   └── brand/          single source of icons (SVG) + generation scripts
-├── server/          backend host, drpy runtime, plugin builds
+├── server/          backend host, source runtimes, plugin builds
+│   ├── host/           ApiServer.java + routes + android.* stubs
+│   ├── drpy/           external drpy Node runtime
+│   ├── pyrt/           Python source runtime
+│   └── qqbot/          QQ group assistant bot (deployed separately)
 ├── site/            docs site (VitePress)
 ├── deploy/          Docker, compose, standalone and release scripts
 └── data/            runtime data mount
 ```
 
 `node_modules/`, `build/`, `data/` and other local artifacts are not committed.
+
+<details>
+<summary><strong>Local development & build</strong> (click to expand)</summary>
+
+```bash
+# Backend: build and start on 127.0.0.1:9979
+cd server/host && ./build.bat && ./start-api.bat
+
+# Frontend: Vite proxies /api to 127.0.0.1:9979 by default
+cd client && pnpm install && pnpm dev
+```
+
+See the [developer docs](https://upchr.github.io/meow/dev/) for architecture, build and deployment details.
+
+</details>
 
 ---
 
@@ -179,11 +204,13 @@ This project is open source under [GNU General Public License v3.0](LICENSE) (GP
 - The "猫窝 / Meow" name and icons are not covered by the GPL; modified versions must use a different name and icon.
 - This project ships no content sources; you are responsible for the compliance of what you import.
 
+> **AI end-to-end development notice**: code, documentation, tests and releases in this project are developed end-to-end with AI assistance, and the author has limited capacity to verify every release. Evaluate upgrade risks yourself; file an issue or roll back to an earlier version if you hit a problem.
+
 ---
 
 ## Community
 
-For usage questions and bug reports, scan the QR code to join 猫窝 MeowTV (QQ group: 93217947), or [click to join the group chat](https://qm.qq.com/q/jSIVeE6uAw):
+For usage questions and bug reports, join 猫窝 MeowTV (QQ group 93217947), or [click to join the group chat](https://qm.qq.com/q/jSIVeE6uAw). If you find it useful, a Star ⭐ is appreciated.
 
 <p align="center">
   <img src="docs/qq-group.png" width="300" alt="MeowTV QQ group QR code (group 93217947)" />

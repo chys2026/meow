@@ -7,9 +7,20 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/upchr/meow/releases/latest"><img src="https://img.shields.io/github/v/release/upchr/meow?label=release" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/upchr/meow?label=license" alt="License" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Android%20%7C%20fnOS%20%7C%20Docker-2ea44f" alt="Platforms" />
+  <a href="https://github.com/upchr/meow/stargazers"><img src="https://img.shields.io/github/stars/upchr/meow?label=stars" alt="Stars" /></a>
+</p>
+
+<p align="center">
   <a href="https://upchr.github.io/meow/">文档站</a>
   ·
   <a href="https://github.com/upchr/meow/releases/latest">下载</a>
+  ·
+  <a href="https://upchr.github.io/meow/reference/changelog.html">更新日志</a>
+  ·
+  <a href="https://upchr.github.io/meow/reference/contributing.html">参与贡献</a>
   ·
   <a href="#交流群">交流群</a>
   ·
@@ -18,41 +29,32 @@
 
 # 猫窝 Meow
 
-> **⚠️ AI 全链路开发声明**
-> 本项目的代码、文档、测试与发版流程全程由 AI 驱动完成，作者精力有限无法逐版本验证！版本升级请自行斟酌风险：如遇问题可提issue反馈或降低版本处理。
+**跨端影视客户端：手机、电脑、电视、NAS 同源同进度。** 支持弹幕、直播、个人片库、应用内投屏与 DLNA 投屏。
 
-跨端影视客户端：**手机、电脑、电视、NAS 同源同进度**，支持弹幕、直播、个人片库、应用内投屏与 DLNA 投屏等。
+- 🎨 **同一份 UI**：浏览器、Windows / macOS、iOS、Android TV 共用一套 Vue 前端，界面、交互与设置一致。
+- ⚙️ **同一套功能**：播放、弹幕、直播、片库缓存、AI 助手各端同步迭代，不分叉。
+- 🔌 **同一份源能力**：同一套 spider jar 与配置语义，同一份源包各端都能加载。
 
-同一套 JVM 宿主 + 同一份 spider jar，同时服务浏览器、Windows｜macOS 桌面端、iOS 和 Android TV。后端负责加载第三方内容源、聚合搜索、弹幕聚合与代理播放；各端共用同一份 Vue 前端，功能、风格样式统一！
-
-> 本项目不提供任何内容源，用户自行承担合规责任。影视内容、站点配置与弹幕数据均来自第三方，由用户自行导入；本项目只提供播放与加载能力。
+> 本项目不提供任何内容源；影视内容、站点配置与弹幕数据由用户自行导入。
 
 <p align="center">
-  <img src="site/docs/public/screenshots/preview-1.jpg" width="32%" alt="首页 · 继续观看与分类" />
-  <img src="site/docs/public/screenshots/preview-4.jpg" width="32%" alt="播放 · 弹幕与选集" />
-  <img src="site/docs/public/screenshots/preview-2.jpg" width="32%" alt="搜索 · 多源结果" />
+  <img src="docs/screenshots/readme-home.jpg" width="32%" alt="首页 · 继续观看与分类" />
+  <img src="docs/screenshots/readme-player.jpg" width="32%" alt="播放 · 弹幕与选集" />
+  <img src="docs/screenshots/readme-search.jpg" width="32%" alt="搜索 · 多源结果" />
 </p>
-
-```
-浏览器 / PC / 电视 / 手机 / NAS ──→ 同一个 JVM 宿主 + 同一份 spider jar + 同一套配置语义
-                │
-                └─→ 各端共用同一份 Vue 前端（功能、风格统一）
-```
 
 ---
 
 ## 能做什么
 
-| 模块 | 能力 |
-|---|---|
-| 跨端同源 | 收藏、进度、历史、观看统计与偏好跨端同步；WebDAV 备份与恢复 |
-| 浏览与搜索 | 首页推荐、分类、详情、聚合搜索、搜索历史、收藏与追剧更新 |
-| 播放 | HLS/DASH、解析播放、自动/手动换线、续播、倍速、片头尾跳过、字幕、画中画、DLNA |
-| 弹幕与直播 | 多源弹幕降级、屏蔽与密度控制、直播换台、坏台自动跳过、IPTV m3u/txt |
-| 片库与缓存 | WebDAV / 本地 / SMB 片库、海报刮削、单集/整季离线缓存、断点续传 |
-| 源与配置 | CatVod spider jar、drpy JS、苹果CMS、多仓索引、`/config.json` 导入；站点健康与停用 |
-| 设置与 AI | 外观/网络/弹幕/播放/搜索/数据维护；AI 助手（规则 + 检索 + 模型层） |
-| 多端形态 | Web 四容器；PC 插件化 + 内置 MCP；TV 端内网关 + 遥控导航 + 扫码配置，同一 APK 也可装手机/平板 |
+1. 🔍 **找片：一次搜遍多个源** —— 首页推荐、分类分页与详情；跨源聚合搜索带结果缓存、失效源自动跳过，搜索历史、收藏与追更都记着。
+2. ▶️ **播放：点开就播，卡了自动换线** —— HLS / DASH 与解析源；续播、0.5–3x 倍速、片头尾与中插跳过、选集连播、字幕（SRT / ASS / 内嵌）、画中画、DLNA 投屏。
+3. 💬 **弹幕：多源兜底，样式随你调** —— 聚合弹幕自动降级，找不到可手动搜；屏蔽词、密度、透明度、字号、速度可调，本地缓存。
+4. 📺 **直播：坏台自动跳，线路左右换** —— 站点聚合直播 + IPTV m3u/txt；换台、坏台自动跳过、左右切线路。
+5. 🗂️ **片库与离线：自己的片，离线也能看** —— WebDAV / 本地 / SMB 片库，海报刮削、按需转码；单集或整季缓存，断点续传、离线优先。
+6. 🔄 **跨端同源：手机看一半，电视接着看** —— 收藏、进度、历史、观看统计与偏好各端同步；WebDAV 快照备份与恢复。
+7. 🤖 **AI 助手：会找片，也会排错** —— 直接查搜索、片源健康、播放地址、日志与缓存，给出能照做的结论；不接模型也能本地判断，接上模型更灵活。
+8. 🧩 **各端形态：一套前端，到哪都一样** —— Web（Docker 四容器）、Windows / macOS 桌面（插件化 + 内置 MCP + 应用内更新）、iPhone / iPad、安卓 TV / 投影仪（端内网关 + 遥控导航 + 扫码配置；同一 APK 也能装手机 / 平板）、飞牛 fnOS。
 
 已知限制：
 
@@ -70,12 +72,12 @@
 
 | 设备 | 装什么 | 怎么装 |
 |---|---|---|
-| NAS / 服务器 / 浏览器 | 不下载：Docker 起后端，浏览器打开 `http://<主机>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
 | 飞牛 fnOS | `MeowTV_01_fnos_x86_*.fpk` / `MeowTV_01_fnos_arm_*.fpk` | [飞牛指南](https://upchr.github.io/meow/guide/fnos.html) |
+| 安卓电视 / 投影仪 / 手机 | `MeowTV_02_tv_*.apk` | [TV 指南](https://upchr.github.io/meow/guide/tv.html) |
+| iPhone / iPad | `MeowTV_03_ios_*.ipa`（未签名，需自签） | [iPhone / iPad 指南](https://upchr.github.io/meow/guide/ios.html) |
 | Windows | `MeowTV_04_win_setup_*.exe`（安装版）/ `MeowTV_04_win_portable_*.zip`（免安装） | [PC 指南](https://upchr.github.io/meow/guide/pc.html) |
 | macOS | `MeowTV_05_macos_arm64_*.dmg`（Apple 芯片）/ `MeowTV_05_macos_x64_*.dmg`（Intel） | [macOS 指南](https://upchr.github.io/meow/guide/macos.html) |
-| iPhone / iPad | `MeowTV_03_ios_*.ipa`（未签名，需自签） | [iPhone / iPad 指南](https://upchr.github.io/meow/guide/ios.html) |
-| 安卓电视 / 投影仪 / 手机 | `MeowTV_02_tv_*.apk` | [TV 指南](https://upchr.github.io/meow/guide/tv.html) |
+| NAS / 服务器 / 浏览器 | 不下载：Docker 起后端，浏览器打开 `http://<主机>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
 
 不确定装哪个：看[快速开始 · 路线选择](https://upchr.github.io/meow/guide/quick-start.html)。完整资产清单与校验见[下载与版本](https://upchr.github.io/meow/reference/downloads.html)。
 
@@ -89,6 +91,8 @@
 
 源包由用户自行准备，仓库不附带任何站点配置、spider jar 或第三方令牌。兼容 CatVod / TVBox / Fongmi 系 spider jar、drpy `.js`、苹果CMS 直连、多仓索引和 `/config.json`。
 
+导入入口：`设置 →「搜索与源」`填配置地址 → 读取 → 确认导入；TV 本机执行走 `设置 →「本机执行」`（启动本机网关 / 导入到本机）。
+
 导入步骤、配置格式说明与校验脚本见：
 
 - [导入源包](https://upchr.github.io/meow/guide/source-pack.html)
@@ -101,18 +105,39 @@
 
 ```
 meow/
-├── client/          前端 + 桌面壳 + TV 壳
+├── client/          前端 + 各端壳
 │   ├── apps/web/       Vue 3 + TypeScript + Vite + Tailwind v4
-│   ├── apps/desktop/   Tauri 2 壳
+│   ├── apps/desktop/   Tauri 2 壳（Windows / macOS）
 │   ├── apps/tv/        Android WebView 壳 + 端上 ExoPlayer + 本地 jar 执行
+│   ├── apps/ios/       iOS 壳（端内 OpenJDK + 同一份前端）
+│   ├── apps/fnos/      飞牛 fnOS 套件（meowd + fpk 打包）
 │   └── brand/          图标单一源（SVG）+ 生成脚本
-├── server/          后端宿主、drpy 运行时、插件构建
+├── server/          后端宿主、源运行时、插件构建
+│   ├── host/           ApiServer.java + routes + android.* stub
+│   ├── drpy/           drpy 外挂 Node 运行时
+│   ├── pyrt/           Python 源运行时
+│   └── qqbot/          QQ 群答疑 bot（独立部署）
 ├── site/            文档站（VitePress）
 ├── deploy/          Docker、compose、standalone 与发版脚本
 └── data/            运行时数据挂载目录
 ```
 
 `node_modules/`、`build/`、`data/` 等本地产物不入库。
+
+<details>
+<summary><strong>本地开发与构建</strong>（点击展开）</summary>
+
+```bash
+# 后端：编译并启动到 127.0.0.1:9979
+cd server/host && ./build.bat && ./start-api.bat
+
+# 前端：Vite 默认把 /api 代理到 127.0.0.1:9979
+cd client && pnpm install && pnpm dev
+```
+
+完整架构、构建与部署说明见[开发文档](https://upchr.github.io/meow/dev/)。
+
+</details>
 
 ---
 
@@ -179,11 +204,13 @@ meow/
 - 「猫窝 / Meow」名称与图标不随 GPL 授权，修改版本请使用不同名称与图标。
 - 本项目不提供任何内容源，用户自行承担合规责任。
 
+> **AI 全链路开发声明**：代码、文档、测试与发版流程全程由 AI 驱动，作者精力有限无法逐版本人工验证；升级请自行斟酌风险，遇问题可提 issue 或降低版本处理。
+
 ---
 
 ## 交流群
 
-使用问题、Bug 反馈可以扫码加入猫窝 MeowTV（QQ 群：93217947），也可以[点击链接加入群聊](https://qm.qq.com/q/jSIVeE6uAw)。（感觉好用的话，期待你的小星星⭐️。感谢～）：
+使用问题、Bug 反馈欢迎进群：猫窝 MeowTV（QQ 群 93217947），也可以[点击链接加入群聊](https://qm.qq.com/q/jSIVeE6uAw)。觉得好用的话，欢迎点个 Star ⭐
 
 <p align="center">
   <img src="docs/qq-group.png" width="300" alt="猫窝 MeowTV QQ 群二维码（群号 93217947）" />
