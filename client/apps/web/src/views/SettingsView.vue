@@ -9112,9 +9112,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 网盘登录已挪到「播放」区（2026-12-15）：扫码只为取播放直链，
-           与配源不是一件事，放在源列表下面会被当成配源步骤。 -->
-
       <p v-if="depotMsg && !depotDetached" class="mt-1.5 text-[11px] text-ink-3">{{ depotMsg }}</p>
 
       <!--
@@ -9896,7 +9893,36 @@ onBeforeUnmount(() => {
         {{ searchCacheMsg }}
       </p>
 
-    
+      <!-- ── 网盘登录 ──
+        2026-12-16：从「播放」挪回「搜索与源」并放在内容配置末尾。
+        网盘是取流地址的来源，登录属于账号/源侧，不是播放行为；
+        独立成块放在源管理之后，避免被当成配源步骤。
+
+        PC/Web 专属入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有 UI 层，
+        播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、前端显示并轮询，
+        登录结果写回 jar 的 cookie 读取链。TV 壳不显示：它有 jar 的原生扫码弹窗。 -->
+      <template v-if="panLoginSupported">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">网盘登录</span>
+          <span>夸克、UC、百度、阿里、123 等网盘源要先登录，取播放地址才不会报「未登录」</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            tabindex="0"
+            class="rounded-md border border-line bg-field px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
+            title="按网盘分别登录：夸克扫码，其余粘贴 Cookie/Token 或账号密码"
+            @click="panLoginOpen = true"
+          >
+            登录网盘
+          </button>
+          <span v-if="panSummary" class="text-[11px]" :class="panLoggedCount ? 'text-ok' : 'text-ink-3'">
+            {{ panSummary }}
+          </span>
+          <span class="text-[11px] text-ink-3">播放页遇到未登录也会自动弹出对应的登录框</span>
+        </div>
+      </template>
+
       </template>
       </section>
 
@@ -10118,36 +10144,6 @@ onBeforeUnmount(() => {
           看《播放》说明
         </button>
       </div>
-
-      <!-- ── 网盘登录 ──
-        2026-12-15 用户口径：这块原来挂在「搜索与源」里，语义不对 —— 扫码登录
-        只服务"取播放直链"，跟配置源是两件事，放在源列表下面会让人以为它是配源步骤。
-        现在挪进「播放」，紧挨画面/连播这些播放相关开关。
-
-        PC/Web 专属入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有 UI 层，
-        播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、前端显示并轮询，
-        登录结果写回 jar 的 cookie 读取链。TV 壳不显示：它有 jar 的原生扫码弹窗。 -->
-      <template v-if="panLoginSupported">
-        <div class="set-sub mt-3 border-t border-line pt-3">
-          <span class="font-medium text-ink-2">网盘登录</span>
-          <span>夸克、UC、百度、阿里、123 等网盘源要先登录，取播放地址才不会报「未登录」</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            tabindex="0"
-            class="rounded-md border border-line bg-field px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
-            title="按网盘分别登录：夸克扫码，其余粘贴 Cookie/Token 或账号密码"
-            @click="panLoginOpen = true"
-          >
-            登录网盘
-          </button>
-          <span v-if="panSummary" class="text-[11px]" :class="panLoggedCount ? 'text-ok' : 'text-ink-3'">
-            {{ panSummary }}
-          </span>
-          <span class="text-[11px] text-ink-3">播放页遇到未登录也会自动弹出对应的登录框</span>
-        </div>
-      </template>
 
       <div class="set-grid">
         <TileSelect
