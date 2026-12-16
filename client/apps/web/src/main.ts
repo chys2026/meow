@@ -955,7 +955,9 @@ async function startStateChannel() {
   })
 }
 
-// 开发期模拟 tauri 壳时，必须先装最小 IPC 桩，避免 initBackend 空转
-installDevTauriStub()
-installDevTvNav()
+// 开发期模拟壳：桩与 TV 导航只在 DEV 安装，生产包不执行
+if (import.meta.env.DEV) {
+  installDevTauriStub()
+  installDevTvNav()
+}
 void bootstrap()

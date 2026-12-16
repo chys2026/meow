@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TilePanel from '@/components/common/TilePanel.vue'
 import TileSelect from '@/components/common/TileSelect.vue'
@@ -10,7 +10,6 @@ import { THEME_MODES, THEME_STYLES, resolveMode } from '@/stores/theme'
 // iOS 壳：后端是 App 进程内的 JVM 网关，地址由壳写死 —— 设置页要能认出它，
 // 把「后端地址」那行换成只读展示（改了就等于把 App 指向别人的后端）。
 import { currentShell, isIosShell, iosShellInfo } from '@/compat/shell'
-import { devIdentityChoice, setDevIdentity, type DevIdentity } from '@/compat/devShell'
 import { uaText } from '@/compat/ua'
 import { fetchServerLogs } from '@/api/logs'
 import { fetchPanStatus, type PanSiteStatus } from '@/api/pan'
@@ -5017,8 +5016,10 @@ const ios = isIosShell()
  * 开发期的「模拟身份」改的是 deviceProfile 的输入（localStorage 覆盖），
  * 切换后 reload 重算，不在运行中漂移。
  */
-const isDevBuild = import.meta.env.DEV
-const devIdentity = ref<DevIdentity>(devIdentityChoice())
+/** 开发工具（模拟身份 / 设备预览）：只在 DEV 动态加载，生产包不含 */
+const DevSettingsTools = import.meta.env.DEV
+  ? defineAsyncComponent(() => import('@/components/dev/DevSettingsTools.vue'))
+  : null
 const autoInstallIdentity = computed(() => {
   // 身份以壳为准（device-adaptive §1.1）；只有桌面端再用平台区分 Win/macOS
   const shell = currentShell()
@@ -5040,24 +5041,6 @@ const installDocUrl = computed(() => {
   }
   return GUIDE_URL + (path[autoInstallIdentity.value] || path.web)
 })
-/** 切换壳身份：写覆盖并 reload（身份开机算一次，不允许热切） */
-function applyDevIdentity(e: Event) {
-  setDevIdentity((e.target as HTMLSelectElement).value as DevIdentity)
-  location.reload()
-}
-/**
- * 开发期按设备尺寸开预览窗口。
- *
- * 浏览器不允许页面直接改自身窗口大小，只能 `window.open` 带尺寸；
- * 若被浏览器开成标签页，尺寸会被忽略 —— 此时用 DevTools 设备模式。
- */
-function openDevPreview(w: number, h: number) {
-  const url = location.href.split('#')[0] + '#/settings'
-  const win = window.open(url, 'meow-dev-preview', `width=${w},height=${h},menubar=no,toolbar=no`)
-  if (!win) {
-    void alertDialog('浏览器拦截了弹窗：请允许弹窗，或用 DevTools 设备模式设置尺寸。')
-  }
-}
 const iosInfo = iosShellInfo()
 /** 新壳才有 setApiBackend：老壳保持"只读展示端内后端" */
 const iosBackendConfigurable = computed(
@@ -8219,40 +8202,12 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <!-- 开发期：模拟壳身份（写 localStorage 覆盖 + reload），仅 DEV 构建可见 -->
-      <div
-        v-if="isDevBuild"
-        class="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-dashed border-line px-2.5 py-2 text-[11px] text-ink-3"
-      >
-        <span>模拟身份（开发）</span>
-        <select
-          :value="devIdentity"
-          class="rounded-md border border-line bg-field px-2 py-1 text-[11px] text-ink"
-          @change="applyDevIdentity"
-        >
-          <option value="auto">自动（{{ currentShell() }} · {{ autoInstallIdentity }}）</option>
-          <option value="pc">Windows PC</option>
-          <option value="macos">macOS</option>
-          <option value="tv">TV</option>
-          <option value="ios">iOS</option>
-          <option value="fnos">fnOS</option>
-          <option value="web">Web</option>
-        </select>
-        <span>切换后自动刷新；影响端专属分区，不只是说明链接</span>
-        <button
-          type="button"
-          class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 transition hover:bg-card-hover hover:text-ink"
-          @click="openGuideDoc(installDocUrl)"
-        >
-          打开说明
-        </button>
-        <code class="min-w-0 truncate text-[10px] text-ink-3">{{ installDocUrl }}</code>
-        <span class="w-full text-[10px] text-ink-3">预览尺寸（新窗口；被当成标签页打开时尺寸会失效）</span>
-        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(1280, 800)">桌面 1280×800</button>
-        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(1920, 1080)">TV 1920×1080</button>
-        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(390, 844)">iPhone 390×844</button>
-        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(412, 915)">Android 412×915</button>
-      </div>
+      <component
+        :is="DevSettingsTools"
+        v-if="DevSettingsTools"
+        :auto-identity="autoInstallIdentity"
+        :install-doc-url="installDocUrl"
+      />
 
       </template>
       </section>
