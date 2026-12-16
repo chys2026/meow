@@ -9,6 +9,7 @@
  * 开机写入 `html[data-shell]`；切换后必须 reload，不能在运行中热切。
  */
 import { computed, ref } from 'vue'
+import TileSelect from '@/components/common/TileSelect.vue'
 import { currentShell } from '@/compat/shell'
 import { devIdentityChoice, setDevIdentity, type DevIdentity } from '@/compat/devShell'
 
@@ -20,9 +21,18 @@ const props = defineProps<{
 }>()
 
 const devIdentity = ref<DevIdentity>(devIdentityChoice())
+const identityOptions = computed(() => [
+  { value: 'auto', label: `自动（${shellNow.value} · ${props.autoIdentity}）` },
+  { value: 'pc', label: 'Windows PC' },
+  { value: 'macos', label: 'macOS' },
+  { value: 'tv', label: 'TV' },
+  { value: 'ios', label: 'iOS' },
+  { value: 'fnos', label: 'fnOS' },
+  { value: 'web', label: 'Web' },
+])
 
-function applyDevIdentity(e: Event) {
-  setDevIdentity((e.target as HTMLSelectElement).value as DevIdentity)
+function pickIdentity(v: string | number) {
+  setDevIdentity(String(v) as DevIdentity)
   location.reload()
 }
 
@@ -42,20 +52,15 @@ const shellNow = computed(() => currentShell())
   <div
     class="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-dashed border-line px-2.5 py-2 text-[11px] text-ink-3"
   >
-    <span>模拟身份（开发）</span>
-    <select
-      :value="devIdentity"
-      class="rounded-md border border-line bg-field px-2 py-1 text-[11px] text-ink"
-      @change="applyDevIdentity"
-    >
-      <option value="auto">自动（{{ shellNow }} · {{ props.autoIdentity }}）</option>
-      <option value="pc">Windows PC</option>
-      <option value="macos">macOS</option>
-      <option value="tv">TV</option>
-      <option value="ios">iOS</option>
-      <option value="fnos">fnOS</option>
-      <option value="web">Web</option>
-    </select>
+    <div class="w-full max-w-[21rem]">
+      <TileSelect
+        :model-value="devIdentity"
+        label="模拟身份（开发）"
+        :options="identityOptions"
+        menu-width="13rem"
+        @update:model-value="pickIdentity"
+      />
+    </div>
     <span>切换后自动刷新；影响端专属分区</span>
     <code class="min-w-0 truncate text-[10px] text-ink-3">{{ props.installDocUrl }}</code>
 
