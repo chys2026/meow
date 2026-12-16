@@ -87,12 +87,12 @@
 
 ## 源包
 
-源包由用户自行准备，仓库不附带任何站点配置、spider jar 或第三方令牌。支持 CatVod / TVBox / Fongmi 系 spider jar、drpy `.js`、苹果CMS 直连、多仓索引和 `/config.json`。
+源包由用户自行准备，仓库不附带任何站点配置、spider jar 或第三方令牌。兼容 CatVod / TVBox / Fongmi 系 spider jar、drpy `.js`、苹果CMS 直连、多仓索引和 `/config.json`。
 
-现成的聚合源、源服务镜像、导入步骤与校验脚本见：
+导入步骤、配置格式说明与校验脚本见：
 
 - [导入源包](https://upchr.github.io/meow/guide/source-pack.html)
-- [源服务与生态](https://upchr.github.io/meow/ecosystem/source-service.html)
+- [源包与配置格式](https://upchr.github.io/meow/ecosystem/source-format.html)
 - [`deploy/source-pack/`](deploy/source-pack/README.md)
 
 ---

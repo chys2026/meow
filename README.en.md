@@ -87,12 +87,12 @@ For build, source-pack and deployment details, see the [docs site](https://upchr
 
 ## Source packs
 
-Source packs are prepared by you; the repo ships no site config, spider jar or third-party token. Supported: CatVod / TVBox / Fongmi spider jars, drpy `.js`, Apple CMS direct, multi-repo index and `/config.json`.
+Source packs are prepared by you; the repo ships no site config, spider jar or third-party token. Compatible with CatVod / TVBox / Fongmi spider jars, drpy `.js`, Apple CMS direct, multi-repo index and `/config.json`.
 
-Ready-made aggregated sources, source-service mirrors, import steps and validation scripts:
+Import steps, config format reference and validation scripts:
 
 - [Import source pack](https://upchr.github.io/meow/guide/source-pack.html)
-- [Source service & ecosystem](https://upchr.github.io/meow/ecosystem/source-service.html)
+- [Source pack & config format](https://upchr.github.io/meow/ecosystem/source-format.html)
 - [`deploy/source-pack/`](deploy/source-pack/README.md)
 
 ---
