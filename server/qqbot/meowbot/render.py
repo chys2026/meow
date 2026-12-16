@@ -151,6 +151,9 @@ def _bold(draw, xy, text, font, fill) -> None:
     draw.text((xy[0] + 1, xy[1]), text, font=font, fill=fill)
 
 
+URL_RE = re.compile(r"https?://[^\s，。；）)]+")
+
+
 def _runs(text, base, mono, chip_font, chip_cjk):
     out = []
     for i, part in enumerate(re.split(r"`([^`]+)`", text)):
@@ -160,7 +163,15 @@ def _runs(text, base, mono, chip_font, chip_cjk):
             font = chip_font if all(ord(c) < 128 for c in part) else chip_cjk
             out.append(Run(part, font, CHIP_INK, chip=True))
         else:
-            out.append(Run(part, base, INK))
+            # 行内链接用主题色标出来，避免和正文混在一起
+            pos = 0
+            for m in URL_RE.finditer(part):
+                if m.start() > pos:
+                    out.append(Run(part[pos : m.start()], base, INK))
+                out.append(Run(m.group(0), base, LINK_INK))
+                pos = m.end()
+            if pos < len(part):
+                out.append(Run(part[pos:], base, INK))
     return out
 
 
@@ -287,7 +298,7 @@ def _wrap(runs, max_w):
 
 
 URL_ONLY_RE = re.compile(r"^https?://\S+$")
-TRAIL_URL_RE = re.compile(r"^(.{2,}?[：:])\s*(https?://\S+)$")
+TRAIL_URL_RE = re.compile(r"^(.+?)\s*(https?://\S+)$")
 
 
 def parse(raw: str) -> list[Item]:
@@ -333,11 +344,25 @@ def parse(raw: str) -> list[Item]:
             items.append(Item("url", text=t))
             continue
         m = TRAIL_URL_RE.match(t)
-        if m and step is None:
-            flush_code()
-            items.append(Item("heading", text=m.group(1)))
-            items.append(Item("url", text=m.group(2)))
-            continue
+        if m:
+            prefix = m.group(1).strip()
+            if prefix:
+                flush_code()
+                if step is None:
+                    # 模型可能写“安装步骤 https://...”而不是“安装步骤：\n...”
+                    kind = (
+                        "heading"
+                        if len(prefix) <= 14 and not re.search(r"[，。；！？]", prefix)
+                        else "p"
+                    )
+                    items.append(Item(kind, text=prefix))
+                    items.append(Item("url", text=m.group(2)))
+                    continue
+                # 步骤行尾带链接：把链接从步骤文本拆出来，避免步骤里折行
+                step.text = prefix
+                items.append(Item("url", text=m.group(2)))
+                step = None
+                continue
         if CMD_RE.match(t) or "&&" in t:
             code_buf.append(t)
             step = None
@@ -373,6 +398,8 @@ def _build(items, fonts, url_fonts) -> list[Block]:
             ):
                 blocks.append(Block("heading", [line], height=56))
         elif item.kind == "url":
+            if blocks and blocks[-1].kind not in ("gap", "heading", "url"):
+                blocks.append(Block("gap", height=4))
             url_font, url_lines = _wrap_url_lines(item.text, CONTENT_W - 28, url_fonts)
             blocks.append(
                 Block(

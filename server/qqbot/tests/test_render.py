@@ -61,6 +61,20 @@ class ParseTest(unittest.TestCase):
         items = render.parse("各端安装步骤：\nhttps://a.test/guide/install.html\n\n下载页：\nhttps://a.test/dl")
         self.assertEqual([i.kind for i in items], ["heading", "url", "gap", "heading", "url"])
 
+    def test_label_and_url_on_same_line(self):
+        # 模型真实回复常见写法：“安装步骤 https://...” / 句尾带链接
+        items = render.parse(
+            "安装步骤 https://a.test/install.html\n"
+            "下载页 https://a.test/dl.html\n"
+            "装好后导入源：设置 → 搜索与源，没现成源可先填 https://a.test/vod"
+        )
+        self.assertEqual(
+            [i.kind for i in items],
+            ["heading", "url", "heading", "url", "p", "url"],
+        )
+        self.assertEqual(items[0].text, "安装步骤")
+        self.assertEqual(items[5].text, "https://a.test/vod")
+
     def test_break_token_prefers_url_boundaries(self):
         font = render.ImageFont.truetype(FONT, 24) if FONT else None
         if font is None:
