@@ -1277,10 +1277,12 @@ class MeowClient(botpy.Client):
         meta: dict | None = None,
         start_seq: int = 1,
     ) -> bool:
-        """渲染卡片图，优先把「@提问者 + 图片 + 参考链接」发成同一条 Markdown。
+        """渲染卡片图，以原生富媒体图片（msg_type=7）发送。
 
-        失败时回退旧的富媒体卡片 + 文本参考（两条），任何一步失败都返回 False，
-        由调用方回退文本。
+        QQ 手机端不渲染 Markdown 内嵌的 qqbot-media:// 图片（只显示 alt 文本），
+        因此不再走 msg_type=2 图文同条；统一发原生卡片图，保证手机和电脑都能看到。
+        参考链接另发一条可点击文本（自动答状态只发图）；任一步失败返回 False 由调用方
+        回退文本。
         """
         try:
             png = await asyncio.to_thread(
@@ -1295,58 +1297,8 @@ class MeowClient(botpy.Client):
             return False
         member = self._member_id(message)
         refs = _refs_text(text)
-        # 首选：素材管理上传图片 + 自定义 Markdown（msg_type=2）同条展示。
-        # 官方文档：qqbot-media:// 图片可嵌在 Markdown 里；发送后平台已转存副本，
-        # 可立即删除素材释放 100 张配额。
-        if getattr(self, "_markdown_image_ok", True):
-            uploaded = await richmedia.upload_material(self.api, png)
-            if uploaded:
-                image_id, media_url = uploaded
-                parts = []
-                tag = richmedia.mention_tag(member) if member else ""
-                if tag:
-                    parts.append(tag)
-                parts.append(f"![MeowBot 答疑卡片]({media_url})")
-                parts.append(refs if refs else "详情见上图。")
-                content = "\n\n".join(parts)
-                sent = None
-                try:
-                    sent = await richmedia.send_markdown(
-                        self.api,
-                        message.group_openid,
-                        content,
-                        message.id,
-                        start_seq,
-                        reference_id=message.id,
-                    )
-                except Exception as exc:
-                    name = type(exc).__name__
-                    low = str(exc).lower()
-                    if any(k in low for k in ("403", "permission", "11253", "not support")):
-                        self._markdown_image_ok = False
-                    log.warning(
-                        "Markdown 图文同条失败（%s），回退富媒体卡片 group=%s：%s",
-                        name,
-                        message.group_openid,
-                        exc,
-                    )
-                if image_id:
-                    try:
-                        await richmedia.delete_material(self.api, image_id)
-                    except Exception:
-                        log.warning("回收素材失败 image_id=%s", image_id, exc_info=True)
-                sent_id, ref_idx = self._sent_info(sent)
-                if sent_id:
-                    self._record_card_sent(
-                        message, sent_id, png, ref_idx, text, question, status, meta
-                    )
-                    log.info("已发图文卡片 group=%s bytes=%s", message.group_openid, len(png))
-                    return True
-                log.warning(
-                    "Markdown 图文同条无返回 id，回退富媒体卡片 group=%s",
-                    message.group_openid,
-                )
-        # 回退：旧的富媒体卡片图（msg_type=7）+ 一条文本参考。
+        # 原生富媒体卡片图：手机 QQ / 电脑 QQ 都能正常展示（Markdown 内嵌
+        # qqbot-media:// 图片在手机端只会显示 alt 文本，不再使用）。
         info = await richmedia.upload_image(self.api, message.group_openid, png)
         if not info:
             return False

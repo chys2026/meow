@@ -229,7 +229,7 @@ class OutboxDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
-    async def test_image_and_refs_in_one_markdown_message_with_reference(self):
+    async def test_image_native_and_refs_text_with_reference(self):
         client = MeowClient.__new__(MeowClient)
         client.config = FakeConfig()
         tmp = tempfile.TemporaryDirectory()
@@ -241,51 +241,44 @@ class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
         client.feedback = None
         client.settings = None
         client.api = FakeAPI(None)
+        client.api.post_group_message = AsyncMock(
+            return_value={"id": "bot-img-1", "ext_info": {}}
+        )
         client.api._http = SeqHTTP(
             [
-                {
-                    "upload_id": "up-1",
-                    "presigned_url": "https://cos.example/put",
-                    "expires_in": 3600,
-                },
-                {
-                    "image_id": "img-1",
-                    "url": "qqbot-media://image/v1/token",
-                },
-                {"id": "bot-md-1", "ext_info": {}},
-                {},
+                {"file_info": "FILE-INFO"},
+                {"id": "bot-ref-1", "ext_info": {}},
             ]
         )
         message = FakeMessage("u-asker")
         text = "回答正文。\n\n参考：\n1. 安装说明：https://docs.example/install"
         with patch(
             "meowbot.render.render_png", return_value=b"\x89PNG" + b"x" * 20
-        ), patch(
-            "meowbot.richmedia.put_bytes", new=AsyncMock(return_value="a" * 32)
         ):
             ok = await client._send_image(message, text, "怎么安装", "llm")
         self.assertTrue(ok)
         paths = [route.path for route, _ in client.api._http.calls]
-        self.assertIn("/v2/media-images/prepare", paths[0])
-        self.assertIn("/v2/media-images/complete", paths[1])
-        self.assertIn("/v2/groups/{group_openid}/messages", paths[2])
-        self.assertIn("/v2/media-images/{image_id}/delete", paths[3])
-        self.assertFalse(any("/files" in p for p in paths))
-        payload = client.api._http.calls[2][1]["json"]
-        self.assertEqual(payload["msg_type"], 2)
-        self.assertEqual(payload["msg_seq"], 1)
+        self.assertIn("/v2/groups/{group_openid}/files", paths[0])
+        self.assertIn("/v2/groups/{group_openid}/messages", paths[1])
+        self.assertFalse(any("media-images" in p for p in paths))
+        client.api.post_group_message.assert_awaited_once()
+        image_payload = client.api.post_group_message.await_args.kwargs
+        self.assertEqual(image_payload["msg_type"], 7)
+        self.assertEqual(image_payload["media"], {"file_info": "FILE-INFO"})
+        self.assertEqual(image_payload["msg_seq"], 1)
         self.assertEqual(
-            payload["message_reference"],
+            image_payload["message_reference"],
             {"message_id": "m1", "ignore_get_message_error": True},
         )
-        content = payload["markdown"]["content"]
+        ref_payload = client.api._http.calls[1][1]["json"]
+        self.assertEqual(ref_payload["msg_type"], 2)
+        self.assertEqual(ref_payload["msg_seq"], 2)
+        content = ref_payload["markdown"]["content"]
         self.assertIn('<qqbot-at-user id="u-asker" />', content)
-        self.assertIn(
-            "![MeowBot 答疑卡片](qqbot-media://image/v1/token)", content
-        )
         self.assertIn("https://docs.example/install", content)
-        self.assertEqual(len(client.recent.items), 1)
-        self.assertEqual(client.recent.items[0][1], "bot-md-1")
+        self.assertNotIn("qqbot-media://", content)
+        self.assertGreaterEqual(len(client.recent.items), 1)
+        self.assertEqual(client.recent.items[0][1], "bot-img-1")
 
 
 if __name__ == "__main__":
