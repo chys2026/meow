@@ -97,6 +97,9 @@ function write(): void {
   if (shell === 'tv') root.dataset.tv = '1'
   // 开发期从 TV 切回其它身份时，把首帧写的 data-tv 清掉（真实壳不受影响）
   else if (override) delete root.dataset.tv
+  // 开发覆盖标记：CSS 用它恢复鼠标指针（真实电视仍然 cursor:none）
+  if (override) root.dataset.dev = '1'
+  else delete root.dataset.dev
 }
 
 /**

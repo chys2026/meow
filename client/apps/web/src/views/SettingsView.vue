@@ -5045,6 +5045,19 @@ function applyDevIdentity(e: Event) {
   setDevIdentity((e.target as HTMLSelectElement).value as DevIdentity)
   location.reload()
 }
+/**
+ * 开发期按设备尺寸开预览窗口。
+ *
+ * 浏览器不允许页面直接改自身窗口大小，只能 `window.open` 带尺寸；
+ * 若被浏览器开成标签页，尺寸会被忽略 —— 此时用 DevTools 设备模式。
+ */
+function openDevPreview(w: number, h: number) {
+  const url = location.href.split('#')[0] + '#/settings'
+  const win = window.open(url, 'meow-dev-preview', `width=${w},height=${h},menubar=no,toolbar=no`)
+  if (!win) {
+    void alertDialog('浏览器拦截了弹窗：请允许弹窗，或用 DevTools 设备模式设置尺寸。')
+  }
+}
 const iosInfo = iosShellInfo()
 /** 新壳才有 setApiBackend：老壳保持"只读展示端内后端" */
 const iosBackendConfigurable = computed(
@@ -8234,6 +8247,11 @@ onBeforeUnmount(() => {
           打开说明
         </button>
         <code class="min-w-0 truncate text-[10px] text-ink-3">{{ installDocUrl }}</code>
+        <span class="w-full text-[10px] text-ink-3">预览尺寸（新窗口；被当成标签页打开时尺寸会失效）</span>
+        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(1280, 800)">桌面 1280×800</button>
+        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(1920, 1080)">TV 1920×1080</button>
+        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(390, 844)">iPhone 390×844</button>
+        <button type="button" class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-card-hover" @click="openDevPreview(412, 915)">Android 412×915</button>
       </div>
 
       </template>

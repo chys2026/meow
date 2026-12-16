@@ -112,3 +112,59 @@ export function installDevTauriStub(): void {
     },
   }
 }
+
+/**
+ * 模拟 TV 时把真实 TV 壳的 `tv-nav.js` 装进来。
+ *
+ * 不装的话 `data-shell='tv'` 只有样式与分区，方向键没人处理；
+ * 装了以后方向键 / 确认键与电视一致（脚本是独立 IIFE，不依赖原生桥）。
+ * 同时恢复鼠标指针：真实电视没有鼠标，但开发机上要靠它点下拉。
+ */
+export function installDevTvNav(): void {
+  if (!import.meta.env.DEV) return
+  if (devShellOverride() !== 'tv') return
+  const style = document.createElement('style')
+  style.dataset.devTv = '1'
+  style.textContent = 'html[data-dev="1"], html[data-dev="1"] * { cursor: auto !important; }'
+  document.head.appendChild(style)
+  if ((window as unknown as { __meowTvNav?: unknown }).__meowTvNav) return
+  const s = document.createElement('script')
+  s.src = '/dev/tv-nav.js'
+  s.dataset.devTv = '1'
+  document.head.appendChild(s)
+  installDevTvKeys()
+}
+
+/**
+ * 浏览器里把键盘映射成 TV 遥控器动作。
+ *
+ * `tv-nav.js` 只暴露 `window.__meowTvNav(action)`，真实电视由原生壳调用；
+ * WebView 的 keydown 不会自动进来，所以开发期补这一层。
+ * 输入框内不拦截，保持可打字。
+ */
+function installDevTvKeys(): void {
+  if ((window as unknown as { __meowDevTvKeys?: boolean }).__meowDevTvKeys) return
+  ;(window as unknown as { __meowDevTvKeys?: boolean }).__meowDevTvKeys = true
+  const map: Record<string, string> = {
+    ArrowUp: 'up',
+    ArrowDown: 'down',
+    ArrowLeft: 'left',
+    ArrowRight: 'right',
+    Enter: 'enter',
+    Escape: 'back',
+  }
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      const action = map[e.key]
+      if (!action) return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      const nav = (window as unknown as { __meowTvNav?: (a: string, n?: number) => unknown }).__meowTvNav
+      if (typeof nav !== 'function') return
+      e.preventDefault()
+      nav(action, 1)
+    },
+    true,
+  )
+}
