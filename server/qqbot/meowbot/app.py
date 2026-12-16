@@ -1280,9 +1280,9 @@ class MeowClient(botpy.Client):
         """渲染卡片图，以原生富媒体图片（msg_type=7）发送。
 
         QQ 手机端不渲染 Markdown 内嵌的 qqbot-media:// 图片（只显示 alt 文本），
-        因此不再走 msg_type=2 图文同条；统一发原生卡片图，保证手机和电脑都能看到。
-        参考链接另发一条可点击文本（自动答状态只发图）；任一步失败返回 False 由调用方
-        回退文本。
+        但原生富媒体消息支持 media 图片 + content 配文同条展示（手机/电脑实测均可）。
+        因此把卡片图和「参考」链接文本合并进同一条消息；自动答状态只发图。
+        任一步失败返回 False，由调用方回退文本。
         """
         try:
             png = await asyncio.to_thread(
@@ -1297,8 +1297,8 @@ class MeowClient(botpy.Client):
             return False
         member = self._member_id(message)
         refs = _refs_text(text)
-        # 原生富媒体卡片图：手机 QQ / 电脑 QQ 都能正常展示（Markdown 内嵌
-        # qqbot-media:// 图片在手机端只会显示 alt 文本，不再使用）。
+        caption = refs if status != "auto" else ""
+        # 原生富媒体消息：手机 QQ / 电脑 QQ 都能展示图片，content 配文可同条显示参考链接。
         info = await richmedia.upload_image(self.api, message.group_openid, png)
         if not info:
             return False
@@ -1310,6 +1310,7 @@ class MeowClient(botpy.Client):
                 message.id,
                 start_seq,
                 reference_id=message.id,
+                content=caption,
             )
         except Exception:
             log.exception("发图失败，回退文本 group=%s", message.group_openid)
@@ -1320,33 +1321,10 @@ class MeowClient(botpy.Client):
             log.warning("发图无返回 id，回退文本 group=%s", message.group_openid)
             return False
         self._record_card_sent(message, sent_id, png, ref_idx, text, question, status, meta)
-        # 图片里的链接点不了：补一条纯文本参考（seq=2），失败不影响图片。
-        # 自动答选了卡片图就只发一张图；再补一条文本会变成“图片+文字”两条。
-        legacy_refs = refs if status != "auto" else ""
-        if legacy_refs:
-            try:
-                sent_refs = await self._reply_text(
-                    message, legacy_refs, start_seq + 1, with_mention=True
-                )
-                rid, ridx = self._sent_info(sent_refs)
-                if rid:
-                    self.recent.put(
-                        message.group_openid, rid, "bot", legacy_refs, (), ridx
-                    )
-            except Exception:
-                log.warning("补发参考链接失败 group=%s", message.group_openid, exc_info=True)
-        elif member and getattr(self, "_mention_markdown_ok", True):
-            # 没有参考链接时补一句带 @提问者 的短文本，避免卡片图看不出在回谁。
-            try:
-                sent_note = await self._reply_text(
-                    message, "见上图。", start_seq + 1, with_mention=True
-                )
-                rid, ridx = self._sent_info(sent_note)
-                if rid:
-                    self.recent.put(message.group_openid, rid, "bot", "见上图。", (), ridx)
-            except Exception:
-                log.warning("补发 @ 提示失败 group=%s", message.group_openid, exc_info=True)
-        log.info("已发卡片图 group=%s bytes=%s", message.group_openid, len(png))
+        log.info(
+            "已发图文卡片 group=%s bytes=%s caption=%s",
+            message.group_openid, len(png), bool(caption),
+        )
         return True
 
     def _save_card(self, sent_id: str, png: bytes) -> str:

@@ -230,12 +230,17 @@ async def send_image(
     msg_id: str,
     msg_seq: int = 1,
     reference_id: str | None = None,
+    content: str = "",
 ):
-    """以被动回复发一张图（msg_type=7）。"""
+    """以被动回复发一张原生图片（msg_type=7），可同时带文本配文。
+
+    实测 QQ 手机端/电脑端都支持富媒体消息的 content 配文，可用于放参考链接，
+    避免 Markdown 内嵌 qqbot-media:// 图片在手机端只显示 alt 文本。
+    """
     kwargs = {
         "group_openid": group_openid,
         "msg_type": 7,
-        "content": "",
+        "content": content or "",
         "media": {"file_info": file_info},
         "msg_id": msg_id,
         "msg_seq": msg_seq,

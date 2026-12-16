@@ -229,7 +229,7 @@ class OutboxDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
-    async def test_image_native_and_refs_text_with_reference(self):
+    async def test_image_and_caption_in_same_media_message_with_reference(self):
         client = MeowClient.__new__(MeowClient)
         client.config = FakeConfig()
         tmp = tempfile.TemporaryDirectory()
@@ -247,7 +247,6 @@ class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
         client.api._http = SeqHTTP(
             [
                 {"file_info": "FILE-INFO"},
-                {"id": "bot-ref-1", "ext_info": {}},
             ]
         )
         message = FakeMessage("u-asker")
@@ -258,26 +257,20 @@ class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
             ok = await client._send_image(message, text, "怎么安装", "llm")
         self.assertTrue(ok)
         paths = [route.path for route, _ in client.api._http.calls]
-        self.assertIn("/v2/groups/{group_openid}/files", paths[0])
-        self.assertIn("/v2/groups/{group_openid}/messages", paths[1])
+        self.assertEqual(paths, ["/v2/groups/{group_openid}/files"])
         self.assertFalse(any("media-images" in p for p in paths))
         client.api.post_group_message.assert_awaited_once()
         image_payload = client.api.post_group_message.await_args.kwargs
         self.assertEqual(image_payload["msg_type"], 7)
         self.assertEqual(image_payload["media"], {"file_info": "FILE-INFO"})
         self.assertEqual(image_payload["msg_seq"], 1)
+        self.assertIn("https://docs.example/install", image_payload["content"])
+        self.assertIn("参考：", image_payload["content"])
         self.assertEqual(
             image_payload["message_reference"],
             {"message_id": "m1", "ignore_get_message_error": True},
         )
-        ref_payload = client.api._http.calls[1][1]["json"]
-        self.assertEqual(ref_payload["msg_type"], 2)
-        self.assertEqual(ref_payload["msg_seq"], 2)
-        content = ref_payload["markdown"]["content"]
-        self.assertIn('<qqbot-at-user id="u-asker" />', content)
-        self.assertIn("https://docs.example/install", content)
-        self.assertNotIn("qqbot-media://", content)
-        self.assertGreaterEqual(len(client.recent.items), 1)
+        self.assertEqual(len(client.recent.items), 1)
         self.assertEqual(client.recent.items[0][1], "bot-img-1")
 
 

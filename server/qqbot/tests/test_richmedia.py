@@ -118,12 +118,13 @@ class UploadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(richmedia.mention_tag("u1"), '<qqbot-at-user id="u1" />')
         self.assertEqual(richmedia.mention_tag(""), "")
 
-    async def test_send_image_payload_with_reference(self):
+    async def test_send_image_payload_with_reference_and_caption(self):
         api = FakeAPI({"id": "bot-img-1"})
         await richmedia.send_image(
-            api, "g1", "INFO", "msg-1", 1, reference_id="msg-1"
+            api, "g1", "INFO", "msg-1", 1, reference_id="msg-1", content="参考：https://a.test/x"
         )
         payload = api.sent[0]
+        self.assertEqual(payload["content"], "参考：https://a.test/x")
         self.assertEqual(
             payload["message_reference"],
             {"message_id": "msg-1", "ignore_get_message_error": True},
