@@ -40,6 +40,7 @@ class OutboxStore:
                 question      TEXT NOT NULL DEFAULT '',
                 status        TEXT NOT NULL DEFAULT '',
                 prefer_image  INTEGER NOT NULL DEFAULT 1,
+                start_seq     INTEGER NOT NULL DEFAULT 1,
                 attempts      INTEGER NOT NULL DEFAULT 0,
                 next_retry_ts REAL NOT NULL DEFAULT 0,
                 last_error    TEXT NOT NULL DEFAULT '',
@@ -51,6 +52,14 @@ class OutboxStore:
             """
         )
         self._db.commit()
+        # 旧库补列：已经发过“稍等”回执（seq=1）的待补发消息需要从 seq=2 开始，避免被平台丢重。
+        try:
+            cols = {row[1] for row in self._db.execute("PRAGMA table_info(outbox)").fetchall()}
+            if "start_seq" not in cols:
+                self._db.execute("ALTER TABLE outbox ADD COLUMN start_seq INTEGER NOT NULL DEFAULT 1")
+                self._db.commit()
+        except sqlite3.Error:
+            pass
 
     def enqueue(
         self,
@@ -62,6 +71,7 @@ class OutboxStore:
         question: str = "",
         status: str = "",
         prefer_image: bool = True,
+        start_seq: int = 1,
         now: float | None = None,
         next_retry_ts: float | None = None,
     ) -> int:
@@ -72,8 +82,8 @@ class OutboxStore:
         with self._lock:
             cur = self._db.execute(
                 "INSERT INTO outbox(created_ts, group_openid, member_openid, msg_id,"
-                " text, question, status, prefer_image, next_retry_ts)"
-                " VALUES(?,?,?,?,?,?,?,?,?)",
+                " text, question, status, prefer_image, start_seq, next_retry_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     ts,
                     group,
@@ -83,6 +93,7 @@ class OutboxStore:
                     (question or "")[:2000],
                     status or "",
                     1 if prefer_image else 0,
+                    max(1, int(start_seq or 1)),
                     retry_at,
                 ),
             )
@@ -104,7 +115,7 @@ class OutboxStore:
             self._db.commit()
             rows = self._db.execute(
                 "SELECT id, created_ts, group_openid, member_openid, msg_id, text,"
-                " question, status, prefer_image, attempts"
+                " question, status, prefer_image, start_seq, attempts"
                 " FROM outbox WHERE delivered_ts=0 AND created_ts>=?"
                 " AND attempts<? AND next_retry_ts<=?"
                 " ORDER BY created_ts ASC, id ASC LIMIT ?",
@@ -121,7 +132,8 @@ class OutboxStore:
                 "question": r[6] or "",
                 "status": r[7] or "",
                 "prefer_image": bool(r[8]),
-                "attempts": int(r[9] or 0),
+                "start_seq": int(r[9] or 1),
+                "attempts": int(r[10] or 0),
             }
             for r in rows
         ]

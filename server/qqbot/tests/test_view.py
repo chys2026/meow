@@ -107,10 +107,12 @@ class ViewPageTest(unittest.TestCase):
         self.status.members.rename("g1", "u1", "阿岩")
 
     def test_tabs_render(self):
-        for tab in ("overview", "qa", "auto", "announce", "members", "miss", "feedback", "log", "settings", "system"):
+        for tab in ("overview", "qa", "auto", "announce", "members", "miss", "feedback", "log", "settings", "system", "insights"):
             page = _page(self.status, tab)
             self.assertIn("MeowBot 控制台", page)
             self.assertIn("问答", page)
+        insights = _page(self.status, "insights")
+        self.assertIn("智能运营", insights)
         qa = _page(self.status, "qa")
         self.assertIn("飞牛怎么安装应用", qa)
         self.assertIn("这是回答全文", qa)

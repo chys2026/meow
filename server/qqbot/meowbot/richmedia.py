@@ -167,6 +167,62 @@ async def upload_image(api, group_openid: str, png: bytes) -> str | None:
     return None
 
 
+async def upload_document(
+    api, group_openid: str, filename: str, data: bytes
+) -> str | None:
+    """上传任意文件（file_type=4）拿 file_info；用于管理员导出日志/配置/记忆。"""
+    if not data or len(data) > MAX_BYTES:
+        if data:
+            log.warning("文件过大，跳过发送：%s bytes", len(data))
+        return None
+    route = Route("POST", "/v2/groups/{group_openid}/files", group_openid=group_openid)
+    payload = {
+        "file_type": 4,  # 4=文件
+        "file_name": (filename or "meow.txt")[:80],
+        "file_data": base64.b64encode(data).decode("ascii"),
+        "srv_send_msg": False,
+    }
+    data_resp = None
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            data_resp = await api._http.request(route, json=payload)
+        except Exception as exc:
+            log.warning("文件上传失败（第 %d/%d 次）：%s", attempt, UPLOAD_ATTEMPTS, exc)
+            data_resp = None
+        info = (data_resp or {}).get("file_info") if isinstance(data_resp, dict) else None
+        if info:
+            return str(info)
+        if data_resp is None and attempt < UPLOAD_ATTEMPTS:
+            await asyncio.sleep(UPLOAD_RETRY_DELAY)
+            continue
+        log.warning("文件上传无 file_info：%s", str(data_resp)[:200])
+        return None
+    return None
+
+
+async def send_file(
+    api,
+    group_openid: str,
+    file_info: str,
+    msg_id: str,
+    msg_seq: int = 1,
+    reference_id: str | None = None,
+):
+    """以被动回复发一个文件（msg_type=7）。"""
+    kwargs = {
+        "group_openid": group_openid,
+        "msg_type": 7,
+        "content": "",
+        "media": {"file_info": file_info},
+        "msg_id": msg_id,
+        "msg_seq": msg_seq,
+    }
+    reference = _message_reference(reference_id)
+    if reference:
+        kwargs["message_reference"] = reference
+    return await api.post_group_message(**kwargs)
+
+
 async def send_image(
     api,
     group_openid: str,

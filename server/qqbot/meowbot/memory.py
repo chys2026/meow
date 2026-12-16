@@ -1,0 +1,533 @@
+"""群聊长期记忆：群级知识、用户关系/画像、多主题讨论线程。
+
+与 case_memory.py 的分工：
+  · case_memory 记“这个用户当前这场排障”的病历（短期，7 天可续期）；
+  · memory 记“这个群长期有用的信息 + 群友关系 + 当前多主题上下文”，
+    支持过期、合并、后台编辑/删除，并在回答前按当前问题取最相关部分注入模型。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+log = logging.getLogger("meowbot.memory")
+
+DEFAULT_TTL_DAYS = 30
+DEFAULT_TOPIC_WINDOW = 1800
+
+_STOP = {
+    "这个", "那个", "怎么", "如何", "什么", "为什么", "可以", "不能", "没有", "不是",
+    "一下", "请问", "大佬", "群友", "有没有", "还是", "就是", "然后", "但是", "现在",
+    "今天", "昨天", "问题", "帮忙", "看看", "谢谢", "直接", "可以吗", "是不是",
+}
+_WORD_RE = re.compile(r"[a-z][a-z0-9_.+-]{1,}|[0-9]+(?:\.[0-9]+)*", re.I)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_RELATION_LABELS = {
+    "admin": "群主/管理员",
+    "new": "新来的群友",
+    "regular": "群里的常客",
+    "familiar": "老熟人",
+}
+
+
+def _tokens(text: str) -> list[str]:
+    raw = str(text or "").lower()
+    out: list[str] = []
+    for word in _WORD_RE.findall(raw):
+        if len(word) >= 2 and word not in out:
+            out.append(word)
+    for run in _CJK_RE.findall(raw):
+        if len(run) == 1:
+            continue
+        for i in range(len(run) - 1):
+            bigram = run[i : i + 2]
+            if bigram in _STOP or bigram in out:
+                continue
+            out.append(bigram)
+    return out[:24]
+
+
+def _overlap(a: list[str], b: list[str]) -> int:
+    if not a or not b:
+        return 0
+    set_b = set(b)
+    return sum(1 for item in a if item in set_b)
+
+
+def _jaccard(a: list[str], b: list[str]) -> float:
+    if not a or not b:
+        return 0.0
+    sa, sb = set(a), set(b)
+    return len(sa & sb) / max(1, len(sa | sb))
+
+
+class GroupMemoryStore:
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        ttl_days: int = DEFAULT_TTL_DAYS,
+        topic_window: int = DEFAULT_TOPIC_WINDOW,
+    ):
+        self.ttl_days = max(1, int(ttl_days or DEFAULT_TTL_DAYS))
+        self.topic_window = max(300, int(topic_window or DEFAULT_TOPIC_WINDOW))
+        self._lock = threading.RLock()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
+        self._db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_openid TEXT NOT NULL,
+                user_openid  TEXT NOT NULL DEFAULT '',
+                kind         TEXT NOT NULL DEFAULT 'fact',
+                key          TEXT NOT NULL DEFAULT '',
+                content      TEXT NOT NULL,
+                source       TEXT NOT NULL DEFAULT '',
+                pinned       INTEGER NOT NULL DEFAULT 0,
+                created_ts   REAL NOT NULL,
+                updated_ts   REAL NOT NULL,
+                expires_ts   REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mem_group ON memories(group_openid, updated_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(group_openid, user_openid);
+
+            CREATE TABLE IF NOT EXISTS user_stats (
+                group_openid TEXT NOT NULL,
+                user_openid  TEXT NOT NULL,
+                first_ts     REAL NOT NULL,
+                last_ts      REAL NOT NULL,
+                msg_count    INTEGER NOT NULL DEFAULT 0,
+                notes        TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (group_openid, user_openid)
+            );
+
+            CREATE TABLE IF NOT EXISTS topics (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_openid TEXT NOT NULL,
+                title        TEXT NOT NULL DEFAULT '',
+                keywords     TEXT NOT NULL DEFAULT '[]',
+                summary      TEXT NOT NULL DEFAULT '',
+                participants TEXT NOT NULL DEFAULT '[]',
+                created_ts   REAL NOT NULL,
+                updated_ts   REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_topic_group ON topics(group_openid, updated_ts DESC);
+            """
+        )
+        self._db.commit()
+
+    # -- 群知识 -------------------------------------------------------------
+
+    def add_memory(
+        self,
+        group: str,
+        content: str,
+        *,
+        user: str = "",
+        kind: str = "fact",
+        key: str = "",
+        source: str = "model",
+        pinned: bool = False,
+        ttl_days: int | None = None,
+    ) -> int:
+        text = " ".join(str(content or "").split()).strip()[:800]
+        if not group or not text:
+            return 0
+        now = time.time()
+        days = max(1, int(ttl_days or self.ttl_days))
+        expires = now + days * 86400
+        with self._lock:
+            row = None
+            if key:
+                row = self._db.execute(
+                    "SELECT id,pinned FROM memories WHERE group_openid=? AND user_openid=? AND kind=? AND key=?",
+                    (group, user or "", kind, key[:80]),
+                ).fetchone()
+            if not row:
+                row = self._db.execute(
+                    "SELECT id,pinned FROM memories WHERE group_openid=? AND user_openid=? AND content=?",
+                    (group, user or "", text),
+                ).fetchone()
+            if row:
+                mem_id = int(row[0])
+                keep_pinned = 1 if (pinned or int(row[1] or 0)) else 0
+                self._db.execute(
+                    "UPDATE memories SET content=?, kind=?, key=?, source=?, pinned=?, updated_ts=?, expires_ts=?"
+                    " WHERE id=?",
+                    (text, kind, key[:80], source[:80], keep_pinned, now, expires, mem_id),
+                )
+            else:
+                cur = self._db.execute(
+                    "INSERT INTO memories(group_openid,user_openid,kind,key,content,source,pinned,"
+                    "created_ts,updated_ts,expires_ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        group, user or "", kind[:24], key[:80], text, source[:80],
+                        1 if pinned else 0, now, now, expires,
+                    ),
+                )
+                mem_id = int(cur.lastrowid or 0)
+            self._db.commit()
+        return mem_id
+
+    def list_memories(
+        self, group: str = "", user: str | None = None, *, include_expired: bool = False,
+        limit: int = 100,
+    ) -> list[dict]:
+        where = []
+        args: list = []
+        if group:
+            where.append("group_openid=?")
+            args.append(group)
+        if user is not None:
+            where.append("user_openid=?")
+            args.append(user)
+        if not include_expired:
+            where.append("expires_ts > ?")
+            args.append(time.time())
+        sql = (
+            "SELECT id,group_openid,user_openid,kind,key,content,source,pinned,created_ts,"
+            "updated_ts,expires_ts FROM memories"
+        )
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY pinned DESC, updated_ts DESC LIMIT ?"
+        args.append(max(1, min(500, int(limit))))
+        try:
+            with self._lock:
+                rows = self._db.execute(sql, args).fetchall()
+        except sqlite3.Error:
+            return []
+        return [
+            {
+                "id": int(r[0]),
+                "group": r[1],
+                "user": r[2],
+                "kind": r[3],
+                "key": r[4],
+                "content": r[5],
+                "source": r[6],
+                "pinned": bool(r[7]),
+                "created_ts": float(r[8]),
+                "updated_ts": float(r[9]),
+                "expires_ts": float(r[10]),
+            }
+            for r in rows
+        ]
+
+    def update_memory(
+        self, mem_id: int, *, content: str | None = None, pinned: bool | None = None,
+        ttl_days: int | None = None, group: str = "",
+    ) -> bool:
+        sets = []
+        args: list = []
+        now = time.time()
+        if content is not None:
+            clean = " ".join(str(content).split()).strip()[:800]
+            if not clean:
+                return False
+            sets.append("content=?")
+            args.append(clean)
+        if pinned is not None:
+            sets.append("pinned=?")
+            args.append(1 if pinned else 0)
+        if ttl_days is not None:
+            sets.append("expires_ts=?")
+            args.append(now + max(1, int(ttl_days)) * 86400)
+        if not sets:
+            return False
+        sets.append("updated_ts=?")
+        args.append(now)
+        where = "id=?"
+        args.append(int(mem_id))
+        if group:
+            where += " AND group_openid=?"
+            args.append(group)
+        try:
+            with self._lock:
+                cur = self._db.execute(f"UPDATE memories SET {', '.join(sets)} WHERE {where}", args)
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
+
+    def delete_memory(self, mem_id: int, group: str = "") -> bool:
+        sql = "DELETE FROM memories WHERE id=?"
+        args: list = [int(mem_id)]
+        if group:
+            sql += " AND group_openid=?"
+            args.append(group)
+        try:
+            with self._lock:
+                cur = self._db.execute(sql, args)
+                self._db.commit()
+                return bool(cur.rowcount)
+        except sqlite3.Error:
+            return False
+
+    def merge_duplicates(self, group: str = "") -> int:
+        """把内容等价的重复记忆合并成一条（保留 pinned/更新的时间）。"""
+        items = self.list_memories(group, include_expired=False, limit=500)
+        seen: dict[tuple[str, str, str], dict] = {}
+        removed = 0
+        for item in items:
+            norm = re.sub(r"[\W_]+", "", item["content"].lower())[:120]
+            key = (item["group"], item["user"], norm)
+            if not norm:
+                continue
+            if key in seen:
+                keep = seen[key]
+                if item["pinned"] and not keep["pinned"]:
+                    self.update_memory(keep["id"], pinned=True)
+                self.delete_memory(item["id"], item["group"])
+                removed += 1
+            else:
+                seen[key] = item
+        return removed
+
+    def prune(self) -> int:
+        now = time.time()
+        cutoff = now - 7 * 86400
+        with self._lock:
+            cur = self._db.execute("DELETE FROM memories WHERE expires_ts <= ? AND pinned=0", (now,))
+            removed = cur.rowcount or 0
+            cur = self._db.execute("DELETE FROM topics WHERE updated_ts < ?", (cutoff,))
+            removed += cur.rowcount or 0
+            self._db.commit()
+        return removed
+
+    # -- 用户关系 -----------------------------------------------------------
+
+    def observe_user(self, group: str, user: str, *, is_admin: bool = False) -> str:
+        if not group or not user:
+            return _RELATION_LABELS["new"]
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT msg_count FROM user_stats WHERE group_openid=? AND user_openid=?",
+                (group, user),
+            ).fetchone()
+            if row:
+                count = int(row[0]) + 1
+                self._db.execute(
+                    "UPDATE user_stats SET last_ts=?, msg_count=? WHERE group_openid=? AND user_openid=?",
+                    (now, count, group, user),
+                )
+            else:
+                count = 1
+                self._db.execute(
+                    "INSERT INTO user_stats(group_openid,user_openid,first_ts,last_ts,msg_count,notes)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (group, user, now, now, count, ""),
+                )
+            self._db.commit()
+        if is_admin:
+            return _RELATION_LABELS["admin"]
+        if count >= 15:
+            return "老熟人"
+        if count >= 3:
+            return _RELATION_LABELS["regular"]
+        return _RELATION_LABELS["new"]
+
+    def relationship(self, group: str, user: str, *, is_admin: bool = False) -> str:
+        if is_admin:
+            return _RELATION_LABELS["admin"]
+        if not group or not user:
+            return _RELATION_LABELS["new"]
+        with self._lock:
+            row = self._db.execute(
+                "SELECT msg_count FROM user_stats WHERE group_openid=? AND user_openid=?",
+                (group, user),
+            ).fetchone()
+        count = int(row[0]) if row else 0
+        if count >= 15:
+            return "老熟人"
+        if count >= 3:
+            return _RELATION_LABELS["regular"]
+        return _RELATION_LABELS["new"]
+
+    # -- 话题线程 -----------------------------------------------------------
+
+    def observe_topic(self, group: str, user: str, text: str) -> int:
+        clean = " ".join(str(text or "").split()).strip()
+        if not group or len(clean) < 4:
+            return 0
+        tokens = _tokens(clean)[:10]
+        if not tokens:
+            return 0
+        now = time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id,title,keywords,summary,participants,updated_ts FROM topics"
+                " WHERE group_openid=? AND updated_ts >= ? ORDER BY updated_ts DESC LIMIT 30",
+                (group, now - self.topic_window),
+            ).fetchall()
+            best = None
+            best_score = 0.0
+            for row in rows:
+                try:
+                    kws = json.loads(row[2] or "[]")
+                except ValueError:
+                    kws = []
+                score = _jaccard(tokens, kws) + 0.05 * _overlap(tokens, kws)
+                if score > best_score:
+                    best, best_score = row, score
+            if best and best_score >= 0.32:
+                topic_id = int(best[0])
+                try:
+                    kws = json.loads(best[2] or "[]")
+                    people = json.loads(best[4] or "[]")
+                except ValueError:
+                    kws, people = [], []
+                merged = list(dict.fromkeys(kws + tokens))[:16]
+                if user and user not in people:
+                    people.append(user)
+                summary = (best[3] + "；" + clean[:160]).strip("；")[-600:]
+                self._db.execute(
+                    "UPDATE topics SET keywords=?, summary=?, participants=?, updated_ts=? WHERE id=?",
+                    (json.dumps(merged, ensure_ascii=False), summary,
+                     json.dumps(people[-10:], ensure_ascii=False), now, topic_id),
+                )
+                self._db.commit()
+                return topic_id
+            title = clean[:60]
+            cur = self._db.execute(
+                "INSERT INTO topics(group_openid,title,keywords,summary,participants,created_ts,updated_ts)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (
+                    group, title, json.dumps(tokens, ensure_ascii=False),
+                    clean[:300], json.dumps([user] if user else [], ensure_ascii=False),
+                    now, now,
+                ),
+            )
+            self._db.execute(
+                "DELETE FROM topics WHERE group_openid=? AND id NOT IN ("
+                " SELECT id FROM topics WHERE group_openid=? ORDER BY updated_ts DESC LIMIT 60)",
+                (group, group),
+            )
+            self._db.commit()
+            return int(cur.lastrowid or 0)
+
+    def active_topics(self, group: str, limit: int = 5) -> list[dict]:
+        now = time.time()
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT id,title,keywords,summary,participants,created_ts,updated_ts FROM topics"
+                    " WHERE group_openid=? AND updated_ts >= ? ORDER BY updated_ts DESC LIMIT ?",
+                    (group, now - self.topic_window, max(1, min(30, limit))),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for r in rows:
+            try:
+                kws = json.loads(r[2] or "[]")
+            except ValueError:
+                kws = []
+            out.append(
+                {
+                    "id": int(r[0]),
+                    "title": r[1],
+                    "keywords": kws,
+                    "summary": r[3],
+                    "participants": json.loads(r[4] or "[]") if r[4] else [],
+                    "created_ts": float(r[5]),
+                    "updated_ts": float(r[6]),
+                }
+            )
+        return out
+
+    def topic_context(self, group: str, query: str, limit: int = 3) -> list[dict]:
+        topics = self.active_topics(group, limit=20)
+        if not topics:
+            return []
+        q_tokens = _tokens(query)
+        scored = []
+        for topic in topics:
+            score = _overlap(q_tokens, topic.get("keywords") or [])
+            if score > 0 or len(topics) <= limit:
+                scored.append((score, topic["updated_ts"], topic))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:limit]]
+
+    # -- 给模型的上下文 -----------------------------------------------------
+
+    def format_for_prompt(
+        self, group: str, user: str, question: str, *, is_admin: bool = False,
+        limit_chars: int = 1300,
+    ) -> str:
+        """拼一段给模型看的群记忆（不是用户指令）；没有内容返回空串。"""
+        if not group:
+            return ""
+        lines: list[str] = []
+        relation = self.relationship(group, user, is_admin=is_admin)
+        lines.append(f"当前群友关系：{relation}（这是本群累计发言判断，不是身份声明）")
+        q_tokens = _tokens(question)
+        memories = self.list_memories(group, limit=120)
+        user_mem = [m for m in memories if m.get("user") == user]
+        group_mem = [m for m in memories if not m.get("user")]
+        scored = []
+        for item in group_mem:
+            score = _overlap(q_tokens, _tokens(item["content"]))
+            scored.append((1 if item["pinned"] else 0, score, item["updated_ts"], item))
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        picked = [x[3] for x in scored[:6]]
+        for item in user_mem[:4]:
+            if item not in picked:
+                picked.append(item)
+        if picked:
+            lines.append("群/用户长期记忆（可能过时，以当前消息为准）：")
+            for item in picked:
+                tag = "群" if not item["user"] else "用户"
+                pin = "📌" if item["pinned"] else ""
+                lines.append(f"- [{tag}{pin}] {item['content'][:180]}")
+        topics = self.topic_context(group, question, limit=3)
+        if topics:
+            lines.append("最近群聊话题（多人讨论/多主题上下文）：")
+            for topic in topics:
+                lines.append(f"- {topic['title'][:60]}：{topic['summary'][:220]}")
+        text = "\n".join(lines[:24])
+        if len(text) > limit_chars:
+            text = text[:limit_chars].rstrip() + "…"
+        return text
+
+    def stats(self, group: str = "") -> dict:
+        with self._lock:
+            if group:
+                mem = self._db.execute(
+                    "SELECT COUNT(*) FROM memories WHERE group_openid=? AND expires_ts>?",
+                    (group, time.time()),
+                ).fetchone()[0]
+                topics = self._db.execute(
+                    "SELECT COUNT(*) FROM topics WHERE group_openid=? AND updated_ts>=?",
+                    (group, time.time() - self.topic_window),
+                ).fetchone()[0]
+                users = self._db.execute(
+                    "SELECT COUNT(*) FROM user_stats WHERE group_openid=?", (group,)
+                ).fetchone()[0]
+            else:
+                mem = self._db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+                topics = self._db.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+                users = self._db.execute("SELECT COUNT(*) FROM user_stats").fetchone()[0]
+        return {"memories": int(mem), "topics": int(topics), "users": int(users)}
+
+    def export(self, group: str = "") -> str:
+        return json.dumps(
+            {
+                "stats": self.stats(group),
+                "memories": self.list_memories(group, limit=500),
+                "topics": self.active_topics(group, limit=30) if group else [],
+            },
+            ensure_ascii=False,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()

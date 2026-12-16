@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import sqlite3
 import threading
@@ -23,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import media
+from . import intents, media
 
 log = logging.getLogger("meowbot.autoanswer")
 
@@ -688,6 +689,40 @@ class AutoAnswerer:
         if ref_id or ref_idx:
             return  # 引用别人的消息先不自动接（引用 bot 的走反馈）
 
+        # 连续消息合并：同一个人短时间连发（“怎么安装”+“PC端”+截图），
+        # 合并成一个问题重新计时，避免只看到半句就答偏；完整新问题则取消旧候选重排。
+        merge_window = int(self.settings.value("auto_merge_window", group) or 0)
+        with self._lock:
+            pending_same = self._pending.get(group)
+        if (
+            pending_same is not None
+            and pending_same.user == author
+            and merge_window > 0
+            and time.time() - pending_same.created <= merge_window
+        ):
+            follow_up_like = len(text) <= 40 and not intents.is_question_self_contained(text)
+            if follow_up_like:
+                merged = (pending_same.content + "\n" + text).strip()[:1200]
+                pending_same.content = merged
+                pending_same.raw = dict(data or {})
+                pending_same.attachments = (
+                    list(pending_same.attachments) + attachments
+                )[:4]
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                if pending_same.task:
+                    pending_same.task.cancel()
+                pending_same.task = loop.create_task(self._run(pending_same))
+                self.decisions.record(
+                    group=group, user=author, question=merged, action="candidate",
+                    reason="merged", delay=pending_same.delay, admin=pending_same.admin,
+                )
+                log.info("自动答合并连续消息 group=%s len=%s", group, len(merged))
+                return
+            self._cancel(group, "new_question")
+
         ok, why = is_question(text, allow_generic=admin_mentioned)
         if not ok and why == "no_topic" and self.images_store is not None:
             cached_img, _ambiguous = self.images_store.context_images(
@@ -696,6 +731,22 @@ class AutoAnswerer:
             if cached_img:
                 # “是这个原因吗？”本身没有产品词，但紧跟着截图，图就是上下文。
                 ok, why = True, "image_context"
+        proactive = False
+        if not ok and why in ("no_topic", "no_question"):
+            # 主动接话：命中兴趣词 + 概率开启时才插嘴，默认 0（不打扰）。
+            try:
+                prob = float(self.settings.value("auto_proactive_prob", group) or 0)
+            except (TypeError, ValueError):
+                prob = 0.0
+            keywords = [
+                k.strip()
+                for k in str(self.settings.value("auto_proactive_keywords", group) or "")
+                .replace("，", ",").split(",")
+                if k.strip()
+            ]
+            if prob > 0 and keywords and any(k.lower() in text.lower() for k in keywords):
+                if random.random() < min(1.0, prob):
+                    ok, why, proactive = True, "proactive", True
         if not ok:
             if why in ("no_topic", "no_question"):
                 self.decisions.record(
@@ -745,7 +796,7 @@ class AutoAnswerer:
             user=author,
             question=text,
             action="candidate",
-            reason="admin_mentioned" if admin_mentioned else "question",
+            reason="admin_mentioned" if admin_mentioned else ("proactive" if proactive else "question"),
             delay=candidate.delay,
             admin=admin_mentioned,
         )
@@ -804,7 +855,7 @@ class AutoAnswerer:
                 candidate.content or ("请看一下这张图，告诉我报错或需要处理的问题。" if images else ""),
                 images or None,
                 count_quota=False,
-                allow_agent=False,
+                allow_agent=bool(getattr(self.config, "agent_enabled", True)),
                 allow_source_check=False,
                 session_key=self._session_key(group, candidate.user),
                 remember=False,
@@ -822,9 +873,9 @@ class AutoAnswerer:
         hits = int(meta.get("hits") or 0)
         top = str(meta.get("top") or "")
         min_docs = int(self.settings.value("auto_min_docs", group))
-        if status == "no_hit" or (
+        if status in ("no_hit", "blocked", "agent_ask") or (
             not images
-            and status not in ("fixed", "intent")
+            and status not in ("fixed", "intent", "agent")
             and (score < min_score or docs < min_docs)
         ):
             self.decisions.record(
@@ -844,6 +895,13 @@ class AutoAnswerer:
             )
             return
 
+        if not any(word in body[:400] for word in HEDGE_WORDS):
+            try:
+                from .humanize import polish_reply
+
+                body = polish_reply(body)
+            except Exception:
+                pass
         text = _limit(body, int(self.settings.value("auto_max_chars", group)))
         if mode == "shadow":
             self.decisions.record(
@@ -854,7 +912,6 @@ class AutoAnswerer:
             )
             return
 
-        text = "（自动回答，没 @ 我；不需要可忽略）\n\n" + text
         delivery, sent_meta = await self._deliver(
             candidate.raw, text, candidate.content, "auto"
         )

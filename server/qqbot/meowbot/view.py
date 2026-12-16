@@ -25,6 +25,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import llm
+from . import operations
+from .analytics import build_dashboard
 from .console import (  # noqa: F401  (对外保留旧名字)
     AUTO_ACTION_LABEL,
     AUTO_REASON_LABEL,
@@ -346,6 +348,58 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         }
                     )
                 self._json(200, data)
+            elif parsed.path == "/api/analytics":
+                try:
+                    days = int(query.get("days", ["7"])[0] or 7)
+                except ValueError:
+                    days = 7
+                group = (query.get("group", [""])[0] or "").strip()
+                metrics = getattr(status, "metrics", None)
+                memory = getattr(status, "memory", None)
+                data = (
+                    build_dashboard(
+                        metrics,
+                        status.feedback_store,
+                        status.interactions,
+                        days=max(1, min(90, days)),
+                        group=group,
+                    )
+                    if metrics is not None
+                    else {}
+                )
+                data["health"] = operations.health_snapshot(
+                    status, outbox=getattr(status, "outbox", None), metrics=metrics, memory=memory
+                )
+                data["memory"] = (
+                    memory.list_memories(group, limit=80) if memory is not None else []
+                )
+                data["memory_stats"] = memory.stats(group) if memory is not None else {}
+                data["faq_drafts"] = (
+                    metrics.list_faq_drafts("", limit=80)
+                    if metrics is not None
+                    else []
+                )
+                self._json(200, data)
+            elif parsed.path == "/api/memory":
+                memory = getattr(status, "memory", None)
+                if memory is None:
+                    self._json(200, {"items": [], "stats": {}})
+                    return
+                group = (query.get("group", [""])[0] or "").strip()
+                self._json(
+                    200,
+                    {
+                        "items": memory.list_memories(group, limit=200),
+                        "stats": memory.stats(group),
+                    },
+                )
+            elif parsed.path == "/api/faq-drafts":
+                metrics = getattr(status, "metrics", None)
+                if metrics is None:
+                    self._json(200, {"items": []})
+                    return
+                state = (query.get("status", ["draft"])[0] or "draft").strip()
+                self._json(200, {"items": metrics.list_faq_drafts(state, limit=100)})
             elif parsed.path == "/api/search":
                 q = (query.get("q", [""])[0] or "").strip()
                 out = {"q": q, "interactions": [], "misses": [], "faq": [], "logs": []}
@@ -777,7 +831,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                 tab = (query.get("tab", ["overview"])[0] or "overview").strip()
                 if tab not in (
                     "overview", "qa", "auto", "announce", "members", "miss", "faq",
-                    "feedback", "log", "settings", "system"
+                    "feedback", "log", "insights", "settings", "system"
                 ):
                     tab = "overview"
                 params = {
@@ -798,7 +852,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                 }
                 if tab not in (
                     "overview", "qa", "auto", "announce", "members", "miss", "faq",
-                    "feedback", "log", "settings", "system"
+                    "feedback", "log", "insights", "settings", "system"
                 ):
                     tab = "overview"
                 self._send(200, _page(status, tab, params))
@@ -1137,6 +1191,105 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                             groups=groups, text=text, operator="panel"
                         )
                         result.update({"batch": batch, "count": len(ids), "text": text})
+                    elif action == "analytics.weekly":
+                        if getattr(status, "metrics", None) is None:
+                            raise ValueError("评测数据未启用")
+                        text = operations.build_weekly_report(
+                            status.metrics,
+                            status.interactions,
+                            getattr(status, "auto", None),
+                            status.feedback_store,
+                            status.miss_store,
+                            days=int(body.get("days") or 7),
+                        )
+                        result["text"] = text
+                    elif action == "analytics.maintenance":
+                        res = operations.run_maintenance(
+                            getattr(status, "memory", None),
+                            getattr(status, "metrics", None),
+                            status.miss_store,
+                            status.feedback_store,
+                        )
+                        result.update(res)
+                        result["message"] = (
+                            f"维护完成：合并 {res.get('merged', 0)}，清理 {res.get('pruned', 0)}，"
+                            f"新草稿 {res.get('drafts', 0)}"
+                        )
+                    elif action == "memory.add":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        group = str(body.get("group") or "").strip()
+                        content = str(body.get("content") or "").strip()
+                        if not group or len(content) < 2:
+                            raise ValueError("缺少群或记忆内容")
+                        mem_id = memory.add_memory(
+                            group,
+                            content,
+                            kind=str(body.get("kind") or "fact"),
+                            source="panel",
+                            pinned=bool(body.get("pinned", True)),
+                        )
+                        result.update({"id": mem_id, "message": "已记住"})
+                    elif action == "memory.delete":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        result["ok"] = memory.delete_memory(
+                            int(body.get("id") or 0), str(body.get("group") or "")
+                        )
+                    elif action == "memory.pin":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        result["ok"] = memory.update_memory(
+                            int(body.get("id") or 0),
+                            pinned=bool(body.get("pinned", True)),
+                            group=str(body.get("group") or ""),
+                        )
+                    elif action == "faqdraft.generate":
+                        if getattr(status, "metrics", None) is None:
+                            raise ValueError("评测数据未启用")
+                        created = status.metrics.generate_faq_drafts(
+                            status.miss_store,
+                            status.feedback_store,
+                            5,
+                        )
+                        result["created"] = len(created)
+                        result["message"] = f"新生成 {len(created)} 条 FAQ 草稿"
+                    elif action == "faqdraft.approve":
+                        metrics = getattr(status, "metrics", None)
+                        faq = getattr(status, "faq", None)
+                        if metrics is None or faq is None:
+                            raise ValueError("FAQ 或评测数据未启用")
+                        draft = metrics.get_faq_draft(int(body.get("id") or 0))
+                        if not draft:
+                            raise ValueError("草稿不存在")
+                        answer = str(body.get("answer") or draft.get("answer") or "").strip()
+                        if len(answer) < 8:
+                            raise ValueError("请填写完整答案")
+                        faq.add(
+                            draft["question"],
+                            answer,
+                            group=str(body.get("group") or ""),
+                            by="panel",
+                            source="faq_draft",
+                        )
+                        metrics.update_faq_draft(draft["id"], answer=answer, status="approved")
+                        result["message"] = "已收录 FAQ，下轮检索生效"
+                    elif action == "faqdraft.reject":
+                        metrics = getattr(status, "metrics", None)
+                        if metrics is None:
+                            raise ValueError("评测数据未启用")
+                        result["ok"] = metrics.update_faq_draft(
+                            int(body.get("id") or 0), status="rejected"
+                        )
+                        result["message"] = "已忽略草稿"
+                    elif action == "faqdraft.delete":
+                        metrics = getattr(status, "metrics", None)
+                        if metrics is None:
+                            raise ValueError("评测数据未启用")
+                        result["ok"] = metrics.delete_faq_draft(int(body.get("id") or 0))
                     elif action == "index.rebuild":
                         engine = getattr(status, "engine", None)
                         if engine is None:

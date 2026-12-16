@@ -100,6 +100,7 @@ TABS = [
     ("miss", "未命中"),
     ("faq", "FAQ"),
     ("feedback", "反馈"),
+    ("insights", "智能运营"),
     ("log", "日志"),
     ("settings", "设置"),
     ("system", "系统"),
@@ -114,6 +115,7 @@ TITLES = {
     "miss": ("未命中", "文档没答上的问题。7 天内同问去重，可一键搜回问答记录。"),
     "faq": ("FAQ", "人工确认过的问答，写成 Markdown 直接进检索；可导出回仓库。"),
     "feedback": ("反馈", "引用回复发「赞/踩」的记录；点一行回到那次问答。"),
+    "insights": ("智能运营", "评测看板、群记忆、FAQ 草稿审核、健康巡检与周报。"),
     "log": ("日志", "今日事件流水与进程日志尾部。"),
     "settings": ("设置", "全局默认 → 每群覆盖，保存立即生效，无需重启。"),
     "system": ("系统", "只读的运行配置与环境信息。"),
@@ -802,6 +804,35 @@ async function pruneData(dry, btn){
   btn.disabled = false; btn.textContent = old;
 }
 window.pruneData = pruneData;
+
+async function insightsAction(action, body, btn){
+  if (btn) btn.disabled = true;
+  try {
+    const d = await postAction(action, body || {});
+    if (d.text) {
+      drawerOpen(`<pre class="dtext" style="white-space:pre-wrap">${esc(d.text)}</pre>`, '运营周报');
+    }
+    toast(d.message || '完成');
+    if (!d.text) setTimeout(() => location.reload(), 700);
+    return d;
+  } catch(e){
+    toast('操作失败：' + e.message, true);
+    if (btn) btn.disabled = false;
+  }
+}
+window.insightsAction = insightsAction;
+async function approveDraft(id, current, btn){
+  const answer = prompt('确认或修改 FAQ 答案（至少 8 个字）', current || '');
+  if (answer === null) return;
+  await insightsAction('faqdraft.approve', {id, answer}, btn);
+}
+window.approveDraft = approveDraft;
+async function addMemory(group, btn){
+  const content = prompt('要记在本群长期记忆里的内容：', '');
+  if (!content || content.trim().length < 2) return;
+  await insightsAction('memory.add', {group, content}, btn);
+}
+window.addMemory = addMemory;
 
 /* 窄屏表格变卡片：用表头给每个 td 标注字段名。 */
 function labelTables(){
@@ -2717,6 +2748,142 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + "</table></div>"
     )
 
+    # 智能运营：评测看板 / 记忆 / FAQ 草稿 / 巡检
+    import json as _json
+
+    from . import operations as _operations
+    from .analytics import build_dashboard as _build_dashboard
+
+    metrics_obj = getattr(status, "metrics", None)
+    memory_obj = getattr(status, "memory", None)
+    insight_group = str(params.get("group") or "").strip()
+    if not insight_group and known:
+        insight_group = list(known)[0]
+
+    def _pct(v):
+        return "-" if v is None else f"{round(v * 100)}%"
+
+    health = _operations.health_snapshot(
+        status, outbox=getattr(status, "outbox", None), metrics=metrics_obj, memory=memory_obj
+    )
+    health_html = (
+        '<div class="panel"><div class="panel-head"><div><h2>健康巡检</h2>'
+        + (
+            '<p>当前网关、待补发队列与近 24h 降级率正常。</p></div></div>'
+            '<p class="ok">一切正常</p></div>'
+            if health.get("ok")
+            else '<p class="err">发现异常：</p></div></div>'
+            + '<ul>' + "".join(f"<li>{html.escape(x)}</li>" for x in health.get("issues") or []) + "</ul></div>"
+        )
+    )
+    dash = (
+        _build_dashboard(metrics_obj, status.feedback_store, status.interactions, days=7)
+        if metrics_obj is not None
+        else {}
+    )
+    dash_kpi = kpis(
+        [
+            ("近 7 天问答", f'{dash.get("total", 0)} <small>次</small>'),
+            ("模型回答率", _pct(dash.get("model_rate"))),
+            ("降级率", _pct(dash.get("degrade_rate"))),
+            ("引用可验证", _pct(dash.get("citation_accuracy"))),
+            ("自评通过率", _pct(dash.get("selfcheck_pass_rate"))),
+            ("P95 耗时", f'{(dash.get("p95_ms") or 0) / 1000:.1f}s' if dash.get("p95_ms") else "-"),
+        ],
+        "k3",
+    )
+    issue_counts = dash.get("issues") or {}
+    issues_html = "、".join(
+        f"{html.escape(str(k))}×{v}" for k, v in list(issue_counts.items())[:8]
+    )
+    daily_rows = "".join(
+        f'<tr><td>{html.escape(str(r.get("day") or "-"))}</td><td>{r.get("total", 0)}</td>'
+        f'<td>{r.get("degraded", 0)}</td><td>{r.get("passed", 0)}</td></tr>'
+        for r in dash.get("daily") or []
+    )
+    failed_evals = metrics_obj.recent_evals(limit=10, failed_only=True) if metrics_obj is not None else []
+    failed_rows = "".join(
+        f'<tr><td>{_ts(r.get("ts") or 0)}</td><td>{html.escape(str(r.get("question") or "")[:80])}</td>'
+        f'<td>{html.escape(str(r.get("status") or ""))}</td>'
+        f'<td>{html.escape(str(r.get("issues") or ""))}</td></tr>'
+        for r in failed_evals
+    )
+    drafts = metrics_obj.list_faq_drafts("draft", limit=50) if metrics_obj is not None else []
+    draft_rows = "".join(
+        "<tr><td>#{}</td><td>{}<div class=\"muted\" style=\"font-size:12px\">{}</div></td>"
+        "<td>{}</td><td>{}</td><td style=\"white-space:nowrap\">"
+        "<button class=\"btn sm\" onclick='approveDraft({}, {}, this)'>通过入库</button> "
+        "<button class=\"btn ghost sm\" onclick=\"insightsAction('faqdraft.reject',{{id:{}}},this)\">忽略</button> "
+        "<button class=\"btn danger sm\" onclick=\"insightsAction('faqdraft.delete',{{id:{}}},this)\">删除</button>"
+        "</td></tr>".format(
+            d["id"],
+            html.escape(d["question"][:120]),
+            html.escape((d.get("note") or "")[:120]),
+            d.get("cluster_count", 0),
+            html.escape((d.get("answer") or "")[:80] or "（待补答案）"),
+            d["id"],
+            html.escape(_json.dumps(d.get("answer") or "", ensure_ascii=False), quote=True),
+            d["id"],
+            d["id"],
+        )
+        for d in drafts
+    )
+    memory_items = (
+        memory_obj.list_memories(insight_group, limit=100) if memory_obj is not None and insight_group else []
+    )
+    mem_rows = "".join(
+        f'<tr><td>#{m["id"]}</td><td>{html.escape(m["kind"])}</td>'
+        f'<td>{html.escape(m["content"][:200])}</td>'
+        f'<td>{html.escape(m.get("source") or "")}</td>'
+        f'<td>{"📌" if m.get("pinned") else "-"}</td>'
+        f'<td><button class="btn ghost sm" onclick="insightsAction(\'memory.pin\','
+        f'{{id:{m["id"]},group:{html.escape(_json.dumps(insight_group), quote=True)},'
+        f'pinned:{str(not m.get("pinned")).lower()}}},this)">'
+        f'{"取消置顶" if m.get("pinned") else "置顶"}</button> '
+        f'<button class="btn danger sm" onclick="insightsAction(\'memory.delete\','
+        f'{{id:{m["id"]},group:{html.escape(_json.dumps(insight_group), quote=True)}}},this)">删除</button></td></tr>'
+        for m in memory_items
+    )
+    insight_group_chips = "".join(
+        f'<a class="chip {"checked" if g == insight_group else ""}"'
+        f' href="/?tab=insights&group={quote(g)}">{html.escape(_group_name(g))}</a>'
+        for g in known
+    )
+    insights_section = (
+        health_html
+        + '<div class="panel"><div class="panel-head"><div><h2>评测看板（近 7 天）</h2>'
+        '<p>每轮回答后自动自评：引用是否可验证、是否答非所问、降级/犹豫/空白等。'
+        f'{"主要问题：" + issues_html if issues_html else "暂无自评问题。"}</p></div>'
+        '<div class="panel-actions">'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.weekly\',{},this)">预览周报</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.maintenance\',{},this)">立即维护</button>'
+        '</div></div>'
+        + dash_kpi
+        + (f'<table class="compact"><tr><th>日期</th><th>问答</th><th>降级</th><th>自评通过</th></tr>{daily_rows}</table>'
+           if daily_rows else '<p class="muted">还没有自评数据。</p>')
+        + '</div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>FAQ 草稿审核</h2>'
+        '<p>来自未命中与差评问题聚类；只生成草稿，人工确认答案后才会进入检索。</p></div>'
+        '<div class="panel-actions"><button class="btn sm" onclick="insightsAction(\'faqdraft.generate\',{},this)">从缺口生成草稿</button></div></div>'
+        '<table class="compact"><tr><th>#</th><th>问题</th><th>次数</th><th>答案</th><th>操作</th></tr>'
+        + (draft_rows or '<tr><td colspan=5 class="muted">暂时没有待审核草稿</td></tr>')
+        + '</table></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>群记忆与用户画像</h2>'
+        '<p>群级长期事实、FAQ、备注；模型回答时自动注入，管理员可随时修正。</p></div>'
+        '<div class="panel-actions"><button class="btn sm" onclick="addMemory('
+        + html.escape(_json.dumps(insight_group), quote=True)
+        + ',this)">新增记忆</button></div></div>'
+        f'<div class="frow" style="flex-wrap:wrap">{insight_group_chips or "<span class=muted>还没有已知群</span>"}</div>'
+        '<table class="compact"><tr><th>#</th><th>类型</th><th>内容</th><th>来源</th><th>置顶</th><th>操作</th></tr>'
+        + (mem_rows or '<tr><td colspan=6 class="muted">这个群还没有长期记忆</td></tr>')
+        + '</table></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>最近自评异常</h2>'
+        '<p>自评没通过的问答，用于复盘补 FAQ / 调提示词。</p></div></div>'
+        '<table class="compact"><tr><th>时间</th><th>问题</th><th>状态</th><th>问题项</th></tr>'
+        + (failed_rows or '<tr><td colspan=4 class="muted">暂无异常</td></tr>')
+        + '</table></div>'
+    )
+
     sections = {
         "overview": overview,
         "qa": qa,
@@ -2726,6 +2893,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         "miss": miss,
         "faq": faq_section,
         "feedback": feedback_section,
+        "insights": insights_section,
         "log": log_section,
         "settings": settings_section,
         "system": system_section,

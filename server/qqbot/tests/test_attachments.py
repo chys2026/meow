@@ -78,7 +78,7 @@ class AttachmentsTest(unittest.TestCase):
             [{"content_type": "application/zip", "url": self.base + "/c.bin", "filename": "c.zip"}],
         )
         self.assertEqual(bundle.texts, [])
-        self.assertTrue(any("未解析" in n for n in bundle.notes))
+        self.assertTrue(any(("压缩包" in n or "未解析" in n) for n in bundle.notes))
 
     def test_voice_without_asr(self):
         bundle = collect(

@@ -190,7 +190,7 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0]["raw"]["id"], "m1")
-        self.assertIn("自动回答", self.sent[0]["text"])
+        self.assertTrue(self.sent[0]["text"].strip())
         actions = [item["action"] for item in self.decisions.recent(10)]
         self.assertIn("sent", actions)
 

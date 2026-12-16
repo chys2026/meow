@@ -172,6 +172,15 @@ class Config:
     welcome_text: str
     welcome_daily_group: int
     welcome_gap: int
+    # --- 长期记忆 / 拟人节奏 / web_fetch（不配置也有合理默认） ---
+    case_ttl_days: int = 30
+    group_memory_ttl_days: int = 30
+    topic_window: int = 1800
+    human_delay_max: float = 1.5
+    ack_delay_sec: float = 8.0
+    web_fetch_timeout: int = 12
+    web_fetch_max_bytes: int = 1024 * 1024
+    web_fetch_domains: tuple[str, ...] = ()
 
     def group_allowed(self, group_openid: str) -> bool:
         return not self.group_allowlist or group_openid in self.group_allowlist
@@ -331,8 +340,8 @@ class Config:
             state_dir=state_dir,
             faq_root=Path(_env("QQBOT_FAQ_ROOT") or (state_dir / "faq")),
             rewrite_enabled=_env_bool("QQBOT_REWRITE_ENABLED", True),
-            recent_ttl=_env_int("QQBOT_RECENT_TTL", 86400),
-            recent_max=_env_int("QQBOT_RECENT_MAX", 5000),
+            recent_ttl=_env_int("QQBOT_RECENT_TTL", 172800),
+            recent_max=_env_int("QQBOT_RECENT_MAX", 8000),
             auto_answer=_env("QQBOT_AUTO_ANSWER", "off").lower(),
             auto_groups=frozenset(auto_groups),
             auto_delay=_env_int("QQBOT_AUTO_DELAY", 90),
@@ -356,4 +365,16 @@ class Config:
             welcome_text=_env("QQBOT_WELCOME_TEXT", DEFAULT_WELCOME_TEXT),
             welcome_daily_group=_env_int("QQBOT_WELCOME_DAILY", 20),
             welcome_gap=_env_int("QQBOT_WELCOME_GAP", 30),
+            case_ttl_days=max(1, _env_int("QQBOT_CASE_TTL_DAYS", 30)),
+            group_memory_ttl_days=max(1, _env_int("QQBOT_GROUP_MEMORY_TTL_DAYS", 30)),
+            topic_window=max(300, _env_int("QQBOT_TOPIC_WINDOW", 1800)),
+            human_delay_max=max(0.0, _env_float("QQBOT_HUMAN_DELAY_MAX", 1.5)),
+            ack_delay_sec=max(0.0, _env_float("QQBOT_ACK_DELAY", 8.0)),
+            web_fetch_timeout=max(3, _env_int("QQBOT_WEB_FETCH_TIMEOUT", 12)),
+            web_fetch_max_bytes=max(4096, _env_int("QQBOT_WEB_FETCH_MAX_BYTES", 1024 * 1024)),
+            web_fetch_domains=tuple(
+                item.strip().lower()
+                for item in _env("QQBOT_WEB_FETCH_DOMAINS").replace("，", ",").split(",")
+                if item.strip()
+            ),
         )

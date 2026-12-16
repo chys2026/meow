@@ -12,13 +12,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
 import urllib.request
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +32,19 @@ log = logging.getLogger("meowbot.attachments")
 MAX_TEXT_BYTES = 512 * 1024
 MAX_PDF_BYTES = 12 * 1024 * 1024
 MAX_PDF_PAGES = 8
+MAX_ZIP_BYTES = 20 * 1024 * 1024
+MAX_ZIP_ENTRIES = 500
+MAX_ZIP_TOTAL = 50 * 1024 * 1024
+MAX_ZIP_SINGLE = 20 * 1024 * 1024
+MAX_ZIP_TEXT_FILES = 3
+MAX_ZIP_TEXT_BYTES = 24 * 1024
+ZIP_EXTS = {".zip", ".apk"}
+LOG_EXTS = {".log", ".txt", ".json", ".jsonl", ".md", ".csv"}
+_ERROR_LINE_RE = re.compile(
+    r"(error|exception|fatal|failed|failure|timeout|timed out|refused|denied|crash|"
+    r"报错|错误|失败|超时|拒绝|崩溃|异常)",
+    re.I,
+)
 
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".log", ".json", ".jsonl", ".yaml", ".yml",
@@ -103,6 +119,76 @@ def _pdf_text(data: bytes, limit: int) -> str | None:
     except Exception as exc:
         log.warning("PDF 解析失败：%s", exc)
         return None
+
+
+def _safe_zip_name(name: str) -> bool:
+    clean = name.replace("\\", "/")
+    return not (clean.startswith("/") or ".." in clean.split("/"))
+
+
+def _zip_summary(data: bytes, filename: str, budget: int) -> tuple[str | None, str]:
+    """只读 zip/apk 目录清单 + 小型日志摘要；防压缩炸弹和路径穿越。返回 (text, note)。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError):
+        return None, f"附件 {filename or '压缩包'} 打不开（不是有效压缩包或已损坏）"
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+    if len(infos) > MAX_ZIP_ENTRIES:
+        return None, f"压缩包文件太多（{len(infos)} 个，上限 {MAX_ZIP_ENTRIES}），先只发关键日志"
+    total = sum(max(0, int(i.file_size or 0)) for i in infos)
+    if total > MAX_ZIP_TOTAL:
+        return None, f"压缩包解压后太大（{total // 1024 // 1024}MB），先只发关键日志"
+    for info in infos:
+        size = int(info.file_size or 0)
+        compressed = int(info.compress_size or 0)
+        if size > MAX_ZIP_SINGLE:
+            return None, f"压缩包里有超大文件：{info.filename[:80]}"
+        if compressed > 0 and size > 1024 * 1024 and size / compressed > 100:
+            return None, f"压缩包压缩比异常，已跳过（{filename or '压缩包'}）"
+    lower_name = (filename or "").lower()
+    is_apk = lower_name.endswith(".apk")
+    lines: list[str] = []
+    if is_apk:
+        names = [i.filename for i in infos]
+        dex = sum(1 for n in names if n.endswith(".dex"))
+        abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and "/" in n[4:]})
+        lines.append(f"APK 概览：{len(infos)} 个条目，{total // 1024}KB 解压大小")
+        lines.append(f"包含 AndroidManifest：{'AndroidManifest.xml' in names}；dex：{dex} 个；ABI：{', '.join(abis) or '未识别'}")
+    else:
+        lines.append(f"压缩包目录（{len(infos)} 个文件，约 {total // 1024}KB）：")
+    shown = sorted(infos, key=lambda i: (-int(i.file_size or 0), i.filename))
+    for info in shown[:60]:
+        flag = "" if _safe_zip_name(info.filename) else " ⚠路径异常"
+        lines.append(f"- {info.filename[:120]}（{int(info.file_size or 0) // 1024}KB）{flag}")
+    if len(shown) > 60:
+        lines.append(f"- …还有 {len(shown) - 60} 个文件")
+    # 抽最多 3 个小型日志/文本，截取错误行，帮助模型定位问题。
+    read_count = 0
+    remaining = max(0, budget)
+    for info in sorted(infos, key=lambda i: i.filename.lower()):
+        if read_count >= MAX_ZIP_TEXT_FILES or remaining <= 0:
+            break
+        ext = Path(info.filename).suffix.lower()
+        if ext not in LOG_EXTS or info.file_size > MAX_ZIP_TEXT_BYTES:
+            continue
+        if not _safe_zip_name(info.filename):
+            continue
+        try:
+            raw = zf.read(info)[:MAX_ZIP_TEXT_BYTES]
+        except Exception:
+            continue
+        text = _decode(raw)
+        err_lines = [line.strip()[:200] for line in text.splitlines() if _ERROR_LINE_RE.search(line)]
+        if err_lines:
+            snippet = "\n".join(err_lines[:12])
+        else:
+            snippet = "\n".join(text.splitlines()[:12])
+        snippet = snippet[: min(2500, remaining)]
+        if snippet.strip():
+            lines.append(f"【{info.filename[:80]} 摘要】\n{snippet}")
+            remaining -= len(snippet)
+            read_count += 1
+    return "\n".join(lines), ""
 
 
 def _asr(config, data: bytes, filename: str) -> str | None:
@@ -196,7 +282,7 @@ def collect(config, attachments) -> Bundle:
             continue  # 已在 media 里处理
         if mime == "voice" or mime.startswith("audio/") or ext in VOICE_EXTS:
             if not config.asr_url:
-                bundle.notes.append("用户发了一条语音；当前未配置语音转写，请让 TA 发文字")
+                bundle.notes.append("用户发了一条语音；当前没法转文字，请 TA 发文字或截图")
                 continue
             data = _download(url, MAX_TEXT_BYTES * 4)
             if not data:
@@ -207,7 +293,19 @@ def collect(config, attachments) -> Bundle:
                 bundle.texts.append(f"【语音转写】{text[:budget]}")
                 budget = max(0, budget - len(text))
             else:
-                bundle.notes.append("语音转写失败，请让用户改发文字")
+                bundle.notes.append("语音没转写成功，请用户改发文字或截图")
+            continue
+        if mime in ("application/zip", "application/x-zip-compressed") or ext in ZIP_EXTS:
+            data = _download(url, MAX_ZIP_BYTES)
+            if not data:
+                bundle.notes.append(f"压缩包下载失败或超过大小限制：{filename or '未命名'}")
+                continue
+            text, note = _zip_summary(data, filename, min(budget, config.attach_chars))
+            if text:
+                bundle.texts.append(f"【{filename or '压缩包'}】\n{text}")
+                budget = max(0, budget - len(text))
+            if note:
+                bundle.notes.append(note)
             continue
         if mime == "application/pdf" or ext == ".pdf":
             data = _download(url, MAX_PDF_BYTES)
@@ -231,8 +329,11 @@ def collect(config, attachments) -> Bundle:
                 bundle.texts.append(f"【{filename or '附件'}】\n{text}")
                 budget = max(0, budget - len(text))
             continue
-        bundle.notes.append(f"附件 {filename or ''}（{mime or '未知类型'}）未解析")
-
+        ext_label = ext or mime or "未知类型"
+        bundle.notes.append(
+            f"附件 {filename or '未命名'}（{ext_label}）暂时读不了；"
+            "如果里面有关键报错，请直接贴文字或截图"
+        )
     if bundle.texts:
         log.info("附件文本：%d 段 / %d 字", len(bundle.texts), sum(len(t) for t in bundle.texts))
     return bundle

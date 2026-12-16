@@ -20,7 +20,11 @@ from . import log as event_log
 from . import attachments as attach
 from . import render, richmedia, view, watchdog
 from . import brief as brief_mod
+from . import humanize
 from .alerts import AlertService
+from . import operations
+from .analytics import MetricsStore, build_dashboard
+from .memory import GroupMemoryStore
 from .announce import AnnouncementService, AnnouncementStore
 from .autoanswer import AutoAnswerer, AutoDecisionStore
 from .cache import CachedMessage, RecentMessages
@@ -225,6 +229,8 @@ class MeowClient(botpy.Client):
         members=None,
         image_store=None,
         outbox=None,
+        memory=None,
+        metrics=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -242,10 +248,13 @@ class MeowClient(botpy.Client):
         self.members = members
         self.images = image_store
         self.outbox = outbox
+        self.memory = memory
+        self.metrics = metrics
         if self.auto is not None:
             self.auto.sender = self._send_auto
         self._notify_task = None
         self._brief_task = None
+        self._maint_task = None
         self._alert_task = None
         self._outbox_task = None
         self._mention_markdown_ok = True
@@ -288,6 +297,8 @@ class MeowClient(botpy.Client):
             self._notify_task = asyncio.create_task(self.notifier.run(self._send_active))
         if self.settings is not None and not self._brief_task:
             self._brief_task = asyncio.create_task(self._brief_loop())
+        if self.settings is not None and not self._maint_task:
+            self._maint_task = asyncio.create_task(self._maintenance_loop())
         if self.settings is not None and not self._alert_task:
             self._alert_task = asyncio.create_task(
                 AlertService(self.config, self.settings, self.status).run(self._send_active)
@@ -332,14 +343,20 @@ class MeowClient(botpy.Client):
             )
             try:
                 meta: dict = {}
+                send_kwargs: dict = {
+                    "prefer_image": bool(row.get("prefer_image")),
+                    "meta": meta,
+                    "allow_outbox": False,
+                }
+                start_seq = int(row.get("start_seq") or 1)
+                if start_seq > 1:
+                    send_kwargs["start_seq"] = start_seq
                 delivery = await self._send(
                     message,
                     row.get("text") or "",
                     row.get("question") or "",
                     row.get("status") or "",
-                    prefer_image=bool(row.get("prefer_image")),
-                    meta=meta,
-                    allow_outbox=False,
+                    **send_kwargs,
                 )
             except Exception as exc:
                 delivery = "failed"
@@ -365,34 +382,124 @@ class MeowClient(botpy.Client):
                 log.warning("补发仍失败 id=%s group=%s", row["id"], group)
         return delivered
 
-    async def _brief_loop(self) -> None:
-        """每天到点把前一日摘要排进群发队列；时间/开关/群都在设置页改。"""
-        last_path = self.config.state_dir / "brief.json"
+    async def _maintenance_loop(self) -> None:
+        """定期维护：记忆清理/合并 + 未命中聚类成 FAQ 草稿（只生成草稿，不自动生效）。"""
+        last_path = self.config.state_dir / "maintenance.json"
         while True:
             try:
+                today = time.strftime("%Y-%m-%d")
                 last = ""
                 if last_path.exists():
                     last = last_path.read_text(encoding="utf-8").strip()[:10]
-                if brief_mod.should_send(self.settings, last):
-                    groups = [
-                        g.strip()
-                        for g in str(self.settings.value("brief_groups") or "").split(",")
-                        if g.strip()
-                    ]
-                    announce = getattr(self.status, "announce", None)
-                    if groups and announce is not None:
-                        text = brief_mod.build(
+                do_faq = (
+                    last != today
+                    and bool(self.settings.value("faq_draft_auto"))
+                    and self.metrics is not None
+                )
+                result = await asyncio.to_thread(
+                    operations.run_maintenance,
+                    self.memory,
+                    self.metrics if do_faq else None,
+                    self.misses,
+                    self.feedback,
+                )
+                if do_faq:
+                    try:
+                        last_path.write_text(today, encoding="utf-8")
+                    except OSError:
+                        pass
+                    try:
+                        await asyncio.to_thread(
+                            operations.write_regression_candidates,
+                            self.metrics,
+                            self.config.state_dir / "eval_candidates.md",
+                        )
+                    except Exception:
+                        log.debug("回归题候选写入失败", exc_info=True)
+                if any(result.values()):
+                    log.info(
+                        "定期维护：merged=%s pruned=%s drafts=%s",
+                        result["merged"], result["pruned"], result["drafts"],
+                    )
+            except Exception:
+                log.exception("定期维护失败")
+            await asyncio.sleep(3600)
+
+    async def _brief_loop(self) -> None:
+        """每日简报/每周周报/健康巡检；时间/开关/群都在设置页改。"""
+        last_path = self.config.state_dir / "brief.json"
+        weekly_path = self.config.state_dir / "weekly.json"
+        health_path = self.config.state_dir / "health.json"
+        while True:
+            try:
+                today = time.strftime("%Y-%m-%d")
+                last = ""
+                if last_path.exists():
+                    last = last_path.read_text(encoding="utf-8").strip()[:10]
+                groups = [
+                    g.strip()
+                    for g in str(self.settings.value("brief_groups") or "").split(",")
+                    if g.strip()
+                ]
+                announce = getattr(self.status, "announce", None)
+                if groups and announce is not None and brief_mod.should_send(self.settings, last):
+                    text = brief_mod.build(
+                        self.interactions,
+                        getattr(self.status, "auto", None).decisions
+                        if getattr(self.status, "auto", None) else None,
+                        self.feedback,
+                        self.misses,
+                    )
+                    announce.enqueue(groups=groups, text=text, operator="brief")
+                    last_path.write_text(today, encoding="utf-8")
+                    log.info("日报已入队 groups=%s", len(groups))
+
+                # 每周一生成上一轮周报
+                if (
+                    groups
+                    and announce is not None
+                    and bool(self.settings.value("weekly_enabled"))
+                    and time.localtime().tm_wday == 0
+                ):
+                    last_week = weekly_path.read_text(encoding="utf-8").strip()[:10] if weekly_path.exists() else ""
+                    if last_week != today:
+                        text = await asyncio.to_thread(
+                            operations.build_weekly_report,
+                            self.metrics,
                             self.interactions,
-                            getattr(self.status, "auto", None).decisions
-                            if getattr(self.status, "auto", None) else None,
+                            getattr(self.status, "auto", None),
                             self.feedback,
                             self.misses,
+                            days=7,
                         )
-                        announce.enqueue(groups=groups, text=text, operator="brief")
-                        last_path.write_text(time.strftime("%Y-%m-%d"), encoding="utf-8")
-                        log.info("日报已入队 groups=%s", len(groups))
+                        announce.enqueue(groups=groups, text=text, operator="weekly")
+                        weekly_path.write_text(today, encoding="utf-8")
+                        log.info("周报已入队 groups=%s", len(groups))
+
+                # 健康巡检：仅在启用且发现异常时每天播报一次
+                if (
+                    groups
+                    and announce is not None
+                    and bool(self.settings.value("health_broadcast"))
+                ):
+                    last_health = health_path.read_text(encoding="utf-8").strip()[:10] if health_path.exists() else ""
+                    if last_health != today:
+                        snapshot = operations.health_snapshot(
+                            self.status,
+                            outbox=self.outbox,
+                            metrics=self.metrics,
+                            memory=self.memory,
+                        )
+                        if not snapshot["ok"]:
+                            announce.enqueue(
+                                groups=groups,
+                                text=operations.quarantine_health_text(snapshot),
+                                operator="health",
+                            )
+                            log.warning("健康巡检异常播报：%s", snapshot["issues"])
+                        health_path.write_text(today, encoding="utf-8")
             except Exception:
-                log.exception("日报任务失败")
+                log.exception("日报/周报任务失败")
             await asyncio.sleep(300)
 
     async def on_error(self, event_method: str, *args, **kwargs):
@@ -431,14 +538,21 @@ class MeowClient(botpy.Client):
                 except Exception as exc:
                     log.warning("群图缓存失败：%s", exc)
             author = (data or {}).get("author") or {}
+            author_id = str(author.get("member_openid") or "")
+            content = str((data or {}).get("content") or "")
             self.recent.put(
                 group_id,
                 str((data or {}).get("id") or ""),
-                str(author.get("member_openid") or ""),
-                str((data or {}).get("content") or ""),
+                author_id,
+                content,
                 normalize_attachments((data or {}).get("attachments")),
                 payload_msg_idx(data),
             )
+            # 全量群消息也是上下文来源：记录群友关系和多主题线程（@ 消息稍后由 at 路径记，避免重复）。
+            mentions_now = (data or {}).get("mentions") or []
+            mentioned_bot = any(isinstance(m, dict) and m.get("is_you") for m in mentions_now)
+            if not mentioned_bot and author_id and content.strip():
+                self._observe_memory(group_id, author_id, content, topic=len(content) >= 6)
         if self.auto is not None:
             self.auto.observe(group_id, data or {})
         mentions = (data or {}).get("mentions") or []
@@ -536,7 +650,243 @@ class MeowClient(botpy.Client):
         delivery = await self._send(
             message, text, question, status, prefer_image=status != "welcome", meta=meta
         )
+        metrics = getattr(self, "metrics", None)
+        if metrics is not None and status != "welcome":
+            try:
+                metrics.record_eval(
+                    group=str(data.get("group_openid") or ""),
+                    user=str((data.get("author") or {}).get("member_openid") or ""),
+                    question=question,
+                    answer=text,
+                    meta={"status": status, "total_ms": 0},
+                    source="auto",
+                )
+            except Exception:
+                log.debug("自动答记录自评失败", exc_info=True)
         return delivery, meta
+
+    def _observe_memory(self, group: str, member: str, text: str, *, topic: bool = True) -> None:
+        if getattr(self, "memory", None) is None or not group or not member:
+            return
+        try:
+            is_admin = self._is_privileged(group, member)
+            self.memory.observe_user(group, member, is_admin=is_admin)
+            if topic and len((text or "").strip()) >= 6:
+                self.memory.observe_topic(group, member, text)
+        except Exception as exc:
+            log.debug("群记忆观察失败：%s", type(exc).__name__)
+
+    def _is_privileged(self, group: str, member: str) -> bool:
+        settings = getattr(self, "settings", None)
+        if settings is not None:
+            try:
+                if settings.is_privileged(group, member):
+                    return True
+            except Exception:
+                pass
+        try:
+            return bool(self.engine.toolbox.is_admin(member))
+        except Exception:
+            return False
+
+    async def _admin_file_command(
+        self, message: GroupMessage, group_id: str, member_id: str, text: str
+    ) -> bool:
+        """管理员群内导出文件：发日志 / 导出配置 / 导出记忆 / 导出FAQ。"""
+        if not self._is_privileged(group_id, member_id):
+            return False
+        cmd = re.sub(r"\s+", "", text or "").lower()
+        if cmd not in (
+            "发日志", "导出日志", "日志文件",
+            "导出配置", "发配置",
+            "导出记忆", "发记忆",
+            "导出faq", "发faq",
+        ):
+            return False
+        stamp = time.strftime("%Y%m%d-%H%M")
+        filename = "meow-export.txt"
+        settings = getattr(self, "settings", None)
+        memory = getattr(self, "memory", None)
+        status = getattr(self, "status", None)
+        config = getattr(self, "config", None)
+        try:
+            if cmd in ("发日志", "导出日志", "日志文件"):
+                log_path = getattr(config, "log_path", None)
+                payload = "(没有日志文件)"
+                if log_path is not None:
+                    path = Path(log_path).with_suffix(".log")
+                    try:
+                        size = path.stat().st_size
+                        with path.open("rb") as fh:
+                            fh.seek(max(0, size - 512 * 1024))
+                            payload = fh.read().decode("utf-8", "ignore")
+                    except OSError:
+                        payload = "(没有日志文件)"
+                filename, data = f"meowbot-{stamp}.txt", payload.encode("utf-8")
+            elif cmd in ("导出配置", "发配置"):
+                exported = (
+                    settings.export_config(include_secrets=False)
+                    if settings is not None else {}
+                )
+                filename = f"meow-config-{stamp}.json"
+                data = json.dumps(exported, ensure_ascii=False, indent=2).encode("utf-8")
+            elif cmd in ("导出记忆", "发记忆"):
+                exported = (
+                    memory.export(group_id) if memory is not None else "{}"
+                )
+                filename = f"meow-memory-{stamp}.json"
+                data = str(exported).encode("utf-8")
+            else:
+                faq = getattr(status, "faq", None)
+                exported = faq.export_bundle() if faq is not None else "{}"
+                filename = f"meow-faq-{stamp}.json"
+                data = str(exported).encode("utf-8")
+            info = await richmedia.upload_document(
+                self.api, group_id, filename, data
+            )
+            if info:
+                sent = await richmedia.send_file(
+                    self.api, group_id, info, message.id, 1, reference_id=message.id
+                )
+                if sent:
+                    return True
+            await self._send(
+                message,
+                "文件没发出去（上传接口返回失败或文件过大），可以到控制台日志页下载。",
+                prefer_image=False,
+            )
+        except Exception:
+            log.exception("管理员文件导出失败 cmd=%s", cmd)
+            await self._send(message, "导出失败，请到控制台查看。", prefer_image=False)
+        return True
+
+    async def _answer_with_ack(
+        self, message: GroupMessage, group_id: str, member_id: str, question: str, images: list[str]
+    ):
+        """模型/工具慢时先回一句“稍等”，完成后从下一个 msg_seq 补最终答案。"""
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(
+            None, self.engine.answer, group_id, member_id, question, images
+        )
+        ack_enabled = bool(self._setting("ack_enabled", group_id, True))
+        try:
+            ack_delay = float(
+                self._setting(
+                    "ack_delay", group_id, getattr(self.config, "ack_delay_sec", 8.0)
+                )
+            )
+        except (TypeError, ValueError):
+            ack_delay = 8.0
+        acked = False
+        if ack_enabled and ack_delay > 0 and message.id:
+            try:
+                answer = await asyncio.wait_for(asyncio.shield(fut), timeout=ack_delay)
+                return answer, 1
+            except asyncio.TimeoutError:
+                try:
+                    await self._send(
+                        message,
+                        humanize.ack_text(),
+                        prefer_image=False,
+                        allow_outbox=False,
+                    )
+                    acked = True
+                except Exception:
+                    log.debug("长任务回执发送失败", exc_info=True)
+        answer = await fut
+        return answer, (2 if acked else 1)
+
+    async def _admin_command(self, group_id: str, member_id: str, text: str) -> str:
+        """管理员的记忆/FAQ/看板群内命令；普通群友返回空串走正常问答。"""
+        if not self._is_privileged(group_id, member_id):
+            return ""
+        q = (text or "").strip()
+        if not q:
+            return ""
+        m = re.match(r"^记住\s+(.+)$", q, re.S)
+        if m and self.memory is not None:
+            content = m.group(1).strip()
+            if len(content) < 2:
+                return "要记什么？发「记住 内容」"
+            self.memory.add_memory(group_id, content, kind="fact", source="admin", pinned=True)
+            return f"记住了：{content[:120]}"
+        if q in ("群记忆", "记忆"):
+            if self.memory is None:
+                return "群记忆没开。"
+            items = self.memory.list_memories(group_id, limit=8)
+            topics = self.memory.topic_context(group_id, "", limit=4)
+            lines = []
+            if items:
+                lines.append("群记忆：")
+                for item in items:
+                    pin = "📌" if item["pinned"] else ""
+                    lines.append(f"#{item['id']}{pin} {item['content'][:120]}")
+            if topics:
+                lines.append("最近话题：")
+                lines.extend(f"- {t['title'][:50]}" for t in topics)
+            return "\n".join(lines) if lines else "这个群还没有长期记忆。"
+        m = re.match(r"^忘记\s*#?(\d+)$", q)
+        if m and self.memory is not None:
+            ok = self.memory.delete_memory(int(m.group(1)), group_id)
+            return "已删除。" if ok else "没找到这条记忆（或不属于本群）。"
+        if q in ("FAQ草稿", "faq草稿"):
+            if self.metrics is None:
+                return "FAQ 草稿没开。"
+            created = self.metrics.generate_faq_drafts(self.misses, self.feedback, limit=5)
+            drafts = self.metrics.list_faq_drafts("draft", limit=8)
+            if not drafts:
+                return "暂时没有新的 FAQ 草稿。"
+            lines = ["待审核 FAQ 草稿："]
+            for d in drafts[:8]:
+                ans = "（待补答案）" if not d["answer"].strip() else d["answer"][:60]
+                lines.append(f"#{d['id']} {d['question'][:80]}｜{ans}")
+            if created:
+                lines.append(f"本次新生成 {len(created)} 条；可用「通过FAQ 编号 答案」入库。")
+            else:
+                lines.append("用「通过FAQ 编号 答案」入库。")
+            return "\n".join(lines)
+        m = re.match(r"^通过\s*FAQ\s*#?(\d+)(?:\s+(.+))?$", q, re.I | re.S)
+        if m and self.metrics is not None and self.status is not None:
+            draft_id = int(m.group(1))
+            extra = (m.group(2) or "").strip()
+            draft = self.metrics.get_faq_draft(draft_id)
+            if not draft:
+                return "没找到这条 FAQ 草稿。"
+            answer = extra or draft["answer"]
+            if len(answer) < 8:
+                return "这条草稿还没答案，发「通过FAQ 编号 答案内容」。"
+            faq = getattr(self.status, "faq", None)
+            if faq is not None:
+                try:
+                    faq.add(draft["question"], answer, group=group_id, by=member_id, source="qq_draft")
+                except ValueError as exc:
+                    return f"入库失败：{exc}"
+            self.metrics.update_faq_draft(draft_id, answer=answer, status="approved")
+            return f"已收录 FAQ：{draft['question'][:80]}"
+        if q in ("评测看板", "看板", "数据看板", "周报", "运营周报"):
+            if q in ("周报", "运营周报"):
+                if self.metrics is None:
+                    return "运营周报没开。"
+                return operations.build_weekly_report(
+                    self.metrics, self.interactions, getattr(self.status, "auto", None),
+                    self.feedback, self.misses, days=7,
+                )
+            if self.metrics is None:
+                return "评测看板没开。"
+            data = build_dashboard(
+                self.metrics, self.feedback, self.interactions, days=7, group=group_id
+            )
+            if not data.get("total"):
+                return "最近 7 天还没有问答数据。"
+            def pct(v):
+                return "-" if v is None else f"{round(v * 100)}%"
+            return (
+                f"近 7 天问答 {data['total']} 次：\n"
+                f"模型回答率 {pct(data.get('model_rate'))}，降级率 {pct(data.get('degrade_rate'))}，"
+                f"引用可验证 {pct(data.get('citation_accuracy'))}，自评通过 {pct(data.get('selfcheck_pass_rate'))}\n"
+                f"平均 {data.get('avg_ms', 0)}ms，P95 {data.get('p95_ms', 0)}ms"
+            )
+        return ""
 
     async def _send(
         self,
@@ -547,9 +897,10 @@ class MeowClient(botpy.Client):
         prefer_image: bool = True,
         meta: dict | None = None,
         allow_outbox: bool = True,
+        start_seq: int = 1,
     ) -> str:
         tried_image = False
-        start_seq = 1
+        start_seq = max(1, int(start_seq or 1))
         group = message.group_openid
         original_text = text
         outbox_row = 0
@@ -569,6 +920,7 @@ class MeowClient(botpy.Client):
                     question=question,
                     status=status,
                     prefer_image=prefer_image,
+                    start_seq=start_seq,
                     next_retry_ts=time.time() + 45.0,
                 )
             except Exception:
@@ -578,16 +930,18 @@ class MeowClient(botpy.Client):
             self._setting("image_min_chars", group, self.config.image_min_chars)
         )
         if prefer_image and render.want_image(text, image_reply, image_min):
-            # 图片占 msg_seq=1；即使发图失败也从未占用过的 2 开始，避免“重复发送”
+            # 图片占当前 seq；失败也从下一个 seq 开始，避免“重复发送”
             tried_image = True
-            start_seq = 2
-            if await self._send_image(message, text, question, status, meta=meta):
+            if await self._send_image(
+                message, text, question, status, meta=meta, start_seq=start_seq
+            ):
                 if outbox_row:
                     try:
                         self.outbox.mark_delivered(outbox_row, "image")
                     except Exception:
                         log.exception("标记待补发已送达失败 id=%s", outbox_row)
                 return "image"
+            start_seq += 1
         # 文本兜底时补一句评价指引：群友不知道可以引用回复发「赞/踩」
         body = text
         if question and status not in ("quota", "blocked", "empty"):
@@ -637,6 +991,7 @@ class MeowClient(botpy.Client):
                         question=question,
                         status=status,
                         prefer_image=prefer_image,
+                        start_seq=start_seq,
                     )
                     if row_id:
                         log.info(
@@ -790,6 +1145,7 @@ class MeowClient(botpy.Client):
         question: str,
         status: str,
         meta: dict | None = None,
+        start_seq: int = 1,
     ) -> bool:
         """渲染卡片图，优先把「@提问者 + 图片 + 参考链接」发成同一条 Markdown。
 
@@ -830,7 +1186,7 @@ class MeowClient(botpy.Client):
                         message.group_openid,
                         content,
                         message.id,
-                        1,
+                        start_seq,
                         reference_id=message.id,
                     )
                 except Exception as exc:
@@ -870,7 +1226,7 @@ class MeowClient(botpy.Client):
                 message.group_openid,
                 info,
                 message.id,
-                1,
+                start_seq,
                 reference_id=message.id,
             )
         except Exception:
@@ -888,7 +1244,7 @@ class MeowClient(botpy.Client):
         if legacy_refs:
             try:
                 sent_refs = await self._reply_text(
-                    message, legacy_refs, 2, with_mention=True
+                    message, legacy_refs, start_seq + 1, with_mention=True
                 )
                 rid, ridx = self._sent_info(sent_refs)
                 if rid:
@@ -900,7 +1256,9 @@ class MeowClient(botpy.Client):
         elif member and getattr(self, "_mention_markdown_ok", True):
             # 没有参考链接时补一句带 @提问者 的短文本，避免卡片图看不出在回谁。
             try:
-                sent_note = await self._reply_text(message, "见上图。", 2, with_mention=True)
+                sent_note = await self._reply_text(
+                    message, "见上图。", start_seq + 1, with_mention=True
+                )
                 rid, ridx = self._sent_info(sent_note)
                 if rid:
                     self.recent.put(message.group_openid, rid, "bot", "见上图。", (), ridx)
@@ -1024,6 +1382,15 @@ class MeowClient(botpy.Client):
                 event_log.event(event="user_rate_limited", group=group_id, user=member_id)
                 return
 
+            if member_id and user_question:
+                is_cmd = bool(
+                    re.match(
+                        r"^(记住|群记忆|记忆|忘记|FAQ草稿|faq草稿|通过\s*FAQ|评测看板|看板|数据看板|周报|运营周报|发日志|导出日志|日志文件|导出配置|发配置|导出记忆|发记忆|导出\s*faq|发\s*faq|提\s*issue|收录)",
+                        user_question, re.I,
+                    )
+                )
+                self._observe_memory(group_id, member_id, user_question, topic=not is_cmd)
+
             # 差评追问：上一条 👎 之后，只回 1-4 归因；不调模型、不占配额。
             compact = "".join(user_question.split())
             if self.feedback and not quoted and compact in ("1", "2", "3", "4"):
@@ -1105,6 +1472,26 @@ class MeowClient(botpy.Client):
                             delivery="text",
                         )
                     return
+
+            # 管理员文件导出：发日志 / 导出配置 / 导出记忆 / 导出FAQ
+            if await self._admin_file_command(message, group_id, member_id, user_question):
+                event_log.event(event="admin_file", group=group_id, user=member_id)
+                return
+
+            # 管理员记忆/FAQ/看板命令
+            admin_reply = await self._admin_command(group_id, member_id, user_question)
+            if admin_reply:
+                await self._send(message, admin_reply, prefer_image=False)
+                event_log.event(event="admin_command", group=group_id, user=member_id)
+                if self.interactions:
+                    self.interactions.record(
+                        group=group_id,
+                        user=member_id,
+                        question=user_question,
+                        status="command",
+                        delivery="text",
+                    )
+                return
 
             # 管理员手动提 issue：@MeowBot 提issue <问题>
             if self.engine.toolbox.is_admin(member_id):
@@ -1229,9 +1616,8 @@ class MeowClient(botpy.Client):
                 event_log.event(event="help", group=group_id, user=member_id)
                 return
 
-            loop = asyncio.get_running_loop()
-            answer = await loop.run_in_executor(
-                None, self.engine.answer, group_id, member_id, question, images
+            answer, answer_start_seq = await self._answer_with_ack(
+                message, group_id, member_id, question, images
             )
             status = answer.meta.get("status") or ""
             followup = answer.meta.get("followup")
@@ -1272,20 +1658,34 @@ class MeowClient(botpy.Client):
                 if record and self.misses.ensure_draft(record["norm"]):
                     event_log.event(event="unanswered", group=group_id, state="draft")
                 times = asked_before + 1
-                if times >= 2:
-                    miss_text = f"\n\n（这个问题已被问到 {times} 次，已进待补清单）"
-                else:
-                    miss_text = "\n\n（已记录，管理员会补文档；着急可以 @ 管理员）"
+                miss_text = humanize.natural_miss_note(times)
+
+            delay_max = 0.0
+            if status not in ("quota", "blocked", "empty", "help", "welcome"):
+                try:
+                    delay_max = float(
+                        self._setting(
+                            "human_delay", group_id, getattr(self.config, "human_delay_max", 1.5)
+                        )
+                    )
+                except (TypeError, ValueError):
+                    delay_max = 0.0
+            if delay_max > 0:
+                await asyncio.sleep(humanize.human_delay_seconds(delay_max))
 
             send_meta: dict = {}
+            send_kwargs = {
+                "prefer_image": status not in ("quota", "blocked", "empty"),
+                "meta": send_meta,
+            }
+            if answer_start_seq and answer_start_seq > 1:
+                send_kwargs["start_seq"] = answer_start_seq
             delivery = await self._send(
                 message,
                 answer.text + miss_text,
                 user_question or question,
                 status,
-                # 配额/拒答/空问题这类一句话提示保持文本，避免“已到上限”也发一张图
-                prefer_image=status not in ("quota", "blocked", "empty"),
-                meta=send_meta,
+                **send_kwargs,
             )
 
             if self.interactions:
@@ -1312,6 +1712,21 @@ class MeowClient(botpy.Client):
                     docs=int(answer.meta.get("docs") or 0),
                     reason=str(answer.meta.get("reason") or ""),
                 )
+
+            metrics = getattr(self, "metrics", None)
+            if metrics is not None:
+                try:
+                    metrics.record_eval(
+                        group=group_id,
+                        user=member_id,
+                        question=user_question or question,
+                        answer=answer.text,
+                        meta={**answer.meta, "status": status},
+                        reply_id=str(send_meta.get("reply_id") or ""),
+                        source=str(answer.meta.get("tools") or ""),
+                    )
+                except Exception:
+                    log.debug("记录回答自评失败", exc_info=True)
 
             event_log.event(
                 event="answer",
@@ -1450,10 +1865,20 @@ def main():
     sessions = SessionStore(
         config.state_dir / "sessions.sqlite3", max_turns=config.max_turns, ttl=config.session_ttl
     )
-    case_memory = CaseStore(config.state_dir / "cases.sqlite3")
+    case_memory = CaseStore(
+        config.state_dir / "cases.sqlite3",
+        ttl=max(1, getattr(config, "case_ttl_days", 30)) * 86400,
+    )
+    group_memory = GroupMemoryStore(
+        config.state_dir / "memory.sqlite3",
+        ttl_days=getattr(config, "group_memory_ttl_days", 30),
+        topic_window=getattr(config, "topic_window", 1800),
+    )
+    metrics = MetricsStore(config.state_dir / "analytics.sqlite3")
     outbox = OutboxStore(config.state_dir / "outbox.sqlite3")
     engine = Engine(
-        config, store, facts, settings=settings, sessions=sessions, case_store=case_memory
+        config, store, facts, settings=settings, sessions=sessions, case_store=case_memory,
+        memory=group_memory, analytics=metrics,
     )
     limiter = Limiters(
         group_rate=config.group_rate,
@@ -1501,6 +1926,10 @@ def main():
     status.misses = misses
     status.decisions = decisions
     status.engine = engine
+    status.memory = group_memory
+    status.metrics = metrics
+    status.case_memory = case_memory
+    status.outbox = outbox
     auto = AutoAnswerer(
         config,
         settings,
@@ -1542,6 +1971,8 @@ def main():
             members=members,
             image_store=image_store,
             outbox=outbox,
+            memory=group_memory,
+            metrics=metrics,
             intents=botpy.Intents(public_messages=True),
             # botpy 默认 5s：上传卡片图（base64）偶发超过 5s 就被判超时，回退纯文本
             timeout=15,
