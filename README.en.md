@@ -29,6 +29,8 @@
 
 # Meow
 
+> **AI end-to-end development notice**: code, documentation, tests and releases in this project are developed end-to-end with AI assistance, and the author has limited capacity to verify every release. Evaluate upgrade risks yourself; file an issue or roll back to an earlier version if you hit a problem.
+
 **A cross-platform media client: phone, desktop, TV and NAS share the same sources and playback progress.** Danmaku, live TV, a personal media library, in-app casting and DLNA casting.
 
 - 🎨 **One UI**: the browser, Windows / macOS, iOS and Android TV share a single Vue frontend — identical layout, interactions and settings.
@@ -203,8 +205,6 @@ This project is open source under [GNU General Public License v3.0](LICENSE) (GP
 - When distributing, you must provide the corresponding source code, retain copyright and license notices, and license derivative works under the same license.
 - The "猫窝 / Meow" name and icons are not covered by the GPL; modified versions must use a different name and icon.
 - This project ships no content sources; you are responsible for the compliance of what you import.
-
-> **AI end-to-end development notice**: code, documentation, tests and releases in this project are developed end-to-end with AI assistance, and the author has limited capacity to verify every release. Evaluate upgrade risks yourself; file an issue or roll back to an earlier version if you hit a problem.
 
 ---
 
