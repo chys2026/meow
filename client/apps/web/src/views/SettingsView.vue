@@ -10,6 +10,7 @@ import { THEME_MODES, THEME_STYLES, resolveMode } from '@/stores/theme'
 // iOS 壳：后端是 App 进程内的 JVM 网关，地址由壳写死 —— 设置页要能认出它，
 // 把「后端地址」那行换成只读展示（改了就等于把 App 指向别人的后端）。
 import { currentShell, isIosShell, iosShellInfo } from '@/compat/shell'
+import { devIdentityChoice, setDevIdentity, type DevIdentity } from '@/compat/devShell'
 import { uaText } from '@/compat/ua'
 import { fetchServerLogs } from '@/api/logs'
 import { fetchPanStatus, type PanSiteStatus } from '@/api/pan'
@@ -139,6 +140,8 @@ import {
   APP_PC_ID,
   APP_TV_ID,
   formatNoteLines,
+  currentPlatform,
+  familyOf,
 } from '@/api/appUpdate'
 import { fetchChangelogHistory, type ChangelogEntry } from '@/api/changelog'
 import {
@@ -1844,7 +1847,8 @@ const localCacheMsg = ref('')
  *   而旁边「恢复默认设置」却写着"观看历史不会删除"，两个按钮的语义正好相反。
  *   （用户报「这些功能都有用吗」时查出来的。）
  */
-function clearLocalCache() {
+async function clearLocalCache() {
+  if (!(await confirmDialog('清空本机缓存（海报/脚本）？观看历史与设置不受影响。', { danger: true }))) return
   try {
     sessionStorage.clear()
   } catch {
@@ -1879,6 +1883,7 @@ const maintTiles = computed<TileAction[]>(() => [
     label: '恢复默认设置',
     hint: '所有设置回默认值，历史与源保留',
     arrow: false,
+    danger: true,
     onClick: resetPrefs,
   },
   {
@@ -2088,6 +2093,8 @@ async function resetSourceHealth() {
   if (
     !(await confirmDialog(
       '重置所有源的健康记录？\n\n会清掉"跳过/降档/降级"标记，并解除全部加密 Guard 源的熔断（计数清零），下次搜索全部源重新参与（更慢但更全）。',
+      { danger: true },
+
     ))
   )
     return
@@ -2103,6 +2110,7 @@ async function resetSourceHealth() {
 /** 「结果缓存」分组的清空动作（与 TTL 输入放在一起） */
 const searchCacheMsg = ref('')
 async function clearSearchCacheNow() {
+  if (!(await confirmDialog('清空搜索缓存？下次搜索会重新请求所有源，不动配置与历史。', { danger: true }))) return
   try {
     const r = await clearSearchCache()
     searchCacheMsg.value = `已清空搜索缓存 ${r.cleared} 条`
@@ -5001,6 +5009,42 @@ const desktop = isDesktop()
 // iOS 壳：ApiServer 默认跑在 App 进程内（JVM）；新壳（2026-11-27 起）也支持
 // 在设置里改连外部后端（壳落 UserDefaults，reload 后由桥注入新 apiBase）。
 const ios = isIosShell()
+
+/*
+ * 「连接 → 看《连接》说明」按设备身份跳对应安装文档的「装好之后」。
+ *
+ * 身份只有一个出口（device-adaptive §1.1）：`html[data-shell]`。
+ * 开发期的「模拟身份」改的是 deviceProfile 的输入（localStorage 覆盖），
+ * 切换后 reload 重算，不在运行中漂移。
+ */
+const isDevBuild = import.meta.env.DEV
+const devIdentity = ref<DevIdentity>(devIdentityChoice())
+const autoInstallIdentity = computed(() => {
+  // 身份以壳为准（device-adaptive §1.1）；只有桌面端再用平台区分 Win/macOS
+  const shell = currentShell()
+  if (shell === 'ios') return 'ios'
+  if (shell === 'tv') return 'tv'
+  if (shell === 'fpk') return 'fnos'
+  if (shell === 'tauri') return familyOf(currentPlatform()) === 'macos' ? 'macos' : 'pc'
+  return 'web'
+})
+/** 安装文档落点：PC / macOS / TV / iOS / fnOS / Web 各一篇 */
+const installDocUrl = computed(() => {
+  const path: Record<string, string> = {
+    pc: 'guide/pc#装好之后',
+    macos: 'guide/macos#装好之后',
+    tv: 'guide/tv#装好之后',
+    ios: 'guide/ios#装好之后',
+    fnos: 'guide/fnos#装好之后',
+    web: 'guide/web-docker#装好之后',
+  }
+  return GUIDE_URL + (path[autoInstallIdentity.value] || path.web)
+})
+/** 切换壳身份：写覆盖并 reload（身份开机算一次，不允许热切） */
+function applyDevIdentity(e: Event) {
+  setDevIdentity((e.target as HTMLSelectElement).value as DevIdentity)
+  location.reload()
+}
 const iosInfo = iosShellInfo()
 /** 新壳才有 setApiBackend：老壳保持"只读展示端内后端" */
 const iosBackendConfigurable = computed(
@@ -7775,7 +7819,7 @@ onBeforeUnmount(() => {
       等量 padding 让盒子的裁剪边界外扩 8px，内容宽度与位置都不变。
     -->
     <div
-      class="-m-2 flex min-w-0 flex-col gap-4 overflow-x-hidden p-2 max-sm:mt-3 wide:grid wide:min-h-0 wide:flex-1 wide:grid-cols-[200px_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-6"
+      class="-m-2 flex min-w-0 flex-col gap-4 overflow-x-hidden p-2 max-sm:mt-1.5 max-sm:gap-3 wide:grid wide:min-h-0 wide:flex-1 wide:grid-cols-[200px_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-6"
     >
       <!--
         设置搜索（2026-11-30，竖屏 #23）：跨两栏放在最上面。
@@ -7873,7 +7917,7 @@ onBeforeUnmount(() => {
       -->
       <aside
         data-tv-col="settings-nav"
-        class="wide:h-full wide:min-h-0 wide:overflow-y-auto"
+        class="hidden wide:block wide:h-full wide:min-h-0 wide:overflow-y-auto"
         aria-label="设置分区导航"
       >
 
@@ -7967,7 +8011,14 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('conn')">
       <div class="set-head">
         <h2 class="set-title">连接</h2>
-        <span class="set-hint">后端地址 · 站点概览</span>
+        <span class="set-hint">后端连接</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc(installDocUrl)"
+        >
+          看《连接》说明
+        </button>
         <span class="set-actions flex flex-wrap items-center gap-2">
           <span
             class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px]"
@@ -8106,7 +8157,7 @@ onBeforeUnmount(() => {
       </p>
       <!-- Web 端：没有插件，必须填地址 —— 这条不能只靠 placeholder 暗示 -->
       <p v-if="!desktop && !ios" class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        没有本机插件，需要填可访问的后端地址（Docker / NAS / 自建）；留空则用同源
+        连不上本机插件时填 Docker / NAS 地址；留空用同源
         <code class="rounded bg-field px-1">/api</code>。
       </p>
       <!-- PC 端：地址由插件决定，强调不要写死 -->
@@ -8155,6 +8206,36 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
+      <!-- 开发期：模拟壳身份（写 localStorage 覆盖 + reload），仅 DEV 构建可见 -->
+      <div
+        v-if="isDevBuild"
+        class="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-dashed border-line px-2.5 py-2 text-[11px] text-ink-3"
+      >
+        <span>模拟身份（开发）</span>
+        <select
+          :value="devIdentity"
+          class="rounded-md border border-line bg-field px-2 py-1 text-[11px] text-ink"
+          @change="applyDevIdentity"
+        >
+          <option value="auto">自动（{{ currentShell() }} · {{ autoInstallIdentity }}）</option>
+          <option value="pc">Windows PC</option>
+          <option value="macos">macOS</option>
+          <option value="tv">TV</option>
+          <option value="ios">iOS</option>
+          <option value="fnos">fnOS</option>
+          <option value="web">Web</option>
+        </select>
+        <span>切换后自动刷新；影响端专属分区，不只是说明链接</span>
+        <button
+          type="button"
+          class="rounded-md border border-line px-2 py-1 text-[11px] text-ink-2 transition hover:bg-card-hover hover:text-ink"
+          @click="openGuideDoc(installDocUrl)"
+        >
+          打开说明
+        </button>
+        <code class="min-w-0 truncate text-[10px] text-ink-3">{{ installDocUrl }}</code>
+      </div>
+
       </template>
       </section>
 
@@ -8171,6 +8252,13 @@ onBeforeUnmount(() => {
           按需下载 · 开关 = 是否随应用启动 · <span class="text-ink-2">JS</span> 跑 .js 源 ·
           <span class="text-ink-2">PY</span> 跑 .py 源
         </span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/pc')"
+        >
+          看《插件》说明
+        </button>
         <span class="flex-1" />
         <button
           class="rounded-md bg-card px-2.5 py-1 text-[11px] hover:bg-card-hover"
@@ -8339,8 +8427,7 @@ onBeforeUnmount(() => {
       <div v-if="!sources.items.length" class="mb-2 rounded-lg border border-line bg-card px-3 py-2">
         <p class="text-[11px] font-medium text-ink-2">第一步：配置插件源</p>
         <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
-          插件源是一份 JSON 清单，列出可下载的插件（id、版本、下载地址、校验值）。
-          应用本身不含任何插件，必须先从插件源拉到清单才能下载安装。
+          插件源是一份 JSON 清单；应用不含插件，先配源再下载。
         </p>
         <div class="mt-1.5 flex flex-wrap items-center gap-2">
           <button
@@ -8353,8 +8440,7 @@ onBeforeUnmount(() => {
           <span class="text-[11px] text-ink-3">或点「添加」填你自己的地址</span>
         </div>
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-          没有网络 / 没有服务器也能测：点「粘贴 JSON」把清单内容贴进来，
-          再点「导入本地包」选 zip 安装。
+          没有网络也能用：粘贴 JSON 或导入本地 zip。
         </p>
       </div>
       <p v-else-if="indexError" class="mb-2 text-[11px] text-hot">
@@ -8486,7 +8572,7 @@ onBeforeUnmount(() => {
           </button>
         </template>
         <button
-          class="rounded-md bg-card px-2 py-1 text-[11px] text-ink-3 hover:bg-hot/20 hover:text-hot disabled:opacity-40"
+          class="rounded-md px-2 py-1 text-[11px] text-hot/80 hover:bg-hot/20 hover:text-hot disabled:opacity-40"
           :disabled="busy === p.id || !!progress"
           @click="removePlugin(p.id)"
         >
@@ -8517,9 +8603,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="mt-2 text-[11px] text-ink-3">
-        后端插件关掉后，可改用上方「后端地址」连远端服务。
-        弹幕插件关掉时会自动降级为官方源（爱奇艺直连），播放不受影响。
-        插件源可改成自建镜像地址。
+        关闭后端插件可改连远端；弹幕关闭会自动降级官方源。
       </p>
     
       </template>
@@ -8531,6 +8615,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">本机执行</h2>
         <span class="set-hint">TV 本机网关 · 不依赖后端</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/tv')"
+        >
+          看《本机执行》说明
+        </button>
         <span class="set-actions flex items-center text-[11px] text-ink-3">{{ localSites }} 个本机站点</span>
       </div>
       <!-- 未启用：只露一个动作，配置项收进折叠（避免和「搜索与源」的地址框混淆） -->
@@ -8647,6 +8738,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">运行时</h2>
         <span class="set-hint">{{ runtimeHint }}</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/ecosystem/runtime-module')"
+        >
+          看《运行时模块》说明
+        </button>
         <span
           v-if="tvMode && tvModule"
           class="set-actions flex items-center text-[11px] text-ink-3"
@@ -8876,6 +8974,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">搜索与源</h2>
         <span class="set-hint">站点源 · 站点管理 · 搜索怎么跑</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/source-pack')"
+        >
+          看《源包》说明
+        </button>
       </div>
 
       <!-- ── 源配置 ── -->
@@ -8943,19 +9048,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
-        <span>GitHub 地址会自动尝试「网络与加速 → GitHub 加速」里的代理；其它站点直连。</span>
-        <!--
-          2026-12-07 统一入口：不再单列「多仓探测」链接。
-          单仓/多仓都由「读取」自动识别；多仓会先列仓、再自动探测各仓可用站数。
-        -->
-        <span>多仓索引也直接点「读取」：自动列出仓并探测各仓能用几站，再挑一个仓切换。</span>
-        <button
-          type="button"
-          class="text-accent transition hover:underline"
-          @click="openHelp('source-pack')"
-        >
-          看《源包》说明
-        </button>
+        <span>GitHub 地址自动走加速；多仓索引直接「读取」，会列仓并探测。</span>
       </div>
 
       <!--
@@ -8966,7 +9059,7 @@ onBeforeUnmount(() => {
       -->
       <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">源更新</span>
-        <span>只对比或清缓存，不重新导入；确认要更新再用上面的「读取」</span>
+        <span>只对比差异或清缓存，不改配置</span>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <button
@@ -9569,7 +9662,7 @@ onBeforeUnmount(() => {
       <!-- ── 站点明细与源健康 ── -->
       <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">站点明细与源健康</span>
-        <span>搜不到 / 一直空时先看这里：停掉坏源，或用右侧「出站体检」查端口</span>
+        <span>搜不到先停坏源；端口问题看出站体检</span>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <!--
@@ -9596,13 +9689,12 @@ onBeforeUnmount(() => {
           出站体检
         </button>
         <span class="text-[11px] text-ink-3">
-          逐个看/停用源、批量处理失效源。<span class="text-ink-2">只能停用，不能删除</span>；
-          要彻底去掉某个站，请在源配置里删掉后重新导入（选「切换」）
+          停用失效源；删除需回源配置重新导入
         </span>
       </div>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="rounded-md border border-hot/40 px-3 py-1.5 text-xs text-hot transition hover:bg-hot/10"
           @click="resetSourceHealth"
         >
           重置源健康
@@ -9619,8 +9711,7 @@ onBeforeUnmount(() => {
         {{ sourceHealthMsg }}
       </p>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        清掉跳过/降档标记，下次搜索全部源重新参与（更慢但更全）。
-        「清空搜索缓存」在下面的「结果缓存」分组。
+        清掉跳过/降档标记，下次全量重搜。
       </p>
 
       <!-- 运行时：drpy / pyrt 地址；广告过滤是可选的后端策略 -->
@@ -9790,7 +9881,7 @@ onBeforeUnmount(() => {
       </p>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="rounded-md border border-hot/40 px-3 py-1.5 text-xs text-hot transition hover:bg-hot/10"
           @click="clearSearchCacheNow"
         >
           清空搜索缓存
@@ -9815,6 +9906,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">直播源</h2>
         <span class="set-hint">IPTV 播放列表 · 与站点配置互不影响</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/vod-live')"
+        >
+          看《直播》说明
+        </button>
       </div>
       <p class="text-[11px] leading-relaxed text-ink-3">
         直播只靠这里的播放列表。添加时会先拉一遍，解析不出频道就不保存。
@@ -10012,6 +10110,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">播放</h2>
         <span class="set-hint">画面适配 · 连播 · 片头片尾</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/playback')"
+        >
+          看《播放》说明
+        </button>
       </div>
 
       <!-- ── 网盘登录 ──
@@ -10173,6 +10278,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">弹幕</h2>
         <span class="set-hint">显示效果本地生效 · 源地址由后端使用</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/playback#弹幕从哪来')"
+        >
+          看《弹幕》说明
+        </button>
       </div>
 
       <div class="set-sub">
@@ -10383,6 +10495,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">外观</h2>
         <span class="set-hint">主题配色 · 列表密度 · 背景图</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/quick-start#设置速查')"
+        >
+          看《外观》说明
+        </button>
       </div>
 
       <div class="set-grid">
@@ -10461,6 +10580,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">桌面端行为</h2>
         <span class="set-hint">Windows 桌面版 · 托盘与退出</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/pc')"
+        >
+          看《桌面端》说明
+        </button>
       </div>
       <div class="set-grid set-grid-narrow">
         <TileSelect
@@ -10500,6 +10626,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">存储</h2>
         <span class="set-hint">离线缓存 · 观看记录</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/library#清理')"
+        >
+          看《存储》说明
+        </button>
         <div class="set-actions flex items-center gap-2 text-[11px] text-ink-3">
           <span>共 {{ fmtBytes(cacheBytes) }}</span>
           <button
@@ -10512,11 +10645,8 @@ onBeforeUnmount(() => {
       </div>
       <div class="set-sub">
         <span class="font-medium text-ink-2">离线缓存</span>
-        <span>断网也能看完一集；分片落在后端数据目录</span>
+        <span>断网也能看：分片与清单都在后端数据目录</span>
       </div>
-      <p class="text-[11px] leading-relaxed text-ink-3">
-        断网也能看完一集：分片与清单都在后端数据目录，地址改成同目录相对路径。
-      </p>
 
 
       <!-- 配额与淘汰：后端早支持（policy.json 的 cacheQuotaGb / cacheEvictMode），
@@ -10558,8 +10688,7 @@ onBeforeUnmount(() => {
           <span v-if="cacheCfgMsg" class="text-[11px] text-ok">{{ cacheCfgMsg }}</span>
         </div>
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-          配额填 <code class="rounded bg-card px-1">0</code> 表示不限制；超限时删最久没播放的，
-          正在看的不会被删。
+          配额 <code class="rounded bg-card px-1">0</code> = 不限制；超限按最久未播放淘汰。
           <template v-if="cacheDir"><br />实际目录：<code class="text-ink-2 break-all">{{ cacheDir }}</code></template>
         </p>
       </div>
@@ -10629,7 +10758,7 @@ onBeforeUnmount(() => {
               清过期
             </button>
             <button
-              class="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-hot"
+              class="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-hot/80 transition hover:bg-hot/15 hover:text-hot"
               @click="clearDanmakuCache(true)"
             >
               全清
@@ -10691,9 +10820,7 @@ onBeforeUnmount(() => {
         <span v-if="dmQuotaMsg" class="text-[11px] text-ok">{{ dmQuotaMsg }}</span>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        弹幕配额填 <code class="rounded bg-card px-1">0</code> 表示不限制。
-        超出后按「最久没看过」淘汰——每次命中缓存都会刷新访问时间，
-        <b>正在播放的那一集永远不会被删</b>。
+        弹幕配额 <code class="rounded bg-card px-1">0</code> = 不限制；超限按最久未播放淘汰。
       </p>
 
       <!-- ── 本机缓存 ──
@@ -10704,7 +10831,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="rounded-md border border-hot/40 px-3 py-1.5 text-xs text-hot transition hover:bg-hot/10"
           @click="clearLocalCache"
         >
           清空本地缓存
@@ -10746,6 +10873,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">WebDAV</h2>
         <span class="set-hint">多端同步观看记录与设置快照</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/backup')"
+        >
+          看《同步》说明
+        </button>
         <label class="set-actions flex items-center gap-2 text-[11px] text-ink-3">
           <span>启用</span>
           <ToggleSwitch
@@ -11028,6 +11162,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">AI</h2>
         <span class="set-hint">用一句话解释播放失败的原因</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/ai#配模型')"
+        >
+          看《AI》说明
+        </button>
       </div>
 
       <div class="set-sub">
@@ -11138,6 +11279,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">网络与加速</h2>
         <span class="set-hint">DNS 解析 · GitHub 加速</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/faq#网络与端口')"
+        >
+          看《网络》说明
+        </button>
       </div>
 
       <!-- ── 代理（后端出站）── -->
@@ -11164,7 +11312,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        支持 HTTP 与 SOCKS5（可带 user:pass@）。局域网/本机地址永远直连；代理启用时安全 DNS 自动让位。
+        支持 HTTP/SOCKS5；局域网与本机始终直连。
         <span v-if="proxyMasked.includes('***')">已保存密码；修改地址时请重新填写完整 URL（含密码）。</span>
       </p>
       <p v-if="dockerMode && proxyUrl.trim() && !proxyEnvOn" class="mt-1 text-[11px] leading-relaxed text-hot">
@@ -11183,7 +11331,7 @@ onBeforeUnmount(() => {
         />
         原生播放器（TV / iOS）也走代理
         <span class="opacity-70">
-          网页播放器本来就走后端中转；原生默认跟随这里——勾上后流量经后端（占带宽，但源站看到的是后端 IP）
+          原生播放器也经后端中转（占带宽，源站看到后端 IP）。
         </span>
       </label>
 
@@ -11236,6 +11384,13 @@ onBeforeUnmount(() => {
         <span class="set-hint">
           {{ tvModule ? '壳 / 运行时模块' : tvMode ? '壳' : desktop ? '壳 / 本机插件' : '壳 / fnOS 应用' }} · 源与备用源
         </span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/upgrade')"
+        >
+          看《更新》说明
+        </button>
       </div>
 
       <!-- 更新中心：壳 / 模块 / 插件 / fpk 的统一检查入口
@@ -11415,7 +11570,14 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('maint')">
       <div class="set-head">
         <h2 class="set-title">维护</h2>
-        <span class="set-hint">备份 · 日志 · 重置 · 调试</span>
+        <span class="set-hint">备份 · 日志 · 重置</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/faq')"
+        >
+          看《维护》说明
+        </button>
       </div>
 
       <!-- ── 远程调试（TV / PC）：原独立分区，归到维护 ── -->
@@ -11554,9 +11716,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        源「返回空 / 直播黑屏」但源站本身没坏时，常见原因是部署机（飞牛）防火墙拦了出站。
-        检测会读配置里的站点 api、ext 指向的域名池、直播源与 jar 内明文地址；
-        ext/池子解析可能需要几秒。只探这些目标，不访问其它地址。
+        源站没坏但播不了，先查部署机防火墙是否拦了出站。
       </p>
       <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
         <button
@@ -11715,6 +11875,13 @@ onBeforeUnmount(() => {
           <div class="set-head">
             <h2 class="set-title">关于</h2>
             <span class="set-hint">版本 · 教程指南 · 版本历史 · 项目主页</span>
+            <button
+              type="button"
+              class="shrink-0 text-[11px] text-accent transition hover:underline"
+              @click="openGuideDoc('https://upchr.github.io/meow/reference/downloads')"
+            >
+              看《版本》说明
+            </button>
           </div>
           <div class="flex flex-wrap items-center gap-2.5 text-xs">
             <span class="text-ink-3">当前版本</span>

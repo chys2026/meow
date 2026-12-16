@@ -36,7 +36,7 @@ const colClass: Record<number, string> = {
         有 hint 时改成两行；没有时保持单行，避免高度不齐。
       -->
       <span class="flex min-w-0 flex-col text-left">
-        <span class="truncate text-[15px] text-ink">{{ it.label }}</span>
+        <span class="truncate text-[15px]" :class="it.danger ? 'text-hot' : 'text-ink'">{{ it.label }}</span>
         <span v-if="it.hint" class="mt-0.5 truncate text-[11px] leading-tight text-ink-3">
           {{ it.hint }}
         </span>
@@ -45,7 +45,7 @@ const colClass: Record<number, string> = {
         <span v-if="it.value" class="text-[13px] text-ink-2">{{ it.value }}</span>
         <svg
           v-if="it.arrow !== false"
-          class="h-3.5 w-3.5 text-ink-3 transition group-hover:translate-x-0.5 group-hover:text-accent"
+          class="h-3.5 w-3.5 transition group-hover:translate-x-0.5" :class="it.danger ? 'text-hot/70' : 'text-ink-3 group-hover:text-accent'"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"

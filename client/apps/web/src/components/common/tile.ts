@@ -19,5 +19,7 @@ export interface TileAction {
   arrow?: boolean
   hint?: string
   disabled?: boolean
+  /** 危险操作（恢复默认/清空/卸载）：标题与箭头用 hot 色 */
+  danger?: boolean
   onClick?: () => void
 }

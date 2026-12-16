@@ -187,12 +187,10 @@ onMounted(() => {
       </label>
     </div>
     <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
-      只对公开地址生效（raw / release 资产 / 公开 API）。私有仓的 token 请求仍走直连，
-      不经过任何代理。列表顺序就是尝试顺序。
+      只对公开地址生效；列表顺序即尝试顺序。
     </p>
     <p class="mt-0.5 text-[11px] leading-relaxed text-ink-3">
-      「测连通」只验证 raw 小文件可达性与延迟，<span class="text-ink-2">不代表大文件下载速度</span>；
-      下载连续 8 秒低于 32KB/s 会自动换下一条线路。
+      「测连通」只验证小文件可达性；持续低速会自动换线。
     </p>
 
     <div v-if="props.showToken" class="mt-2 flex items-center gap-2">
@@ -209,7 +207,7 @@ onMounted(() => {
       />
     </div>
     <p v-if="props.showToken" class="mt-1 text-[11px] text-ink-3">
-      应用更新 / 插件源 / 运行时模块 / fpk 私有镜像共用这一份令牌，只发给 GitHub 域名。
+      更新 / 插件源 / 运行时 / 飞牛私有镜像共用，只发给 GitHub 域名。
     </p>
 
     <div class="mt-2 flex flex-wrap items-center gap-3 text-[11px]">
