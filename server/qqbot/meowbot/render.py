@@ -32,12 +32,20 @@ CONTENT_W = CARD_W - CARD_PAD_X * 2
 BODY, LH = 31, 52
 REF, LH_REF = 23, 38
 CODE, LH_CODE = 23, 34
-MAX_H = 2400
+MAX_H = 2800
 FOOTER_H = 68
+PARA_GAP = 20
+STEP_GAP = 12
+HEAD_GAP = 8
+URL_LH = 34
 
 ACCENT = (0, 168, 150)
 ACCENT_SOFT = (3, 218, 197)
 INK = (76, 88, 110)
+HEAD_INK = (44, 55, 74)
+LINK_INK = (0, 124, 114)
+LINK_BG = (237, 250, 248)
+LINK_LINE = (191, 234, 228)
 NUM = (129, 150, 205)
 MUTED = (138, 147, 165)
 CHIP_BG = (238, 241, 251)
@@ -178,6 +186,55 @@ def _tokens(run: Run):
     return out
 
 
+def _break_token(tok: str, max_w: float, font) -> list[str]:
+    """把超宽 token 拆行：URL 优先在 / ? & - _ = 之后断，避免把 html 拆成两半。"""
+    if len(tok) <= 1:
+        return [tok]
+    units: list[str] = []
+    if "://" in tok or "/" in tok:
+        curr = ""
+        for ch in tok:
+            curr += ch
+            if ch in "/?&-_=":
+                units.append(curr)
+                curr = ""
+        if curr:
+            units.append(curr)
+    else:
+        units = list(tok)
+    out: list[str] = []
+    buf = ""
+    for unit in units:
+        if buf and font.getlength(buf + unit) > max_w:
+            out.append(buf)
+            buf = unit
+        elif not buf and len(unit) > 1 and font.getlength(unit) > max_w:
+            # 单个路径段仍然太长：退回逐字符切
+            piece = ""
+            for ch in unit:
+                if piece and font.getlength(piece + ch) > max_w:
+                    out.append(piece)
+                    piece = ch
+                else:
+                    piece += ch
+            buf = piece
+        else:
+            buf += unit
+    if buf:
+        out.append(buf)
+    return out or [tok]
+
+
+def _wrap_url_lines(url: str, max_w: float, fonts: dict) -> tuple[object, list[str]]:
+    """给单独一行的 URL 选尽量大的字号，尽量保持完整一行可读。"""
+    for size in (24, 23, 22, 21, 20, 19):
+        font = fonts[size]
+        if font.getlength(url) <= max_w:
+            return font, [url]
+    font = fonts[19]
+    return font, _break_token(url, max_w, font)
+
+
 def _wrap(runs, max_w):
     lines, cur, cur_w = [], [], 0.0
     for run in runs:
@@ -187,15 +244,14 @@ def _wrap(runs, max_w):
                 if cur:
                     lines.append((cur, cur_w))
                     cur, cur_w = [], 0.0
-                buf = ""
-                for ch in tok:
-                    if buf and run.font.getlength(buf + ch) > max_w:
-                        lines.append(([(run, buf)], run.font.getlength(buf)))
-                        buf = ch
-                    else:
-                        buf += ch
-                if buf:
-                    cur, cur_w = [(run, buf)], run.font.getlength(buf)
+                pieces = _break_token(tok, max_w, run.font)
+                if len(pieces) == 1:
+                    lines.append(([(run, pieces[0])], run.font.getlength(pieces[0])))
+                else:
+                    for piece in pieces[:-1]:
+                        lines.append(([(run, piece)], run.font.getlength(piece)))
+                    cur = [(run, pieces[-1])]
+                    cur_w = run.font.getlength(pieces[-1])
                 continue
             if cur and cur_w + tw > max_w:
                 if tok in NO_LINE_START:
@@ -230,6 +286,10 @@ def _wrap(runs, max_w):
     return lines
 
 
+URL_ONLY_RE = re.compile(r"^https?://\S+$")
+TRAIL_URL_RE = re.compile(r"^(.{2,}?[：:])\s*(https?://\S+)$")
+
+
 def parse(raw: str) -> list[Item]:
     lines = raw.replace("\r", "").split("\n")
     items: list[Item] = []
@@ -248,6 +308,9 @@ def parse(raw: str) -> list[Item]:
         if not t:
             flush_code()
             step = None
+            # 保留空行形成的段落呼吸感；开头、结尾和参考区不额外插空
+            if refs is None and items and items[-1].kind != "gap":
+                items.append(Item("gap"))
             continue
         if refs is not None:
             refs.lines.append(t)
@@ -264,6 +327,17 @@ def parse(raw: str) -> list[Item]:
             step = Item("step", text=m.group(2), number=m.group(1))
             items.append(step)
             continue
+        if URL_ONLY_RE.match(t):
+            flush_code()
+            step = None
+            items.append(Item("url", text=t))
+            continue
+        m = TRAIL_URL_RE.match(t)
+        if m and step is None:
+            flush_code()
+            items.append(Item("heading", text=m.group(1)))
+            items.append(Item("url", text=m.group(2)))
+            continue
         if CMD_RE.match(t) or "&&" in t:
             code_buf.append(t)
             step = None
@@ -273,17 +347,43 @@ def parse(raw: str) -> list[Item]:
             step.text += " " + t
         else:
             step = None
-            items.append(Item("p", text=t))
+            kind = "heading" if (t.endswith(("：", ":")) and len(t) <= 40) else "p"
+            items.append(Item(kind, text=t))
     flush_code()
+    # 去掉尾部空行产生的 gap
+    while items and items[-1].kind == "gap":
+        items.pop()
     return items
 
 
-def _build(items, fonts) -> list[Block]:
-    reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font = fonts
+def _build(items, fonts, url_fonts) -> list[Block]:
+    reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font = fonts
     blocks: list[Block] = []
     prev_kind = ""
-    for item in items:
-        if item.kind == "p":
+    for idx, item in enumerate(items):
+        next_kind = items[idx + 1].kind if idx + 1 < len(items) else ""
+        if item.kind == "gap":
+            if blocks and blocks[-1].kind != "gap":
+                blocks.append(Block("gap", height=PARA_GAP))
+        elif item.kind == "heading":
+            if blocks and blocks[-1].kind not in ("gap", "sep"):
+                blocks.append(Block("gap", height=HEAD_GAP))
+            for line, _ in _wrap(
+                _runs(item.text, heading_font, mono, chip_font, chip_cjk), CONTENT_W
+            ):
+                blocks.append(Block("heading", [line], height=56))
+        elif item.kind == "url":
+            url_font, url_lines = _wrap_url_lines(item.text, CONTENT_W - 28, url_fonts)
+            blocks.append(
+                Block(
+                    "url",
+                    [[(Run(ln, url_font, LINK_INK), ln)] for ln in url_lines],
+                    height=len(url_lines) * URL_LH + 22,
+                )
+            )
+            if next_kind not in ("url", "gap", ""):
+                blocks.append(Block("gap", height=12))
+        elif item.kind == "p":
             for line, _ in _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W):
                 blocks.append(Block("p", [line], height=LH))
         elif item.kind == "step":
@@ -291,7 +391,14 @@ def _build(items, fonts) -> list[Block]:
                 _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W - 44)
             ):
                 blocks.append(Block("step", [line], item.number if i == 0 else "", LH))
-            blocks.append(Block("gap", height=8))
+            if next_kind == "step":
+                gap = STEP_GAP
+            elif next_kind in ("gap", ""):
+                gap = 0
+            else:
+                gap = PARA_GAP
+            if gap:
+                blocks.append(Block("gap", height=gap))
         elif item.kind == "code":
             indent = 44 if prev_kind == "step" else 0
             inner = CONTENT_W - indent - 40
@@ -301,8 +408,11 @@ def _build(items, fonts) -> list[Block]:
             blocks.append(
                 Block("code", [l for l, _ in wrapped], height=len(wrapped) * LH_CODE + 36, indent=indent)
             )
-            blocks.append(Block("gap", height=10))
+            if next_kind not in ("code", "gap", ""):
+                blocks.append(Block("gap", height=10))
         elif item.kind == "refs":
+            if blocks and blocks[-1].kind != "gap":
+                blocks.append(Block("gap", height=6))
             blocks.append(Block("sep", height=27))
             blocks.append(Block("refhead", height=LH_REF))
             for raw in item.lines:
@@ -373,10 +483,16 @@ def render_png(
 
     reg = _f(reg_path, BODY)
     mono = _f(mono_path, BODY)
+    heading_font = _f(reg_path, 33)
     chip_font, chip_cjk = _f(mono_path, 26), _f(reg_path, 27)
     ref_reg, ref_mono = _f(reg_path, REF), _f(mono_path, REF)
     code_font = _f(mono_path, CODE)
-    blocks = _build(parse(body), (reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font))
+    url_fonts = {size: _f(mono_path, size) for size in (24, 23, 22, 21, 20, 19)}
+    blocks = _build(
+        parse(body),
+        (reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font),
+        url_fonts,
+    )
 
     header_h = 46
     title_h = 64 if title else 0
@@ -455,10 +571,36 @@ def render_png(
                 ty += LH_CODE
             y += block.height
             continue
+        if block.kind == "heading":
+            line = block.lines[0]
+            tx = x0
+            base_y = y + 32
+            for run, tok in line:
+                tw = run.font.getlength(tok)
+                draw.text((tx, base_y), tok, font=run.font, fill=HEAD_INK, anchor="ls")
+                draw.text((tx + 1, base_y), tok, font=run.font, fill=HEAD_INK, anchor="ls")
+                tx += tw + (12 if run.chip else 0)
+            y += block.height
+            continue
+        if block.kind == "url":
+            draw.rounded_rectangle(
+                [x0, y, x0 + CONTENT_W, y + block.height],
+                radius=12, fill=LINK_BG, outline=LINK_LINE, width=1,
+            )
+            ty = y + 36
+            for line in block.lines:
+                tx = x0 + 14
+                for run, tok in line:
+                    draw.text((tx, ty), tok, font=run.font, fill=run.color, anchor="ls")
+                    tx += run.font.getlength(tok)
+                ty += URL_LH
+            y += block.height
+            continue
 
         line = block.lines[0]
         if block.kind == "step" and block.number:
-            draw.text((x0, y), f"{block.number}.", font=reg, fill=NUM)
+            draw.text((x0, y + int(BODY * 0.95)), f"{block.number}.", font=reg, fill=NUM, anchor="ls")
+            draw.text((x0 + 1, y + int(BODY * 0.95)), f"{block.number}.", font=reg, fill=NUM, anchor="ls")
         tx = x0 + (44 if block.kind == "step" else 0)
         base_y = y + int(BODY * 0.95)
         for run, tok in line:

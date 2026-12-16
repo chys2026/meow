@@ -43,7 +43,8 @@ class ParseTest(unittest.TestCase):
         )
         items = render.parse(text)
         kinds = [i.kind for i in items]
-        self.assertEqual(kinds[:3], ["p", "code", "p"])
+        # 冒号结尾的引导句按小标题渲染（加粗 + 段间距）
+        self.assertEqual(kinds[:3], ["heading", "code", "heading"])
         self.assertIn("step", kinds)
         self.assertIn("refs", kinds)
         # 空行后的“另一段”不能并进上一条步骤
@@ -54,7 +55,22 @@ class ParseTest(unittest.TestCase):
 
     def test_blank_line_breaks_step(self):
         items = render.parse("1. 第一步\n\n新段落\n")
-        self.assertEqual([i.kind for i in items], ["step", "p"])
+        self.assertEqual([i.kind for i in items], ["step", "gap", "p"])
+
+    def test_url_split_and_spacing_blocks(self):
+        items = render.parse("各端安装步骤：\nhttps://a.test/guide/install.html\n\n下载页：\nhttps://a.test/dl")
+        self.assertEqual([i.kind for i in items], ["heading", "url", "gap", "heading", "url"])
+
+    def test_break_token_prefers_url_boundaries(self):
+        font = render.ImageFont.truetype(FONT, 24) if FONT else None
+        if font is None:
+            self.skipTest("无字体")
+        pieces = render._break_token(
+            "https://raw.githubusercontent.com/upchr/meow-sources-hub/main/docs/vod-raw",
+            420, font,
+        )
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(len(p) > 1 for p in pieces))
 
 
 @unittest.skipUnless(FONT and MONO, "本机没有可用的中文字体")

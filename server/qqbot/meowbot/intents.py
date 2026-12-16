@@ -122,7 +122,7 @@ INTENTS: tuple[Intent, ...] = (
         pattern=_p(r"(飞牛|fnos).{0,12}(怎么装|怎么安装|如何安装|安装|部署)", guard=True),
         answer=(
             "飞牛 fnOS 在应用中心手动安装 fpk（x86 / arm 按 NAS 架构选），也可用 FnDepot：\n"
-            "步骤见：{doc:guide/fnos.md}\n"
+            "步骤见：{doc:guide/fnos.md}\n\n"
             "下载页：{doc:reference/downloads.md}"
         ),
         docs=("guide/fnos.md", "reference/downloads.md"),
@@ -138,8 +138,8 @@ INTENTS: tuple[Intent, ...] = (
             "2. 飞牛 fnOS：应用中心装套件\n"
             "3. 只有 Windows：装 Windows 桌面端；只有 Mac：装 macOS 桌面端\n"
             "4. 安卓手机 / 电视 / 投影：装 TV 客户端；iPhone / iPad：装 iOS 客户端\n\n"
-            "各端安装步骤：{doc:guide/quick-start.md}\n"
-            "下载页：{doc:reference/downloads.md}\n"
+            "各端安装步骤：{doc:guide/quick-start.md}\n\n"
+            "下载页：{doc:reference/downloads.md}\n\n"
             "装好后在「设置 → 搜索与源」导入源包：{doc:guide/source-pack.md}"
         ),
         docs=("guide/quick-start.md", "reference/downloads.md"),
@@ -153,8 +153,8 @@ INTENTS: tuple[Intent, ...] = (
         answer=(
             "所有端入口相同：设置 →「搜索与源」→ 填配置地址 → 点「读取」→ "
             "选切换/并入 → 点「确认导入」。\n"
-            "现成聚合源（多仓索引）：https://upchr.github.io/meow-sources-hub/vod\n"
-            "打开后挑一个仓点「切到这个仓」再导入，同一时刻只有一个仓生效；"
+            "现成聚合源（多仓索引）：https://upchr.github.io/meow-sources-hub/vod\n\n"
+            "打开后挑一个仓点「切到这个仓」再导入，同一时刻只有一个仓生效；\n"
             "Pages 打不开用 raw：https://raw.githubusercontent.com/upchr/meow-sources-hub/main/docs/vod-raw\n\n"
             "完整步骤和导入后自检：{doc:guide/source-pack.md}"
         ),
