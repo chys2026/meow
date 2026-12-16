@@ -164,6 +164,7 @@ class MetricsStore:
                 ("judge_ok", "ALTER TABLE evals ADD COLUMN judge_ok INTEGER"),
                 ("judge_issue", "ALTER TABLE evals ADD COLUMN judge_issue TEXT NOT NULL DEFAULT ''"),
                 ("judge_reason", "ALTER TABLE evals ADD COLUMN judge_reason TEXT NOT NULL DEFAULT ''"),
+                ("multimodal", "ALTER TABLE evals ADD COLUMN multimodal INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col not in eval_cols:
                     self._db.execute(ddl)
@@ -175,6 +176,10 @@ class MetricsStore:
             if "evidence" not in draft_cols:
                 self._db.execute(
                     "ALTER TABLE faq_drafts ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "group_openid" not in draft_cols:
+                self._db.execute(
+                    "ALTER TABLE faq_drafts ADD COLUMN group_openid TEXT NOT NULL DEFAULT ''"
                 )
         except sqlite3.Error as exc:
             log.debug("analytics migrate 失败：%s", exc)
@@ -199,8 +204,8 @@ class MetricsStore:
                 self._db.execute(
                     "INSERT INTO evals(ts,group_openid,user_openid,question,status,degraded,passed,"
                     "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
-                    "reply_text,faq_guard,judge_status)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "reply_text,faq_guard,judge_status,multimodal)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         time.time(), group or "", user or "", (question or "")[:500],
                         str(meta.get("status") or ""),
@@ -216,6 +221,7 @@ class MetricsStore:
                         (answer or "")[:4000],
                         str(meta.get("faq_guard") or "")[:20],
                         "pending",
+                        1 if (meta.get("multimodal") or meta.get("images")) else 0,
                     ),
                 )
                 self._db.commit()
@@ -235,6 +241,7 @@ class MetricsStore:
             "faq_guard": r[16] or "", "judge_status": r[17] or "",
             "judge_ok": None if r[18] is None else bool(r[18]),
             "judge_issue": r[19] or "", "judge_reason": r[20] or "",
+            "multimodal": bool(r[21]) if len(r) > 21 else False,
         }
 
     def recent_evals(
@@ -244,7 +251,7 @@ class MetricsStore:
         sql = (
             "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,citation_ok,"
             "citation_state,issues,total_ms,reply_len,reply_id,source,reply_text,faq_guard,"
-            "judge_status,judge_ok,judge_issue,judge_reason FROM evals"
+            "judge_status,judge_ok,judge_issue,judge_reason,multimodal FROM evals"
         )
         clauses, args = [], []
         if failed_only:
@@ -272,7 +279,7 @@ class MetricsStore:
                 r = self._db.execute(
                     "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,"
                     "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
-                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason"
+                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason,multimodal"
                     " FROM evals WHERE id=?",
                     (int(eval_id),),
                 ).fetchone()
@@ -287,9 +294,11 @@ class MetricsStore:
                 rows = self._db.execute(
                     "SELECT id,ts,group_openid,user_openid,question,status,degraded,passed,"
                     "citation_ok,citation_state,issues,total_ms,reply_len,reply_id,source,"
-                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason"
+                    "reply_text,faq_guard,judge_status,judge_ok,judge_issue,judge_reason,multimodal"
                     " FROM evals WHERE judge_status='pending' AND status NOT IN ('empty','blocked')"
-                    " AND ts>=? ORDER BY ts ASC LIMIT ?",
+                    " AND ts>=? ORDER BY CASE WHEN faq_guard='fallback' THEN 4"
+                    " WHEN multimodal=1 THEN 3 WHEN degraded=1 THEN 2"
+                    " WHEN reply_len<80 THEN 1 ELSE 0 END DESC, ts ASC LIMIT ?",
                     (time.time() - 86400, max(1, min(50, limit))),
                 ).fetchall()
         except sqlite3.Error:
@@ -404,7 +413,7 @@ class MetricsStore:
     def add_faq_draft(
         self, question: str, answer: str = "", *, source: str = "miss",
         cluster_count: int = 1, note: str = "", samples: list[str] | None = None,
-        evidence: list[dict] | None = None,
+        evidence: list[dict] | None = None, group: str = "",
     ) -> dict | None:
         question = (question or "").strip()[:300]
         if not question:
@@ -440,11 +449,12 @@ class MetricsStore:
                 else:
                     cur = self._db.execute(
                         "INSERT INTO faq_drafts(question,answer,norm,status,source,cluster_count,"
-                        "note,created_ts,updated_ts,samples,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        "note,created_ts,updated_ts,samples,evidence,group_openid)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             question, (answer or "").strip()[:4000], norm,
                             "draft", source[:40], max(1, int(cluster_count)),
-                            note[:300], now, now, samples_json, evidence_json,
+                            note[:300], now, now, samples_json, evidence_json, group or "",
                         ),
                     )
                     draft_id = int(cur.lastrowid or 0)
@@ -461,6 +471,7 @@ class MetricsStore:
             "source": r[4], "cluster_count": int(r[5]), "note": r[6],
             "created_ts": float(r[7]), "updated_ts": float(r[8]),
             "samples": json.loads(r[9] or "[]"), "evidence": json.loads(r[10] or "[]"),
+            "group": (r[11] or "") if len(r) > 11 else "",
         }
 
     def get_faq_draft(self, draft_id: int) -> dict | None:
@@ -468,7 +479,7 @@ class MetricsStore:
             with self._lock:
                 r = self._db.execute(
                     "SELECT id,question,answer,status,source,cluster_count,note,created_ts,"
-                    "updated_ts,samples,evidence FROM faq_drafts WHERE id=?",
+                    "updated_ts,samples,evidence,group_openid FROM faq_drafts WHERE id=?",
                     (int(draft_id),),
                 ).fetchone()
         except sqlite3.Error:
@@ -478,7 +489,7 @@ class MetricsStore:
     def list_faq_drafts(self, status: str = "", limit: int = 100) -> list[dict]:
         sql = (
             "SELECT id,question,answer,status,source,cluster_count,note,created_ts,"
-            "updated_ts,samples,evidence FROM faq_drafts"
+            "updated_ts,samples,evidence,group_openid FROM faq_drafts"
         )
         args: list = []
         if status:
@@ -558,6 +569,7 @@ class MetricsStore:
                         "question": str(row.get("question") or ""),
                         "count": max(1, int(row.get("count") or 1)),
                         "source": "miss",
+                        "group": str(row.get("group") or ""),
                     }
                 )
         except Exception:
@@ -570,6 +582,7 @@ class MetricsStore:
                             "question": str(row.get("question") or ""),
                             "count": max(1, int(row.get("down") or 1)),
                             "source": "feedback",
+                            "group": str(row.get("group") or ""),
                         }
                     )
             except Exception:
@@ -586,6 +599,7 @@ class MetricsStore:
                 cluster_count=cluster["count"],
                 note="自动聚类生成，请补充答案并核对文档后通过",
                 samples=cluster.get("samples") or [],
+                group=str(cluster.get("group") or ""),
             )
             if draft:
                 created.append(draft)
@@ -624,6 +638,8 @@ def cluster_questions(items: list[dict], threshold: float = 0.42) -> list[dict]:
             best["_tokens"] = list(dict.fromkeys(best["_tokens"] + tokens))[:40]
             if source == "feedback":
                 best["source"] = "feedback"
+            if not best.get("group") and item.get("group"):
+                best["group"] = str(item.get("group"))
             if len(question) < len(best["question"]):
                 best["question"] = question  # 取更短的问法当标题
         else:
@@ -633,6 +649,7 @@ def cluster_questions(items: list[dict], threshold: float = 0.42) -> list[dict]:
                     "norm": _norm(question),
                     "count": count,
                     "source": source,
+                    "group": str(item.get("group") or ""),
                     "samples": [question],
                     "_tokens": tokens,
                     "_norm": _norm(question),

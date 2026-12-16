@@ -299,14 +299,26 @@ def _wrap(runs, max_w):
 
 URL_ONLY_RE = re.compile(r"^https?://\S+$")
 TRAIL_URL_RE = re.compile(r"^(.+?)\s*(https?://\S+)$")
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+HEADING_MD_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*$")
+BULLET_RE = re.compile(r"^[-•·]\s+(.+)$")
+MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1")
+
+
+def _clean_inline_md(text: str) -> str:
+    text = MD_BOLD_RE.sub(lambda m: m.group(2), text)
+    text = text.replace("**", "")
+    text = MD_LINK_RE.sub(lambda m: f"{m.group(1)}：{m.group(2)}", text)
+    return text.strip()
 
 
 def parse(raw: str) -> list[Item]:
-    lines = raw.replace("\r", "").split("\n")
+    lines = (raw or "").replace("\r", "").split("\n")
     items: list[Item] = []
     code_buf: list[str] = []
     refs: Item | None = None
     step: Item | None = None
+    in_fence = False
 
     def flush_code():
         nonlocal code_buf
@@ -316,6 +328,15 @@ def parse(raw: str) -> list[Item]:
 
     for raw_line in lines:
         t = raw_line.strip()
+        if t.startswith("```"):
+            flush_code()
+            in_fence = not in_fence
+            step = None
+            continue
+        if in_fence:
+            if t:
+                code_buf.append(raw_line.rstrip()[:500])
+            continue
         if not t:
             flush_code()
             step = None
@@ -324,7 +345,7 @@ def parse(raw: str) -> list[Item]:
                 items.append(Item("gap"))
             continue
         if refs is not None:
-            refs.lines.append(t)
+            refs.lines.append(_clean_inline_md(t))
             continue
         if t.startswith("参考："):
             flush_code()
@@ -332,12 +353,25 @@ def parse(raw: str) -> list[Item]:
             items.append(refs)
             step = None
             continue
-        m = re.match(r"^(\d+)[.、]\s+(.*)$", t)
+        hm = HEADING_MD_RE.match(t)
+        if hm:
+            flush_code()
+            step = None
+            items.append(Item("heading", text=_clean_inline_md(hm.group(1))))
+            continue
+        m = re.match(r"^(\d+)[.、)）]\s+(.*)$", t)
         if m:
             flush_code()
-            step = Item("step", text=m.group(2), number=m.group(1))
+            step = Item("step", text=_clean_inline_md(m.group(2)), number=m.group(1))
             items.append(step)
             continue
+        bm = BULLET_RE.match(t)
+        if bm:
+            flush_code()
+            step = Item("step", text=_clean_inline_md(bm.group(1)), number="•")
+            items.append(step)
+            continue
+        t = _clean_inline_md(t)
         if URL_ONLY_RE.match(t):
             flush_code()
             step = None
@@ -378,6 +412,18 @@ def parse(raw: str) -> list[Item]:
     # 去掉尾部空行产生的 gap
     while items and items[-1].kind == "gap":
         items.pop()
+    # 没有冒号的小标题：短句且后面紧跟步骤/链接/代码块，提升为 heading
+    for i, item in enumerate(items):
+        if item.kind != "p":
+            continue
+        text = item.text.strip()
+        if not (2 <= len(text) <= 18) or re.search(r"[，。；！？]", text):
+            continue
+        j = i + 1
+        while j < len(items) and items[j].kind == "gap":
+            j += 1
+        if j < len(items) and items[j].kind in ("step", "url", "code"):
+            item.kind = "heading"
     return items
 
 
@@ -414,10 +460,11 @@ def _build(items, fonts, url_fonts) -> list[Block]:
             for line, _ in _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W):
                 blocks.append(Block("p", [line], height=LH))
         elif item.kind == "step":
+            indent = 32 if item.number == "•" else 44
             for i, (line, _) in enumerate(
-                _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W - 44)
+                _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W - indent)
             ):
-                blocks.append(Block("step", [line], item.number if i == 0 else "", LH))
+                blocks.append(Block("step", [line], item.number if i == 0 else "", LH, indent=indent))
             if next_kind == "step":
                 gap = STEP_GAP
             elif next_kind in ("gap", ""):
@@ -625,10 +672,12 @@ def render_png(
             continue
 
         line = block.lines[0]
+        step_indent = block.indent or (32 if block.number == "•" else 44)
         if block.kind == "step" and block.number:
-            draw.text((x0, y + int(BODY * 0.95)), f"{block.number}.", font=reg, fill=NUM, anchor="ls")
-            draw.text((x0 + 1, y + int(BODY * 0.95)), f"{block.number}.", font=reg, fill=NUM, anchor="ls")
-        tx = x0 + (44 if block.kind == "step" else 0)
+            num_text = block.number if block.number == "•" else f"{block.number}."
+            draw.text((x0, y + int(BODY * 0.95)), num_text, font=reg, fill=NUM, anchor="ls")
+            draw.text((x0 + 1, y + int(BODY * 0.95)), num_text, font=reg, fill=NUM, anchor="ls")
+        tx = x0 + (step_indent if block.kind == "step" else 0)
         base_y = y + int(BODY * 0.95)
         for run, tok in line:
             tw = run.font.getlength(tok)

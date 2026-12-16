@@ -71,6 +71,32 @@ def _value(settings, key: str, group: str, default: str) -> str:
     return text or default
 
 
+def detect_scene(question: str) -> str:
+    """根据当前消息判断语气场景：排障要冷静清晰，闲聊可轻松，报障急迫要更直接。"""
+    text = str(question or "")
+    urgent = ("急", "崩溃", "全挂了", "都用不了", "彻底", "赶紧", "一直失败", "反复")
+    fault = ("报错", "失败", "打不开", "播不了", "黑屏", "闪退", "超时", "连不上", "导入", "升级")
+    chat = ("哈哈", "谢谢", "晚安", "早安", "在吗", "辛苦了", "牛皮", "666")
+    if any(w in text for w in urgent):
+        return "urgent"
+    if any(w in text for w in fault):
+        return "troubleshoot"
+    if any(w in text for w in chat) and len(text) <= 30:
+        return "casual"
+    return "normal"
+
+
+def scene_hint(question: str) -> str:
+    scene = detect_scene(question)
+    table = {
+        "urgent": "对方现在比较着急/受挫：先安抚一句（不夸张），立刻给最短可执行的第一步，别铺陈。",
+        "troubleshoot": "排障场景：语气冷静、步骤清楚、先确认报错再给动作，少开玩笑。",
+        "casual": "闲聊场景：轻松自然、简短回应，不用强行转成技术支持。",
+        "normal": "常规问答：友好直接，结论先行，按需展开。",
+    }
+    return "【语气场景】" + table.get(scene, table["normal"])
+
+
 def load_persona(settings, group: str, *, relationship: str = "", label: str = "") -> Persona:
     return Persona(
         name=_value(settings, "persona_name", group, DEFAULT_PERSONA["name"]),

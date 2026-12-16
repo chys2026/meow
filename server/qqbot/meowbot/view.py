@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import intents
 from . import llm
 from . import operations
+from . import proactive
 from .analytics import build_dashboard
 from .console import (  # noqa: F401  (对外保留旧名字)
     AUTO_ACTION_LABEL,
@@ -440,6 +441,20 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                 data["user_stats"] = (
                     memory.list_user_stats(group, limit=50) if memory is not None else []
                 )
+                data["memory_candidates"] = (
+                    memory.list_candidates(group, "pending", limit=50)
+                    if memory is not None
+                    else []
+                )
+                faq_health_path = Path(getattr(status.config, "state_dir", ".")) / "faq_health.json"
+                try:
+                    data["faq_health"] = (
+                        json.loads(faq_health_path.read_text(encoding="utf-8"))
+                        if faq_health_path.exists()
+                        else {}
+                    )
+                except Exception:
+                    data["faq_health"] = {}
                 data["faq_drafts"] = (
                     metrics.list_faq_drafts("", limit=80)
                     if metrics is not None
@@ -473,6 +488,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         "stats": memory.stats(group),
                         "shared": memory.list_shared_memories(limit=100),
                         "users": memory.list_user_stats(group, limit=50),
+                        "candidates": memory.list_candidates(group, "pending", limit=50),
                     },
                 )
             elif parsed.path == "/api/faq-drafts":
@@ -1481,6 +1497,32 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                                 is_admin=bool(body.get("is_admin")),
                             )
                         )
+                    elif action == "memory.candidate_approve":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        mem_id = memory.approve_candidate(
+                            int(body.get("id") or 0), str(body.get("group") or "")
+                        )
+                        result.update(
+                            {"ok": mem_id > 0, "memory_id": mem_id,
+                             "message": "已转为群记忆" if mem_id else "候选不存在或已处理"}
+                        )
+                    elif action == "memory.candidate_reject":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        ok = memory.reject_candidate(
+                            int(body.get("id") or 0), str(body.get("group") or "")
+                        )
+                        result.update({"ok": ok, "message": "已忽略候选" if ok else "候选不存在或已处理"})
+                    elif action == "memory.conflicts":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        result["items"] = memory.find_conflicts(
+                            str(body.get("group") or ""), str(body.get("content") or "")
+                        )
                     elif action == "outbox.retry":
                         outbox = getattr(status, "outbox", None)
                         if outbox is None:
@@ -1521,6 +1563,54 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                             )
                         )
                         result["message"] = f"已备份 {result.get('files', 0)} 个文件"
+                    elif action == "analytics.faq_health":
+                        health = operations.check_faq_health(getattr(status, "faq", None))
+                        try:
+                            (Path(status.config.state_dir) / "faq_health.json").write_text(
+                                json.dumps({"ts": time.time(), **health}, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
+                        result.update(health)
+                        lines = [f"FAQ 巡检：共 {health.get('total', 0)} 条，"
+                                 + ("全部正常" if health.get("ok") else f"发现 {len(health.get('issues') or [])} 条待关注")]
+                        for issue in (health.get("issues") or [])[:30]:
+                            lines.append(
+                                f"- {issue['title'][:50]}（{issue['age_days']} 天）："
+                                + "、".join(issue["reasons"])
+                            )
+                        result["text"] = "\n".join(lines)
+                    elif action == "analytics.proactive_check":
+                        events = proactive.detect_events(
+                            status, getattr(status, "settings", None)
+                        )
+                        result["events"] = events
+                        if events:
+                            result["text"] = "主动巡检预览（未发送）：\n\n" + "\n\n".join(
+                                str(e.get("text") or "") for e in events
+                            )
+                        else:
+                            result["text"] = "主动巡检暂无需要提醒的事件。"
+                    elif action == "system.restore_drill":
+                        root = Path(status.config.state_dir)
+                        backup = str(body.get("backup") or "").strip()
+                        if not backup:
+                            raise ValueError("缺少备份目录")
+                        src = Path(backup).resolve()
+                        base = (root / "backups").resolve()
+                        try:
+                            src.relative_to(base)
+                        except ValueError:
+                            raise ValueError("只允许从 state/backups 下的备份恢复演练")
+                        target = root / "restore-drill"
+                        drill = operations.restore_backup(src, target, overwrite=True)
+                        result.update(drill)
+                        result["message"] = (
+                            f"恢复演练：校验/恢复 {drill.get('restored', 0)} 个文件到 {target}"
+                            if drill.get("ok")
+                            else f"恢复演练失败：{drill.get('error') or drill.get('skipped')}"
+                        )
                     elif action == "faqdraft.update":
                         metrics = getattr(status, "metrics", None)
                         if metrics is None:
@@ -1638,6 +1728,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                             source="eval",
                             cluster_count=1,
                             note="从异常回答转入，请补全答案并核对文档",
+                            group=str(ev.get("group") or ""),
                         )
                         result.update(
                             {

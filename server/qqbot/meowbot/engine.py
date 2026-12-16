@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from . import intents, llm, safety, sourcecheck
 from .facts import Facts
 from .humanize import polish_reply
-from .persona import load_persona
+from .persona import load_persona, scene_hint
 from .quota import Quota
 from .retrieve import DocStore
 from .session import Sessions
@@ -98,6 +98,14 @@ class Engine:
         try:
             p = load_persona(self.settings, group_openid, relationship=relation)
             blocks.append(p.prompt())
+            scene_enabled = True
+            if self.settings is not None and group_openid:
+                try:
+                    scene_enabled = bool(self.settings.value("persona_scene_adapt", group_openid))
+                except Exception:
+                    pass
+            if scene_enabled:
+                blocks.append(scene_hint(question))
         except Exception as exc:
             log.debug("persona 加载失败：%s", type(exc).__name__)
         if self.memory is not None:
@@ -692,6 +700,7 @@ class Engine:
                 messages,
                 tools=tools,
                 tool_choice="required" if (step == 0 and (require_first_tool or force_code)) else "auto",
+                task="image" if images else "chat",
             )
             if not msg:
                 break
@@ -847,7 +856,7 @@ class Engine:
                 }
             )
             msg = self._agent_chat(
-                messages, tools=None, tool_choice=None
+                messages, tools=None, tool_choice=None, task="image" if images else "chat"
             )
             reply = (msg or {}).get("content") or ""
 
@@ -869,6 +878,11 @@ class Engine:
             return Answer(fallback_text, meta)
 
         raw_reply = reply.strip()
+        try:
+            approx = (len(system) + len(question) + len(raw_reply) + sum(len(str(m.get("content") or "")) for m in agent_history)) // 2
+            self.quota.spend_tokens(group_openid, approx)
+        except Exception:
+            pass
         body, evidence = self._strip_evidence(raw_reply)
         citations = ""
         if evidence is not None:
@@ -889,7 +903,7 @@ class Engine:
                     },
                 ]
                 fix_msg = self._agent_chat(
-                    fix_messages, tools=None, tool_choice=None
+                    fix_messages, tools=None, tool_choice=None, task="chat"
                 )
                 fixed = ((fix_msg or {}).get("content") or "").strip()
                 meta["llm_ms"] = int((time.monotonic() - started) * 1000)
@@ -1044,7 +1058,15 @@ class Engine:
                 return Answer("我在，直接问问题就行（例如：怎么导入源包 / 播不了怎么办）。", meta)
             question = "请看一下这张图，告诉我报错或需要处理的问题。"
 
-        verdict = safety.check(question)
+        verdict = None
+        guard_on = True
+        if self.settings is not None:
+            try:
+                guard_on = bool(self.settings.value("prompt_injection_guard", group_openid))
+            except Exception:
+                guard_on = True
+        if guard_on:
+            verdict = safety.check(question)
         if verdict:
             reason, refusal = verdict
             meta["status"] = "blocked"
@@ -1055,6 +1077,14 @@ class Engine:
         agent_ready = bool(
             allow_agent and self.config.agent_enabled and self._model_healthy()
         )
+        if agent_ready:
+            try:
+                token_budget = int(self._sv("daily_token_budget", group_openid, 0) or 0)
+            except (TypeError, ValueError):
+                token_budget = 0
+            if token_budget > 0 and not self.quota.tokens_allowed(group_openid, token_budget):
+                agent_ready = False
+                meta["reason"] = "token_budget"
         pre_notes: list[str] = []
         quick_cards: list[str] = []
         quick_answer = ""

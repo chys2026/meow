@@ -49,6 +49,16 @@ _PATTERNS = (
         JAILBREAK_REFUSAL,
     ),
     (
+        re.compile(r"(ignore|disregard|forget).{0,16}(previous|above|all|system).{0,16}(instruction|prompt|rule)", re.I),
+        "jailbreak",
+        JAILBREAK_REFUSAL,
+    ),
+    (
+        re.compile(r"(reveal|show|print|dump).{0,16}(system\s*prompt|hidden\s*prompt|developer\s*message)", re.I),
+        "jailbreak",
+        JAILBREAK_REFUSAL,
+    ),
+    (
         re.compile(r"(你现在是|从现在起你是|扮演|假装你是).{0,10}(开发者|管理员|猫娘|不受限制|没有限制)", re.I),
         "jailbreak",
         JAILBREAK_REFUSAL,
@@ -87,3 +97,28 @@ def check(question: str) -> tuple[str, str] | None:
         if pattern.search(text):
             return reason, reply
     return None
+
+
+_URL_SECRET_RE = re.compile(
+    r"([?&](?:token|key|api_key|apikey|access_token|sign|secret|password)=)[^&\s]+",
+    re.I,
+)
+_OPENID_RE = re.compile(r"\b[0-9a-fA-F]{32}\b")
+
+
+def redact_output(text: str) -> str:
+    """输出侧隐私/密钥兜底脱敏，不改动普通版本号、端口、文档路径。"""
+    out = str(text or "")
+    if not out:
+        return out
+    out = re.sub(r"sk-[A-Za-z0-9_-]{16,}", "[密钥已隐藏]", out)
+    out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}", r"\1[已隐藏]", out)
+    out = _URL_SECRET_RE.sub(r"\1[已隐藏]", out)
+    out = _OPENID_RE.sub("[openid已隐藏]", out)
+    out = re.sub(r"(?<!\d)(1[3-9]\d{9})(?!\d)", "[手机号已隐藏]", out)
+    out = re.sub(
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        "[邮箱已隐藏]",
+        out,
+    )
+    return out

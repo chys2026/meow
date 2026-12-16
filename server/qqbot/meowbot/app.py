@@ -21,7 +21,9 @@ from . import attachments as attach
 from . import render, richmedia, view, watchdog
 from . import brief as brief_mod
 from . import humanize
+from . import safety
 from .alerts import AlertService
+from .proactive import ProactiveService
 from . import operations
 from .analytics import MetricsStore, build_dashboard
 from .audit import AuditLog
@@ -49,7 +51,7 @@ from .payload import msg_idx as payload_msg_idx
 from .payload import normalize_attachments, quoted_from_elements, reference
 from .ratelimit import Limiters
 from .retrieve import DocStore
-from .settings import SettingsStore
+from .settings import SettingsStore, parse_nl_config
 from .text import split_reply
 from .unanswered import MissStore
 
@@ -149,6 +151,29 @@ def _pending_is_new_question(text: str) -> bool:
     if len(t) < 60:
         return False
     return bool(_NEW_QUESTION_RE.search(t))
+
+
+def _looks_like_followup(answer: str) -> bool:
+    """模型没走 ask_user 工具、但自然地在句尾追问关键信息时，也记入待补充。"""
+    text = (answer or "").strip()
+    if not text or len(text) > 240:
+        return False
+    tail = text[-140:]
+    has_platform_q = bool(re.search(r"[?？]\s*$", text)) and bool(
+        re.search(
+            r"(哪个端|哪一端|什么平台|什么设备|什么版本|版本号|什么系统|"
+            r"发我|发一下|贴一下|贴出来|告诉我|把.{0,8}(地址|报错|日志|截图|配置).{0,8}(发|贴|给))",
+            tail,
+        )
+    )
+    has_request = bool(
+        re.search(
+            r"(把.{0,10}(地址|报错|日志|截图|配置).{0,8}(发我|发一下|贴出来|贴一下|给我)|"
+            r"(地址|报错|日志|截图|配置).{0,6}(发我|发一下|贴出来|贴一下))",
+            tail,
+        )
+    )
+    return has_platform_q or has_request
 
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'（）()【】]+")
@@ -257,6 +282,8 @@ class MeowClient(botpy.Client):
         self._brief_task = None
         self._maint_task = None
         self._alert_task = None
+        self._proactive_task = None
+        self._pending_config: dict[tuple[str, str], dict] = {}
         self._outbox_task = None
         self._mention_markdown_ok = True
         self._markdown_image_ok = True
@@ -303,6 +330,10 @@ class MeowClient(botpy.Client):
         if self.settings is not None and not self._alert_task:
             self._alert_task = asyncio.create_task(
                 AlertService(self.config, self.settings, self.status).run(self._send_active)
+            )
+        if self.settings is not None and not self._proactive_task:
+            self._proactive_task = asyncio.create_task(
+                ProactiveService(self.config, self.settings, self.status).run(self._send_active)
             )
         if self.outbox is not None and (
             self._outbox_task is None or self._outbox_task.done()
@@ -417,6 +448,28 @@ class MeowClient(botpy.Client):
                         )
                     except Exception:
                         log.debug("回归题候选写入失败", exc_info=True)
+                    if bool(self.settings.value("memory_candidate_auto")) and self.memory is not None:
+                        try:
+                            cand = await asyncio.to_thread(
+                                operations.generate_memory_candidates,
+                                self.memory, self.metrics, 3,
+                            )
+                            if cand.get("created"):
+                                log.info("记忆候选：新增 %s 条", cand["created"])
+                        except Exception:
+                            log.debug("记忆候选生成失败", exc_info=True)
+                if bool(self.settings.value("faq_health_auto")) and getattr(self.status, "faq", None) is not None:
+                    try:
+                        health = await asyncio.to_thread(
+                            operations.check_faq_health, self.status.faq
+                        )
+                        health_path = self.config.state_dir / "faq_health.json"
+                        health_path.write_text(
+                            json.dumps({"ts": time.time(), **health}, ensure_ascii=False),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        log.debug("FAQ 健康巡检失败", exc_info=True)
                 if any(result.values()):
                     log.info(
                         "定期维护：merged=%s pruned=%s drafts=%s",
@@ -829,6 +882,52 @@ class MeowClient(botpy.Client):
         q = (text or "").strip()
         if not q:
             return ""
+        # 管理员自然语言改配置：先给 diff 预览，回复「确认配置」后才写入并审计。
+        pending_key = (group_id, member_id)
+        pending_map = getattr(self, "_pending_config", None)
+        if pending_map is None:
+            pending_map = {}
+            self._pending_config = pending_map
+        if q in ("确认配置", "确认修改", "确认设置"):
+            pending = pending_map.pop(pending_key, None)
+            if not pending or self.settings is None:
+                return "当前没有待确认的配置修改。"
+            try:
+                old = self.settings.value(pending["key"], pending.get("group"))
+                new = self.settings.set(
+                    pending["key"], pending["value"], pending.get("group"), by=member_id
+                )
+                label = self.settings.specs[pending["key"]].label
+                return (
+                    f"已生效：{'本群' if pending.get('group') else '全局'}「{label}」"
+                    f"{old!r} → {new!r}（{pending.get('display') or ''}）"
+                )
+            except Exception as exc:
+                return f"配置失败：{exc}"
+        if q in ("取消配置", "取消修改", "取消设置"):
+            removed = pending_map.pop(pending_key, None)
+            return "已取消配置修改。" if removed else "当前没有待确认的配置修改。"
+        if (
+            self.settings is not None
+            and bool(self.settings.value("nl_config_enabled", group_id))
+        ):
+            change = parse_nl_config(q)
+            if change:
+                key = str(change["key"])
+                spec = self.settings.specs.get(key)
+                if spec is None:
+                    return ""
+                scope_group = group_id if spec.per_group else None
+                old = self.settings.value(key, scope_group)
+                pending_map[pending_key] = {
+                    **change,
+                    "group": scope_group,
+                }
+                return (
+                    f"准备把{'本群' if scope_group else '全局'}「{spec.label}」"
+                    f"从 {old!r} 改为 {change.get('display') or change.get('value')!r}。\n"
+                    "确认请回复「确认配置」，取消请回复「取消配置」。"
+                )
         m = re.match(r"^记住\s+(.+)$", q, re.S)
         if m and self.memory is not None:
             content = m.group(1).strip()
@@ -928,6 +1027,11 @@ class MeowClient(botpy.Client):
         tried_image = False
         start_seq = max(1, int(start_seq or 1))
         group = message.group_openid
+        try:
+            if self.settings is not None and bool(self._setting("output_redact", group, True)):
+                text = safety.redact_output(text)
+        except Exception:
+            pass
         original_text = text
         outbox_row = 0
         if (
@@ -1411,7 +1515,7 @@ class MeowClient(botpy.Client):
             if member_id and user_question:
                 is_cmd = bool(
                     re.match(
-                        r"^(记住|群记忆|记忆|忘记|FAQ草稿|faq草稿|通过\s*FAQ|评测看板|看板|数据看板|周报|运营周报|发日志|导出日志|日志文件|导出配置|发配置|导出记忆|发记忆|导出\s*faq|发\s*faq|提\s*issue|收录)",
+                        r"^(记住|群记忆|记忆|忘记|FAQ草稿|faq草稿|通过\s*FAQ|评测看板|看板|数据看板|周报|运营周报|发日志|导出日志|日志文件|导出配置|发配置|导出记忆|发记忆|导出\s*faq|发\s*faq|提\s*issue|收录|确认配置|取消配置|关闭|开启|打开|配置|设置)",
                         user_question, re.I,
                     )
                 )
@@ -1656,6 +1760,8 @@ class MeowClient(botpy.Client):
                         str(followup.get("question") or question),
                         str(followup.get("missing") or ""),
                     )
+                elif _looks_like_followup(answer.text):
+                    diagnosis.set(group_id, member_id, "", question, "followup")
                 elif pending:
                     diagnosis.clear(group_id, member_id)
             miss_text = ""

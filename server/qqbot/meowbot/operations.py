@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sqlite3
 import time
@@ -292,6 +293,128 @@ def backup_state(state_dir, keep: int = 5) -> dict:
     for old in backups[max(1, int(keep)):]:
         shutil.rmtree(old, ignore_errors=True)
     return {"path": str(folder), "files": files, "errors": errors}
+
+
+def generate_memory_candidates(memory, metrics, limit: int = 3, group: str = "") -> dict:
+    """从近期已审核 FAQ / 高频问题沉淀候选记忆，交给管理员确认后再生效。"""
+    result = {"created": 0, "candidates": []}
+    if memory is None or metrics is None:
+        return result
+    try:
+        drafts = metrics.list_faq_drafts("approved", limit=50)
+    except Exception:
+        drafts = []
+    for item in drafts:
+        if len(result["candidates"]) >= max(1, int(limit)):
+            break
+        q = " ".join(str(item.get("question") or "").split()).strip()
+        a = " ".join(str(item.get("answer") or "").split()).strip()
+        if len(q) < 4 or len(a) < 8:
+            continue
+        content = f"FAQ：{q} —— {a[:260]}"
+        item_group = str(item.get("group") or "").strip()
+        if not item_group:
+            m = re.search(r"群\s*([0-9A-Fa-f]{16,32})", str(item.get("note") or ""))
+            item_group = m.group(1) if m else str(group or "").strip()
+        if not item_group:
+            continue
+        if memory.find_conflicts(item_group, content):
+            continue
+        cid = memory.propose_candidate(
+            item_group, content, kind="faq",
+            reason=f"来自已审核 FAQ 草稿 #{item.get('id')}（出现 {item.get('cluster_count', 1)} 次）",
+            source="auto_faq",
+        )
+        if cid:
+            result["created"] += 1
+            result["candidates"].append(cid)
+    return result
+
+
+FAQ_BAD_MARKERS = ("TODO", "待补", "待确认", "{doc:", "示例答案")
+
+
+def check_faq_health(faq_obj, max_age_days: int = 365) -> dict:
+    """检查本地 FAQ 沉淀：空答案、占位符、未闭合代码块、过期条目等。"""
+    issues: list[dict] = []
+    if faq_obj is None:
+        return {"ok": True, "total": 0, "issues": []}
+    try:
+        items = faq_obj.list(500)
+    except Exception:
+        items = []
+    now = time.time()
+    for item in items:
+        fid = str(item.get("id") or "")
+        title = str(item.get("title") or fid)
+        try:
+            text = faq_obj.get(fid)
+        except Exception:
+            text = ""
+        body = ""
+        if text:
+            lines = text.splitlines()
+            body = "\n".join(
+                line for line in lines if not line.startswith(("# ", "---", "来源：", "<!--"))
+            ).strip()
+        reasons = []
+        if len(body) < 8:
+            reasons.append("答案为空或过短")
+        if any(marker in text for marker in FAQ_BAD_MARKERS):
+            reasons.append("包含未完成占位符")
+        if text.count("```") % 2 == 1:
+            reasons.append("代码块未闭合")
+        urls = re.findall(r"https?://[^\s)）]+", body)
+        if any("localhost" in u or "127.0.0.1" in u for u in urls):
+            reasons.append("包含本机地址链接")
+        age_days = int((now - float(item.get("ts") or now)) / 86400)
+        if max_age_days and age_days > max_age_days:
+            reasons.append(f"已沉淀 {age_days} 天，建议复核")
+        if reasons:
+            issues.append(
+                {"id": fid, "title": title, "age_days": age_days, "reasons": reasons}
+            )
+    return {"ok": not issues, "total": len(items), "issues": issues}
+
+
+def restore_backup(backup_dir, target_dir, *, overwrite: bool = False) -> dict:
+    """把备份目录里的 sqlite/json 恢复到目标目录（先校验路径，默认不覆盖）。"""
+    src = Path(backup_dir)
+    dst = Path(target_dir)
+    if not src.is_dir():
+        return {"ok": False, "restored": 0, "error": "备份目录不存在"}
+    allowed = (".sqlite3", ".json", ".md")
+    files = [p for p in src.iterdir() if p.is_file() and p.suffix in allowed]
+    if not files:
+        return {"ok": False, "restored": 0, "error": "备份目录里没有可恢复文件"}
+    dst.mkdir(parents=True, exist_ok=True)
+    restored = 0
+    skipped: list[str] = []
+    for item in files:
+        target = dst / item.name
+        if target.exists() and not overwrite:
+            skipped.append(item.name)
+            continue
+        try:
+            if item.suffix == ".sqlite3":
+                source = sqlite3.connect(f"file:{item}?mode=ro", uri=True)
+                out = sqlite3.connect(str(target))
+                try:
+                    source.backup(out)
+                finally:
+                    out.close()
+                    source.close()
+            else:
+                shutil.copy2(item, target)
+            restored += 1
+        except Exception as exc:
+            skipped.append(f"{item.name}:{type(exc).__name__}")
+    return {
+        "ok": restored > 0,
+        "restored": restored,
+        "skipped": skipped,
+        "path": str(dst),
+    }
 
 
 def regression_candidates(metrics=None, limit: int = 20) -> list[str]:

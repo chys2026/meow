@@ -129,6 +129,21 @@ class GroupMemoryStore:
                 created_ts  REAL NOT NULL,
                 updated_ts  REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS memory_candidates (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_openid TEXT NOT NULL,
+                kind         TEXT NOT NULL DEFAULT 'fact',
+                content      TEXT NOT NULL,
+                reason       TEXT NOT NULL DEFAULT '',
+                source       TEXT NOT NULL DEFAULT 'auto',
+                status       TEXT NOT NULL DEFAULT 'pending',
+                created_ts   REAL NOT NULL,
+                updated_ts   REAL NOT NULL,
+                UNIQUE(group_openid, content)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mem_candidate
+                ON memory_candidates(status, updated_ts DESC);
             """
         )
         self._migrate()
@@ -140,6 +155,144 @@ class GroupMemoryStore:
             self._db.execute(
                 "ALTER TABLE memories ADD COLUMN deleted_ts REAL NOT NULL DEFAULT 0"
             )
+
+    def find_conflicts(self, group: str, content: str, limit: int = 5) -> list[dict]:
+        """找出与候选内容主题相近但结论相反的群记忆（粗粒度冲突提示）。"""
+        text = " ".join(str(content or "").split()).strip()
+        if not group or not text:
+            return []
+        neg_words = ("不要", "不能", "禁用", "关闭", "别用", "不支持", "避免", "不用")
+        mine_neg = any(w in text for w in neg_words)
+        tokens = _tokens(text)
+        out = []
+        for item in self.list_memories(group, limit=150):
+            other = str(item.get("content") or "")
+            other_tokens = _tokens(other)
+            if not other_tokens:
+                continue
+            score = _jaccard(tokens, other_tokens)
+            overlap = _overlap(tokens, other_tokens)
+            if score < 0.12 and overlap < 2:
+                continue
+            other_neg = any(w in other for w in neg_words)
+            if mine_neg == other_neg and score < 0.55:
+                continue
+            out.append(
+                {
+                    "id": item["id"],
+                    "content": other,
+                    "similarity": round(score, 2),
+                    "opposite": mine_neg != other_neg,
+                }
+            )
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
+    def propose_candidate(
+        self, group: str, content: str, *, kind: str = "fact",
+        reason: str = "", source: str = "auto",
+    ) -> int:
+        """写入待管理员确认的记忆候选；已有相同记忆/候选则返回 0。"""
+        text = " ".join(str(content or "").split()).strip()[:600]
+        if not group or len(text) < 4:
+            return 0
+        for existing in self.list_memories(group, limit=300):
+            if existing["content"].strip() == text:
+                return 0
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,status FROM memory_candidates WHERE group_openid=? AND content=?",
+                (group, text),
+            ).fetchone()
+            if row:
+                if row[1] == "pending":
+                    return 0
+                self._db.execute(
+                    "UPDATE memory_candidates SET status='pending', reason=?, updated_ts=? WHERE id=?",
+                    (str(reason or "")[:300], now, int(row[0])),
+                )
+                self._db.commit()
+                return int(row[0])
+            cur = self._db.execute(
+                "INSERT INTO memory_candidates(group_openid,kind,content,reason,source,status,"
+                "created_ts,updated_ts) VALUES(?,?,?,?,?,'pending',?,?)",
+                (group, kind[:24], text, str(reason or "")[:300], source[:40], now, now),
+            )
+            self._db.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_candidates(
+        self, group: str = "", status: str = "pending", limit: int = 50
+    ) -> list[dict]:
+        sql = (
+            "SELECT id,group_openid,kind,content,reason,source,status,created_ts,updated_ts"
+            " FROM memory_candidates"
+        )
+        clauses, args = [], []
+        if group:
+            clauses.append("group_openid=?")
+            args.append(group)
+        if status:
+            clauses.append("status=?")
+            args.append(status)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY updated_ts DESC LIMIT ?"
+        args.append(max(1, min(200, int(limit))))
+        try:
+            with self._lock:
+                rows = self._db.execute(sql, args).fetchall()
+        except sqlite3.Error:
+            return []
+        return [
+            {
+                "id": int(r[0]), "group": r[1], "kind": r[2], "content": r[3],
+                "reason": r[4], "source": r[5], "status": r[6],
+                "created_ts": float(r[7]), "updated_ts": float(r[8]),
+            }
+            for r in rows
+        ]
+
+    def approve_candidate(self, candidate_id: int, group: str = "") -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT group_openid,kind,content,status FROM memory_candidates WHERE id=?",
+                (int(candidate_id),),
+            ).fetchone()
+            if not row or row[3] != "pending":
+                return 0
+            if group and row[0] != group:
+                return 0
+            mem_id = self.add_memory(
+                row[0], row[2], kind=row[1] or "fact", source="candidate", pinned=False
+            )
+            self._db.execute(
+                "UPDATE memory_candidates SET status='approved', updated_ts=? WHERE id=?",
+                (time.time(), int(candidate_id)),
+            )
+            self._db.commit()
+            return int(mem_id or 0)
+
+    def reject_candidate(self, candidate_id: int, group: str = "") -> bool:
+        with self._lock:
+            if group:
+                cur = self._db.execute(
+                    "UPDATE memory_candidates SET status='rejected', updated_ts=?"
+                    " WHERE id=? AND group_openid=? AND status='pending'",
+                    (time.time(), int(candidate_id), group),
+                )
+            else:
+                cur = self._db.execute(
+                    "UPDATE memory_candidates SET status='rejected', updated_ts=?"
+                    " WHERE id=? AND status='pending'",
+                    (time.time(), int(candidate_id)),
+                )
+            self._db.commit()
+            return bool(cur.rowcount)
+
+    # -- 跨群共享知识 -------------------------------------------------------
 
     @staticmethod
     def sanitize_shared(content: str) -> str:

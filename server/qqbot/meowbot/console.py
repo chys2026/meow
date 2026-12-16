@@ -842,7 +842,12 @@ async function insightsAction(action, body, btn){
   try {
     const d = await postAction(action, body || {});
     if (d.text) {
-      drawerOpen(`<pre class="dtext" style="white-space:pre-wrap">${esc(d.text)}</pre>`, '运营周报');
+      const titles = {
+        'analytics.weekly': '运营周报',
+        'analytics.faq_health': 'FAQ 健康巡检',
+        'analytics.proactive_check': '主动巡检预览',
+      };
+      drawerOpen(`<pre class="dtext" style="white-space:pre-wrap">${esc(d.text)}</pre>`, titles[action] || '巡检结果');
     }
     toast(d.message || '完成');
     if (!d.text) setTimeout(() => location.reload(), 700);
@@ -3165,6 +3170,8 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         '</div><div class="panel-actions">'
         '<button class="btn ghost sm" onclick="insightsAction(\'analytics.health\',{},this)">重新巡检</button>'
         '<button class="btn ghost sm" onclick="insightsAction(\'analytics.review\',{limit:3},this)">语义复核 3 条</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.faq_health\',{},this)">FAQ 巡检</button>'
+        '<button class="btn ghost sm" onclick="insightsAction(\'analytics.proactive_check\',{},this)">主动巡检预览</button>'
         '<button class="btn ghost sm" onclick="insightsAction(\'system.backup\',{},this)">备份数据</button>'
         '</div></div>'
         + health_body
@@ -3407,6 +3414,45 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + '</table></div>'
     )
 
+    # ---- 记忆候选 ----
+    candidate_items = (
+        memory_obj.list_candidates(insight_group, "pending", limit=30)
+        if memory_obj is not None and insight_group
+        else []
+    )
+    candidate_rows = []
+    for c in candidate_items:
+        conflicts = []
+        if memory_obj is not None:
+            try:
+                conflicts = memory_obj.find_conflicts(insight_group, c["content"])
+            except Exception:
+                conflicts = []
+        conflict_html = (
+            f'<div class="muted" style="font-size:11px;color:var(--warn)">可能冲突：'
+            + html.escape(" / ".join(str(x["content"])[:60] for x in conflicts[:2]))
+            + "</div>"
+            if conflicts
+            else ""
+        )
+        candidate_rows.append(
+            f'<tr><td>#{c["id"]}</td><td>{html.escape(str(c["content"])[:240])}'
+            f'<div class="muted" style="font-size:11px">{html.escape(str(c.get("reason") or ""))}</div>{conflict_html}</td>'
+            f'<td style="white-space:nowrap">'
+            f'<button class="btn primary sm" onclick="insightsAction(\'memory.candidate_approve\','
+            f'{{id:{c["id"]},group:{group_json}}},this)">通过</button> '
+            f'<button class="btn ghost sm" onclick="insightsAction(\'memory.candidate_reject\','
+            f'{{id:{c["id"]},group:{group_json}}},this)">忽略</button></td></tr>'
+        )
+    candidate_panel = (
+        '<div class="panel"><div class="panel-head"><div><h2>记忆候选（待确认）</h2>'
+        '<p>系统从已审核 FAQ / 高频问题自动归纳的候选记忆；通过后才注入模型，冲突会提示。</p>'
+        '</div></div>'
+        '<table class="compact"><tr><th>#</th><th>候选内容 / 来源</th><th>操作</th></tr>'
+        + ("".join(candidate_rows) or '<tr><td colspan=3 class="muted">暂时没有待确认的记忆候选</td></tr>')
+        + '</table></div>'
+    )
+
     # ---- Outbox / 任务中心 / 审计 ----
     ostats = outbox_obj.stats() if outbox_obj is not None else (snap.get("outbox") or {})
     outbox_rows_src = outbox_obj.recent(20) if outbox_obj is not None else []
@@ -3499,6 +3545,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         + (draft_rows_html or '<tr><td colspan=5 class="muted">暂时没有待审核草稿</td></tr>')
         + '</table></div>'
         + mem_section
+        + candidate_panel
         + ops_section
     )
 
