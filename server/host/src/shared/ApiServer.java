@@ -5275,29 +5275,21 @@ public class ApiServer {
      * "导入能成功、检查说不是 JSON"的假阴性（2026-12-03 肥猫首页实测）。
      */
     private static JSONObject fetchSourceDoc(String url) throws Exception {
-        String base = url;
-        String raw = fetchTextAccel(base, IMPORT_TIMEOUT_MS, null);
+        String[] smart = fetchConfigSmart(url, null);
+        String raw = smart[0];
+        String base = smart[1];
         if (raw == null || raw.trim().isEmpty()) return null;
-        if (looksLikeHtml(raw)) {
-            String alt = appendTvPath(base);
-            if (!alt.equals(base)) {
-                String retry = fetchTextAccel(alt, IMPORT_TIMEOUT_MS, null);
-                if (retry != null && !retry.trim().isEmpty() && !looksLikeHtml(retry)) {
-                    raw = retry;
-                    base = alt;
-                }
-            }
-        }
         JSONObject doc = parseJsonLoose(raw);
         JSONArray urls = doc.optJSONArray("urls");
         if (urls != null && urls.length() > 0) {
             String[] first = repoOf(urls, 0, base);
             String innerUrl = first == null ? "" : first[1];
             if (innerUrl.isEmpty()) throw new Exception("多仓索引没有可用地址");
-            String inner = fetchTextAccel(innerUrl, IMPORT_TIMEOUT_MS, null);
+            String[] innerSmart = fetchConfigSmart(innerUrl, null);
+            String inner = innerSmart[0];
             if (inner == null || inner.trim().isEmpty()) throw new Exception("仓地址拉取失败");
             doc = parseJsonLoose(inner);
-            base = innerUrl;
+            base = innerSmart[1];
         }
         return new JSONObject().put("doc", doc).put("url", base);
     }
@@ -14346,61 +14338,115 @@ public class ApiServer {
         return fetchTextOut(url, timeout, referer, ua).text;
     }
 
-    private static FetchOut fetchTextOut(String url, int timeout, String referer, String ua) {
+    /** 同协议 3xx 由 HttpURLConnection 自己跟；这里只兜手动跟跳转的上限。 */
+    private static final int MAX_REDIRECT_HOPS = 5;
+
+    /**
+     * 把 3xx 的 Location 解析成下一跳的绝对地址（相对路径 / 协议相对都接）。
+     * 解析不了或协议不是 http(s) 返回 null。
+     */
+    private static String resolveRedirect(String base, String loc) {
         try {
-            // 强制 DoH：弹幕站被系统 DNS 解析成 TUN 的 fake-ip（198.18.x.x）时
-            // 直连必然超时，与源的存活状态无关。这里不看 safeDns 开关。
-            HttpURLConnection c = openStream(url, referer, ua, true);
-            c.setConnectTimeout(timeout);
-            c.setReadTimeout(timeout);
-            c.setRequestProperty("User-Agent", ua);
-            c.setRequestProperty("Accept", "*/*");
-            if (referer != null) c.setRequestProperty("Referer", referer);
-            int code;
-            try {
-                code = c.getResponseCode();
-            } catch (javax.net.ssl.SSLException sslErr) {
-                /*
-                 * ★ DoH 直连节点的证书链老 Android 构建不出来时
-                 * （Let's Encrypt 新根 YR2 → Root YR → 跨签名 X1），
-                 * 握手阶段直接抛异常 —— 此时一个字节都没读到，回退最安全。
-                 *
-                 * 退回域名直连再试一次：让系统 DNS / 代理 / fake-ip 参与进来，
-                 * 常常是另一个节点、TLS 正常（实测 2026-11-28，XGIMI Android 9：
-                 * safeDns 直连 25 个 IP 全 Handshake failed，系统 DNS 走代理
-                 * 同一个地址立刻 200）。超时不回退 —— 那多半是节点真挂了。
-                 */
-                try {
-                    c.disconnect();
-                } catch (Exception ignored) {
-                }
-                HttpURLConnection fb = (HttpURLConnection) new URL(idnUrl(url)).openConnection();
-                fb.setConnectTimeout(timeout);
-                fb.setReadTimeout(timeout);
-                fb.setRequestProperty("User-Agent", ua);
-                fb.setRequestProperty("Accept", "*/*");
-                if (referer != null) fb.setRequestProperty("Referer", referer);
-                c = fb;
-                code = c.getResponseCode();
-            }
-            if (code >= 400) {
-                c.disconnect();
-                // HTTP 错误不是连接层失败：换 UA 有可能拿到 200（UA 分流站点）
-                return new FetchOut(null, false);
-            }
-            InputStream in = c.getInputStream();
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            in.close();
-            c.disconnect();
-            return new FetchOut(new String(out.toByteArray(), StandardCharsets.UTF_8), false);
+            if (loc == null) return null;
+            String l = loc.trim();
+            if (l.isEmpty()) return null;
+            l = l.replace(" ", "%20");
+            java.net.URL next = new java.net.URL(new java.net.URL(idnUrl(base)), l);
+            String p = next.getProtocol();
+            if (!"http".equalsIgnoreCase(p) && !"https".equalsIgnoreCase(p)) return null;
+            return idnUrl(next.toString());
         } catch (Exception e) {
-            System.out.println("[fetch] " + url + " -> " + e.getClass().getSimpleName()
-                    + ": " + e.getMessage());
-            return new FetchOut(null, true);
+            return null;
         }
+    }
+
+    private static FetchOut fetchTextOut(String url, int timeout, String referer, String ua) {
+        String cur = idnUrl(url);
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            if (cur == null || !seen.add(cur)) break;
+            try {
+                // 强制 DoH：弹幕站被系统 DNS 解析成 TUN 的 fake-ip（198.18.x.x）时
+                // 直连必然超时，与源的存活状态无关。这里不看 safeDns 开关。
+                HttpURLConnection c = openStream(cur, referer, ua, true);
+                c.setConnectTimeout(timeout);
+                c.setReadTimeout(timeout);
+                c.setRequestProperty("User-Agent", ua);
+                c.setRequestProperty("Accept", "*/*");
+                if (referer != null) c.setRequestProperty("Referer", referer);
+                int code;
+                try {
+                    code = c.getResponseCode();
+                } catch (javax.net.ssl.SSLException sslErr) {
+                    /*
+                     * ★ DoH 直连节点的证书链老 Android 构建不出来时
+                     * （Let's Encrypt 新根 YR2 → Root YR → 跨签名 X1），
+                     * 握手阶段直接抛异常 —— 此时一个字节都没读到，回退最安全。
+                     *
+                     * 退回域名直连再试一次：让系统 DNS / 代理 / fake-ip 参与进来，
+                     * 常常是另一个节点、TLS 正常（实测 2026-11-28，XGIMI Android 9：
+                     * safeDns 直连 25 个 IP 全 Handshake failed，系统 DNS 走代理
+                     * 同一个地址立刻 200）。超时不回退 —— 那多半是节点真挂了。
+                     */
+                    try {
+                        c.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                    HttpURLConnection fb = (HttpURLConnection) new URL(cur).openConnection();
+                    fb.setConnectTimeout(timeout);
+                    fb.setReadTimeout(timeout);
+                    fb.setRequestProperty("User-Agent", ua);
+                    fb.setRequestProperty("Accept", "*/*");
+                    if (referer != null) fb.setRequestProperty("Referer", referer);
+                    c = fb;
+                    code = c.getResponseCode();
+                }
+                /*
+                 * ★ 3xx 自己跟，包括跨协议（http→https）。
+                 *
+                 * JDK 的 HttpURLConnection 不跟「协议变化」的跳转（http→https 直接
+                 * 当最终响应返回），而它的 301 正文是 `<html><head><title>301 Moved
+                 * Permanently</title>...`。以前把这段 HTML 当配置内容读出来 →
+                 * "not a JSON config: Value <html> of type java.lang.String cannot
+                 * be converted to JSONObject"（2026-12-16 实测：肥猫 http://肥猫.net
+                 * 301 到 https://xn--z7x900a.net/，hub 多仓里的「肥猫单仓 / 肥猫多仓」
+                 * 整仓识别失败）。
+                 * 新地址重新走 openStream：跳转后的 host 一样有 DoH / SNI / 代理。
+                 */
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    String next = resolveRedirect(cur, loc);
+                    if (next == null) {
+                        System.out.println("[fetch] redirect without usable location: " + cur
+                                + " (code " + code + ", location=" + loc + ")");
+                        return new FetchOut(null, false);
+                    }
+                    System.out.println("[fetch] redirect " + code + ": " + cur + " -> " + next);
+                    cur = next;
+                    continue;
+                }
+                if (code >= 300) {
+                    c.disconnect();
+                    // HTTP 错误不是连接层失败：换 UA 有可能拿到 200（UA 分流站点）
+                    return new FetchOut(null, false);
+                }
+                InputStream in = c.getInputStream();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                in.close();
+                c.disconnect();
+                return new FetchOut(new String(out.toByteArray(), StandardCharsets.UTF_8), false);
+            } catch (Exception e) {
+                System.out.println("[fetch] " + cur + " -> " + e.getClass().getSimpleName()
+                        + ": " + e.getMessage());
+                return new FetchOut(null, true);
+            }
+        }
+        System.out.println("[fetch] too many redirects: " + url);
+        return new FetchOut(null, false);
     }
 
     // ------------------------------------------------------------ GitHub 加速（配置导入）
@@ -14499,6 +14545,33 @@ public class ApiServer {
         }
         System.out.println("[config] all candidates failed: " + url + " (last " + last + ")");
         return null;
+    }
+
+    /**
+     * 拉一份配置正文，返回 {@code {正文, 实际生效的地址}}；正文为 null 表示连接层失败。
+     *
+     * <p>内容像网页（HTML）且地址没有路径时，自动补一次 {@code /tv} 重试——
+     * 肥猫这类站把首页做成网页、配置放在 {@code /tv}。
+     * 以前只有「导入第一层」有这个兜底，多仓第二层（切仓 / 多仓里的子仓）、
+     * 多仓探测、检查更新都只 fetchTextAccel 一次，遇到 HTML 就报
+     * 「不是 JSON（可能是加密/二进制内容）」，把像肥猫这样 301 到首页的仓
+     * 认成坏仓（2026-12-16 实测：肥猫单仓 / 肥猫多仓）。统一走这里。
+     */
+    private static String[] fetchConfigSmart(String url, List<String> proxies) {
+        String raw = fetchTextAccel(url, IMPORT_TIMEOUT_MS, proxies);
+        String eff = url;
+        if (looksLikeHtml(raw)) {
+            String alt = appendTvPath(url);
+            if (!alt.equals(url)) {
+                String retry = fetchTextAccel(alt, IMPORT_TIMEOUT_MS, proxies);
+                if (retry != null && !retry.trim().isEmpty() && !looksLikeHtml(retry)) {
+                    System.out.println("[config] html at " + url + ", retry with " + alt);
+                    raw = retry;
+                    eff = alt;
+                }
+            }
+        }
+        return new String[]{raw, eff};
     }
 
     /** 弹幕请求统一用的 Referer（肥猫实测值） */
@@ -20109,9 +20182,14 @@ public class ApiServer {
             }
             JSONObject doc = preloaded;
             if (doc == null) {
-                String raw = fetchTextAccel(url, IMPORT_TIMEOUT_MS, proxies);
+                String[] smart = fetchConfigSmart(url, proxies);
+                String raw = smart[0];
                 if (raw == null || raw.trim().isEmpty()) {
                     o.put("ok", false).put("error", "连不上这个仓（可能已失效或被网络拦截）");
+                    return o;
+                }
+                if (looksLikeHtml(raw)) {
+                    o.put("ok", false).put("error", HTML_CONFIG_ERROR);
                     return o;
                 }
                 doc = parseJsonLoose(raw);
@@ -20129,9 +20207,14 @@ public class ApiServer {
                     o.put("ok", false).put("error", "索引里没有可用地址");
                     return o;
                 }
-                String raw2 = fetchTextAccel(uu, IMPORT_TIMEOUT_MS, proxies);
+                String[] smart2 = fetchConfigSmart(uu, proxies);
+                String raw2 = smart2[0];
                 if (raw2 == null || raw2.trim().isEmpty()) {
                     o.put("ok", false).put("error", "这个仓里面的地址也连不上");
+                    return o;
+                }
+                if (looksLikeHtml(raw2)) {
+                    o.put("ok", false).put("error", HTML_CONFIG_ERROR);
                     return o;
                 }
                 doc = parseJsonLoose(raw2);
@@ -20359,6 +20442,10 @@ public class ApiServer {
         return head.contains("<html") || head.contains("<!doctype")
                 || head.contains("<body") || head.contains("<head");
     }
+
+    /** 抓回来的还是网页 HTML 时的统一措辞（配置地址不应是网页）。 */
+    private static final String HTML_CONFIG_ERROR =
+            "返回的是网页（HTML）而不是配置 JSON（地址可能发生了跳转，或该仓已换入口/已失效）";
 
     /** `http://host` / `http://host/` → `http://host/tv`；已有路径的地址原样返回。 */
     private static String appendTvPath(String url) {
@@ -20829,31 +20916,23 @@ public class ApiServer {
             } catch (Exception ignored) {
             }
         }
-        if (raw == null) raw = fetchTextAccel(url, IMPORT_TIMEOUT_MS, proxies);
+        if (raw == null) {
+            /*
+             * 粘的是站点首页、不是配置文件时，自动补一次 `/tv` 再试
+             * （2026-11-24 真机：用户填 `http://肥猫.net`，首页是 HTML，
+             * 配置在 `/tv`）。只在「URL 没有路径 + 内容确实是网页」时补，
+             * 有路径的地址（用户已指明）一律不动。
+             */
+            String[] smart = fetchConfigSmart(url, proxies);
+            raw = smart[0];
+            if (!url.equals(smart[1])) {
+                url = smart[1];
+                configBase = smart[1];
+            }
+        }
         if (raw == null || raw.trim().isEmpty()) {
             sendJson(ex, 502, "{\"code\":-1,\"msg\":\"fetch failed: " + url + "\"}");
             return;
-        }
-
-        /*
-         * 粘的是站点首页、不是配置文件时，自动补一次 `/tv` 再试。
-         *
-         * 踩过（2026-11-24 真机）：用户填 `http://肥猫.net`（首页是 HTML，
-         * 配置在 `/tv`），旧逻辑直接报 `not a JSON config`，用户不知道要加路径，
-         * 只能猜"是不是源挂了"。只在「URL 没有路径 + 内容确实是网页」时补，
-         * 有路径的地址（用户已指明）一律不动。
-         */
-        if (looksLikeHtml(raw)) {
-            String alt = appendTvPath(url);
-            if (!alt.equals(url)) {
-                String retry = fetchTextAccel(alt, IMPORT_TIMEOUT_MS, proxies);
-                if (retry != null && !retry.trim().isEmpty() && !looksLikeHtml(retry)) {
-                    System.out.println("[import] html at root, retry with " + alt);
-                    raw = retry;
-                    url = alt;
-                    configBase = alt;
-                }
-            }
         }
 
         JSONObject doc;
@@ -20862,8 +20941,10 @@ public class ApiServer {
         } catch (Exception e) {
             // 伪装文件（base64 / 前后夹注释）在这里就要给出可读原因，
             // 否则前端只能看到 JSONException 的 "End of input"。
+            // 抓回来仍然是网页（HTML）时也说清楚：这是地址跳转/入口不对，不是配置。
+            String why = looksLikeHtml(raw) ? HTML_CONFIG_ERROR : e.getMessage();
             sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
-                    "not a JSON config: " + e.getMessage()) + "}");
+                    "not a JSON config: " + why) + "}");
             return;
         }
 
@@ -20895,16 +20976,26 @@ public class ApiServer {
                 sendJson(ex, 400, "{\"code\":-1,\"msg\":\"depot has no usable url\"}");
                 return;
             }
-            String inner = fetchTextAccel(first, IMPORT_TIMEOUT_MS, proxies);
+            /*
+             * 子仓同样走 fetchConfigSmart：多仓里的第一个仓也可能 301/首页 HTML，
+             * 以前第二层没有 /tv 兜底，直接把肥猫这类仓报成「不是 JSON」。
+             */
+            String[] innerSmart = fetchConfigSmart(first, proxies);
+            String inner = innerSmart[0];
             if (inner == null || inner.trim().isEmpty()) {
                 sendJson(ex, 502, "{\"code\":-1,\"msg\":\"fetch failed: " + first + "\"}");
                 return;
             }
+            if (!first.equals(innerSmart[1])) {
+                configBase = innerSmart[1];
+                activeRepo = innerSmart[1];
+            }
             try {
                 doc = parseJsonLoose(inner);
             } catch (Exception e) {
+                String why = looksLikeHtml(inner) ? HTML_CONFIG_ERROR : e.getMessage();
                 sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
-                        "depot entry is not a JSON config: " + e.getMessage()) + "}");
+                        "depot entry is not a JSON config: " + why) + "}");
                 return;
             }
         }

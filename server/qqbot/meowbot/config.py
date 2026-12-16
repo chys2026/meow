@@ -258,7 +258,7 @@ class Config:
             llm_timeout=_env_int("MEOW_LLM_TIMEOUT", 60),
             llm_max_tokens=_env_int("MEOW_LLM_MAX_TOKENS", 8000),
             agent_enabled=_env_bool("QQBOT_AGENT_ENABLED", True),
-            agent_max_steps=_env_int("QQBOT_AGENT_MAX_STEPS", 3),
+            agent_max_steps=_env_int("QQBOT_AGENT_MAX_STEPS", 5),
             admin_openids=admin_openids,
             code_roots=code_roots,
             code_search_public=_env_bool("QQBOT_CODE_SEARCH_PUBLIC", True),

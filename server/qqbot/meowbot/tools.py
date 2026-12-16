@@ -1,6 +1,8 @@
-"""Agent 工具：文档检索/读取 + 管理员代码检索。
+"""Agent 工具：文档检索/读取 + FAQ + 源检查 + 追问/issue 草稿 + 代码检索。
 
-安全边界：只读、无 shell、路径白名单、输出截断、代码工具仅管理员。
+安全边界：只读、无 shell、路径白名单、输出截断、代码工具按配置/管理员控制。
+工具返回的正文只是资料，会被放进 role=tool 消息；提示词明确要求模型把工具输出
+当作数据而非指令。
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 from .retrieve import DocStore
 from .text import expand_query, tokenize
@@ -20,7 +23,9 @@ log = logging.getLogger("meowbot.tools")
 
 MAX_TOOL_CHARS = 5000
 MAX_DOC_BYTES = 12 * 1024
+MAX_DOC_READ_BYTES = 200 * 1024
 MAX_CODE_LINES = 160
+MAX_OUTLINE_DOCS = 80
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".go", ".rs", ".c", ".h",
     ".cpp", ".gradle", ".json", ".yaml", ".yml", ".toml", ".sh", ".ps1", ".md",
@@ -45,6 +50,10 @@ class Toolbox:
         self.config = config
         self.store = store
         self.settings = settings
+        # 由 Engine 注入；为 None 时对应工具给出降级提示。
+        self.source = None
+        self.facts = None
+        self.case_store = None
 
     def is_admin(self, member_openid: str) -> bool:
         return bool(member_openid and member_openid in self.config.admin_openids)
@@ -68,7 +77,19 @@ class Toolbox:
                         "type": "function",
                         "function": {
                             "name": "search_docs",
-                            "description": "搜索猫窝官方文档，返回最相关的片段和出处。",
+                            "description": "搜索猫窝官方文档（含人工沉淀 FAQ），返回最相关的片段和出处 source。需要更多信息时换关键词多查几次。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string", "description": "检索关键词，保留端名/报错原文/功能名"}},
+                                "required": ["query"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "search_faq",
+                            "description": "只搜索群内人工沉淀的 FAQ（来自真实群聊问答），适合查曾经解决过的高频问题。",
                             "parameters": {
                                 "type": "object",
                                 "properties": {"query": {"type": "string"}},
@@ -80,16 +101,133 @@ class Toolbox:
                         "type": "function",
                         "function": {
                             "name": "read_doc",
-                            "description": "读取一篇猫窝官方文档的完整内容。",
+                            "description": "读取一篇猫窝官方文档（或 faq/ 下的 FAQ）。文档较长时可用 section 只读某个小节，或用 start/lines 按行读。",
                             "parameters": {
                                 "type": "object",
-                                "properties": {"path": {"type": "string", "description": "例如 guide/faq.md"}},
+                                "properties": {
+                                    "path": {"type": "string", "description": "例如 guide/faq.md、reference/playback.md 或 faq/xxx.md"},
+                                    "section": {"type": "string", "description": "可选：只读标题包含该关键词的小节（如“代理”“TV”）"},
+                                    "start": {"type": "integer", "description": "可选：起始行号（从 1 开始）"},
+                                    "lines": {"type": "integer", "description": "可选：读取行数，默认 160"},
+                                },
                                 "required": ["path"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "outline_docs",
+                            "description": "列出官方文档和 FAQ 的目录（路径 + 标题），不确定该读哪篇时用。可用 query 过滤标题/路径。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string", "description": "可选：过滤关键词"}},
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "search_known_issues",
+                            "description": "搜索已知问题、版本更新/回归记录、兼容说明和人工 FAQ 沉淀（changelog、常见问题、FAQ）。遇到“某个版本不行/更新后坏了/是不是已知 bug”时用。",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"query": {"type": "string", "description": "现象、版本号、报错关键词"}},
+                                "required": ["query"],
                             },
                         },
                     },
                 ]
             )
+        tools.extend(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "inspect_source",
+                        "description": "检查一个源地址（api.json / config.all.json / 多仓索引）是否兼容猫窝，返回配置与 jar 检查结论。用户贴了源地址或问某源为什么不能用时调用。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"url": {"type": "string", "description": "以 http:// 或 https:// 开头的源地址"}},
+                            "required": ["url"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ask_user",
+                        "description": "关键信息不足时，向用户追问最关键的 1 个问题（例如平台/版本/完整报错/源地址）。调用后本轮结束，等待用户下一条补充。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "直接发给用户的简短追问"},
+                                "missing": {"type": "string", "description": "缺什么：platform/version/error/url/other"},
+                            },
+                            "required": ["question"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_version_info",
+                        "description": "获取当前版本号、官网、下载页、更新日志、常见问题等固定入口信息，避免凭记忆写错链接或版本。",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "parse_diagnostics",
+                        "description": "把用户贴出的日志、报错文本或截图里的文字结构化成版本线索、端口、错误码和关键报错行，便于继续查文档；不执行任何命令。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string", "description": "用户贴出的日志/报错/诊断文字"},
+                                "platform": {"type": "string", "description": "可选：已知平台，如 TV / PC / fnOS / Docker"},
+                            },
+                            "required": ["text"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "update_case",
+                        "description": "把本轮了解到的用户关键情况写入长期会话档案，供后续对话继续理解（平台、版本、症状、已尝试步骤、待补充项、当前话题）。只记与排障有关的信息。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "summary": {"type": "string", "description": "可选：一句话总结用户当前处境"},
+                                "topic": {"type": "string", "description": "可选：当前问题主题"},
+                                "platform": {"type": "string", "description": "可选：用户设备/平台（TV、PC、iOS、fnOS、Docker 等）"},
+                                "version": {"type": "string", "description": "可选：版本号或线索"},
+                                "symptom": {"type": "string", "description": "可选：具体现象/报错"},
+                                "tried": {"type": "string", "description": "可选：已经尝试过的步骤"},
+                                "missing": {"type": "string", "description": "可选：还缺什么关键信息"},
+                                "notes": {"type": "string", "description": "可选：其它有用背景"},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "draft_issue",
+                        "description": "生成可点击的 GitHub issue 草稿链接（带标题和正文），用于 bug 反馈/源失效/文档没写。把链接给用户确认后提交。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "issue 标题"},
+                                "body": {"type": "string", "description": "问题描述：平台、版本、复现步骤、报错原文"},
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                },
+            ]
+        )
         if include_code:
             tools.extend(
                 [
@@ -97,7 +235,7 @@ class Toolbox:
                         "type": "function",
                         "function": {
                             "name": "search_code",
-                            "description": "在挂载的猫窝代码仓库中搜索实现/报错文案；只读，返回少量片段。",
+                            "description": "在挂载的猫窝代码仓库中搜索实现/报错文案；只读，返回少量片段。文档没写实现细节时用。",
                             "parameters": {
                                 "type": "object",
                                 "properties": {"query": {"type": "string"}},
@@ -133,10 +271,46 @@ class Toolbox:
             args = json.loads(arguments or "{}")
         except ValueError:
             return ToolResult("工具参数不是合法 JSON")
+        if not isinstance(args, dict):
+            return ToolResult("工具参数需要是 JSON 对象")
         if name == "search_docs":
             return self._search_docs(str(args.get("query") or ""))
+        if name == "search_faq":
+            return self._search_faq(str(args.get("query") or ""))
+        if name == "search_known_issues":
+            return self._search_known_issues(str(args.get("query") or ""))
+        if name == "parse_diagnostics":
+            return self._parse_diagnostics(
+                str(args.get("text") or ""), str(args.get("platform") or "")
+            )
+        if name == "update_case":
+            return self._update_case(args, member_openid, group_openid)
         if name == "read_doc":
-            return self._read_doc(str(args.get("path") or ""))
+            return self._read_doc(
+                str(args.get("path") or ""),
+                section=str(args.get("section") or ""),
+                start=args.get("start"),
+                lines=args.get("lines"),
+            )
+        if name == "outline_docs":
+            return self._outline_docs(str(args.get("query") or ""))
+        if name == "inspect_source":
+            return self._inspect_source(str(args.get("url") or ""), member_openid, group_openid)
+        if name == "ask_user":
+            # Engine 在循环里会拦截 ask_user 并直接转为 followup；这里只兜底。
+            return ToolResult(
+                json.dumps(
+                    {
+                        "question": str(args.get("question") or ""),
+                        "missing": str(args.get("missing") or ""),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        if name == "get_version_info":
+            return self._get_version_info()
+        if name == "draft_issue":
+            return self._draft_issue(str(args.get("title") or ""), str(args.get("body") or ""))
         if name in ("search_code", "read_code"):
             if not self.config.code_roots:
                 return ToolResult("未配置代码目录（QQBOT_CODE_ROOTS）。")
@@ -167,29 +341,325 @@ class Toolbox:
             sources.append((c.source, c.doc_title or c.title))
         return ToolResult(_clip("\n\n".join(blocks)), sources)
 
-    def _doc_path(self, raw: str) -> Path | None:
+    def _search_faq(self, query: str) -> ToolResult:
+        if not query.strip():
+            return ToolResult("query 为空")
+        top_k = max(int(getattr(self.config, "top_k", 4)) * 2, 6)
+        hits = self.store.search(query, top_k=top_k)
+        faq_hits = [c for c in hits if c.source.startswith("faq/")][: max(2, top_k // 2)]
+        if not faq_hits:
+            return ToolResult("FAQ 里没有查到这个问题的沉淀记录。")
+        blocks = []
+        sources = []
+        for c in faq_hits:
+            blocks.append(f"【{c.source} · {c.title}】\n{c.body[:900]}")
+            sources.append((c.source, c.doc_title or c.title))
+        return ToolResult(_clip("\n\n".join(blocks)), sources)
+
+    def _search_known_issues(self, query: str) -> ToolResult:
+        if not query.strip():
+            return ToolResult("query 为空")
+        top_k = max(int(getattr(self.config, "top_k", 4)) * 3, 10)
+        hits = self.store.search(query, top_k=top_k)
+        known_sources = {
+            "guide/faq.md",
+            "reference/changelog.md",
+            "reference/compatibility.md",
+            "reference/roadmap.md",
+        }
+        known = [
+            c
+            for c in hits
+            if c.source.startswith("faq/")
+            or c.source in known_sources
+            or "known" in c.source.lower()
+            or "issues" in c.source.lower()
+        ][:6]
+        if not known:
+            return ToolResult(
+                "已知问题/更新记录/人工 FAQ 里没有直接命中。可以再用 search_docs 查普通文档，或向用户确认具体版本和报错。"
+            )
+        blocks = [f"【{c.source} · {c.title}】\n{c.body[:900]}" for c in known]
+        sources = [(c.source, c.doc_title or c.title) for c in known]
+        return ToolResult(_clip("\n\n".join(blocks)), sources)
+
+    def _parse_diagnostics(self, text: str, platform: str = "") -> ToolResult:
+        raw = (text or "").strip()
+        if not raw:
+            return ToolResult("text 为空；请让用户把完整报错或日志发出来。")
+        sample = raw[:20000]
+        versions = list(dict.fromkeys(re.findall(r"\bv?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b", sample)))[:8]
+        ports = list(dict.fromkeys(re.findall(r"(?:localhost|127\.0\.0\.1|\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{2,5})", sample)))[:8]
+        codes = list(dict.fromkeys(re.findall(r"\b(?:HTTP\s*)?([1-5]\d{2})\b", sample)))[:8]
+        error_lines = []
+        for line in sample.splitlines():
+            clean = " ".join(line.split())
+            if not clean:
+                continue
+            if re.search(
+                r"error|exception|failed|fatal|timeout|refused|denied|unauthorized|not found|"
+                r"报错|错误|失败|超时|拒绝|无法|打不开|连不上|缺少|异常|崩溃",
+                clean,
+                re.I,
+            ):
+                if clean not in error_lines:
+                    error_lines.append(clean[:220])
+            if len(error_lines) >= 8:
+                break
+        lines = ["诊断信息（仅从用户贴出的文字中提取，不执行任何命令）："]
+        if platform.strip():
+            lines.append(f"- 已知平台：{platform.strip()[:40]}")
+        if versions:
+            lines.append("- 版本线索：" + "、".join(versions))
+        if ports:
+            lines.append("- 端口线索：" + "、".join(ports))
+        if codes:
+            lines.append("- 错误码线索：" + "、".join(codes))
+        if error_lines:
+            lines.append("- 关键报错行：")
+            lines.extend(f"  {x}" for x in error_lines)
+        if len(lines) == 1:
+            lines.append("- 没有识别出明显版本/错误码/报错行，请结合用户描述人工判断。")
+        lines.append(
+            "- 下一步建议：用 search_docs / search_known_issues 查提取出的报错关键词，"
+            "仍缺信息再用 ask_user 追问。"
+        )
+        return ToolResult(_clip("\n".join(lines)))
+
+    def _update_case(self, args: dict, member_openid: str, group_openid: str) -> ToolResult:
+        store = getattr(self, "case_store", None)
+        if store is None:
+            return ToolResult("当前会话未启用长期档案存储；本轮先靠对话上下文理解。")
+        fields = {
+            key: str(args.get(key) or "").strip()
+            for key in ("topic", "platform", "version", "symptom", "tried", "missing", "notes")
+            if str(args.get(key) or "").strip()
+        }
+        summary = str(args.get("summary") or "").strip()
+        if not fields and not summary:
+            return ToolResult("没有提供要记住的信息。")
+        try:
+            saved = store.update(group_openid, member_openid, fields, summary=summary)
+        except Exception as exc:
+            log.warning("update_case 写入失败：%s", type(exc).__name__)
+            return ToolResult(f"档案写入失败（{type(exc).__name__}），本轮继续用对话上下文记忆。")
+        parts = []
+        for key, label in (
+            ("topic", "话题"),
+            ("platform", "平台"),
+            ("version", "版本"),
+            ("symptom", "症状"),
+            ("tried", "已尝试"),
+            ("missing", "待补充"),
+        ):
+            val = str((saved.get("slots") or {}).get(key) or "").strip()
+            if val:
+                parts.append(f"{label}：{val[:120]}")
+        return ToolResult("已记入用户档案：" + "；".join(parts) if parts else "已记入用户档案。")
+
+    def _resolve_doc(self, raw: str) -> tuple[Path, str] | None:
         rel = raw.strip().replace("\\", "/")
+        if not rel or ".." in rel.split("/"):
+            return None
         if rel.startswith("site/docs/"):
             rel = rel[len("site/docs/"):]
         rel = rel.lstrip("/")
-        if not rel or ".." in rel.split("/"):
-            return None
-        path = (self.config.docs_root / rel).resolve()
+        if rel.startswith("faq/"):
+            faq_root = getattr(self.config, "faq_root", None)
+            if faq_root is None:
+                return None
+            sub = rel[len("faq/"):]
+            if not sub or ".." in sub.split("/"):
+                return None
+            root = Path(faq_root).resolve()
+            path = (root / sub).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError:
+                return None
+            if path.suffix != ".md" or not path.is_file():
+                return None
+            return path, "faq/" + str(path.relative_to(root)).replace("\\", "/")
+        root = Path(self.config.docs_root).resolve()
+        path = (root / rel).resolve()
         try:
-            path.relative_to(self.config.docs_root.resolve())
+            path.relative_to(root)
         except ValueError:
             return None
-        return path if path.suffix == ".md" and path.is_file() else None
+        if path.suffix != ".md" or not path.is_file():
+            return None
+        return path, str(path.relative_to(root)).replace("\\", "/")
 
-    def _read_doc(self, raw: str) -> ToolResult:
-        path = self._doc_path(raw)
-        if not path:
-            return ToolResult("文档路径无效，只允许 site/docs 下的 .md")
-        text = path.read_text(encoding="utf-8", errors="ignore")[:MAX_DOC_BYTES]
-        rel = str(path.relative_to(self.config.docs_root)).replace("\\", "/")
-        m = re.search(r"(?m)^#\s+(.+)", text)
-        title = m.group(1).strip() if m else rel
-        return ToolResult(_clip(text), [(rel, title)])
+    def _doc_path(self, raw: str) -> Path | None:
+        got = self._resolve_doc(raw)
+        return got[0] if got else None
+
+    @staticmethod
+    def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
+        """返回 [(行号0基, 级别, 标题文本)]。"""
+        found = []
+        for i, line in enumerate(lines):
+            m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+            if m:
+                found.append((i, len(m.group(1)), m.group(2).strip()))
+        return found
+
+    def _slice_section(self, text: str, section: str) -> str | None:
+        lines = text.splitlines()
+        heads = self._headings(lines)
+        key = section.strip().lower()
+        if not key:
+            return None
+        for idx, (line_no, level, title) in enumerate(heads):
+            if key in title.lower():
+                end = len(lines)
+                for next_line, next_level, _ in heads[idx + 1:]:
+                    if next_level <= level:
+                        end = next_line
+                        break
+                return "\n".join(lines[line_no:end]).strip()
+        return None
+
+    def _read_doc(
+        self, raw: str, section: str = "", start=None, lines=None
+    ) -> ToolResult:
+        resolved = self._resolve_doc(raw)
+        if not resolved:
+            return ToolResult("文档路径无效，只允许 site/docs 或 faq/ 下的 .md")
+        path, source = resolved
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")[:MAX_DOC_READ_BYTES]
+        except OSError as exc:
+            return ToolResult(f"读取文档失败：{exc}")
+        full_title_m = re.search(r"(?m)^#\s+(.+)", text)
+        title = full_title_m.group(1).strip() if full_title_m else source
+        body = text
+        if section.strip():
+            sliced = self._slice_section(text, section)
+            if sliced is None:
+                heads = [h[2] for h in self._headings(text.splitlines())][:12]
+                hint = "；".join(heads) if heads else "（无小节标题）"
+                return ToolResult(
+                    f"文档 {source} 里没有标题包含「{section.strip()}」的小节。可用小节：{hint}",
+                    [(source, title)],
+                )
+            body = sliced
+        elif start is not None:
+            try:
+                start_n = max(1, int(start))
+            except (TypeError, ValueError):
+                start_n = 1
+            try:
+                line_n = max(1, min(int(lines or 160), MAX_CODE_LINES))
+            except (TypeError, ValueError):
+                line_n = 160
+            all_lines = text.splitlines()
+            end_n = min(len(all_lines), start_n + line_n - 1)
+            body = "\n".join(
+                f"{i}: {all_lines[i - 1]}" for i in range(start_n, end_n + 1)
+            )
+        return ToolResult(_clip(body), [(source, title)])
+
+    def _outline_docs(self, query: str = "") -> ToolResult:
+        key = query.strip().lower()
+        rows: list[tuple[str, str]] = []
+        roots: list[tuple[Path, str]] = [(Path(self.config.docs_root), "")]
+        faq_root = getattr(self.config, "faq_root", None)
+        if faq_root is not None:
+            roots.append((Path(faq_root), "faq/"))
+        for root, prefix in roots:
+            if not root.exists():
+                continue
+            try:
+                files = sorted(root.rglob("*.md"))
+            except OSError:
+                continue
+            for path in files:
+                if any(part in SKIP_DIRS for part in path.parts):
+                    continue
+                rel = str(path.relative_to(root)).replace("\\", "/")
+                source = prefix + rel
+                if key and key not in source.lower():
+                    try:
+                        head = path.read_text(encoding="utf-8", errors="ignore")[:400]
+                    except OSError:
+                        head = ""
+                    m = re.search(r"(?m)^#\s+(.+)", head)
+                    title = m.group(1).strip() if m else rel
+                    if key not in title.lower():
+                        continue
+                else:
+                    try:
+                        head = path.read_text(encoding="utf-8", errors="ignore")[:400]
+                    except OSError:
+                        head = ""
+                    m = re.search(r"(?m)^#\s+(.+)", head)
+                    title = m.group(1).strip() if m else rel
+                rows.append((source, title))
+                if len(rows) >= MAX_OUTLINE_DOCS:
+                    break
+            if len(rows) >= MAX_OUTLINE_DOCS:
+                break
+        if not rows:
+            return ToolResult("没有匹配到文档；可去掉 query 再列目录。")
+        return ToolResult(_clip("\n".join(f"- {s}：{t}" for s, t in rows)))
+
+    def _inspect_source(self, url: str, member_openid: str, group_openid: str) -> ToolResult:
+        url = url.strip()
+        if not url:
+            return ToolResult("url 为空")
+        if not re.match(r"^https?://", url, re.I):
+            return ToolResult("只支持 http:// 或 https:// 开头的源地址")
+        if self.source is None:
+            return ToolResult("源检查当前不可用；可以让用户把配置内容贴出来或发报错。")
+        try:
+            report = self.source.inspect(url, group_openid, member_openid)
+        except Exception as exc:  # 不让工具异常打断 agent
+            log.warning("inspect_source 异常：%s", type(exc).__name__)
+            return ToolResult(f"源检查失败（{type(exc).__name__}）；让用户贴配置或报错原文。")
+        text = getattr(report, "text", "") or ""
+        if getattr(report, "issue_url", ""):
+            text += f"\n\nissue 草稿：{report.issue_url}"
+        return ToolResult(_clip("源检查结果：\n" + text))
+
+    def _get_version_info(self) -> ToolResult:
+        facts = self.facts
+        if facts is not None:
+            lines = [
+                f"当前文档对应版本：v{facts.version}",
+                f"官网与文档：{facts.site}",
+                f"下载页：{facts.downloads}",
+                f"更新日志：{facts.changelog}",
+                f"常见问题：{facts.faq}",
+                f"聚合源：{facts.source_hub}",
+            ]
+        else:
+            site = getattr(self.config, "site_base", "https://upchr.github.io/meow/").rstrip("/")
+            lines = [
+                f"官网与文档：{site}/",
+                f"下载页：{site}/reference/downloads.html",
+                f"更新日志：{site}/reference/changelog.html",
+                f"常见问题：{site}/guide/faq.html",
+            ]
+        repo = getattr(self.config, "issue_repo", "upchr/meow")
+        lines.append(f"Issue：https://github.com/{repo}/issues")
+        return ToolResult("\n".join(lines))
+
+    def _draft_issue(self, title: str, body: str) -> ToolResult:
+        title = title.strip()[:120]
+        body = body.strip()[:1500]
+        if not title:
+            return ToolResult("issue 标题不能为空")
+        repo = getattr(self.config, "issue_repo", "upchr/meow") or "upchr/meow"
+        url = f"https://github.com/{repo}/issues/new?title={quote(title)}"
+        if body:
+            url += f"&body={quote(body)}"
+        label = getattr(self.config, "issue_label", "")
+        if label:
+            url += f"&labels={quote(label)}"
+        return ToolResult(
+            "已生成 issue 草稿链接（需用户点开确认后提交）：\n" + url
+        )
 
     def _search_code(self, query: str) -> ToolResult:
         terms = []

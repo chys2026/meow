@@ -79,6 +79,51 @@ class LlmRetryTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertFalse(sleep.called)
 
+    def test_reasoning_only_backoff_then_success(self):
+        empty = {"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}]}
+        ok = {"choices": [{"message": {"content": "ok", "tool_calls": []}}]}
+        payloads = []
+
+        def fake_urlopen(req, timeout=None):
+            payloads.append(json.loads(req.data))
+            return _Resp(empty if len(payloads) == 1 else ok)
+
+        with patch("meowbot.llm.urllib.request.urlopen", side_effect=fake_urlopen), patch(
+            "meowbot.llm.time.sleep"
+        ) as sleep:
+            msg = llm.chat(self.config, self.messages)
+
+        self.assertEqual(msg["content"], "ok")
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0]["max_tokens"], 32)
+        self.assertEqual(payloads[1]["max_tokens"], 64)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [llm.REASONING_BACKOFF])
+
+    def test_reasoning_only_twice_degrades_to_next_candidate(self):
+        empty = {"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}]}
+        chain = [
+            {"provider": "p1", "base_url": "http://p1/v1", "api_key": "k", "model": "m1",
+             "max_tokens": 16, "timeout": 5},
+            {"provider": "p2", "base_url": "http://p2/v1", "api_key": "k", "model": "m2",
+             "max_tokens": 16, "timeout": 5},
+        ]
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(json.loads(req.data)["model"])
+            return _Resp(empty)
+
+        with patch("meowbot.llm.deployments", return_value=chain), patch(
+            "meowbot.llm.urllib.request.urlopen", side_effect=fake_urlopen
+        ), patch("meowbot.llm.time.sleep") as sleep:
+            msg = llm.chat(self.config, self.messages)
+
+        self.assertIsNone(msg)
+        self.assertEqual(calls, ["m1", "m1", "m2", "m2"])
+        # 每个候选只在第一次空回复后退避一次
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                         [llm.REASONING_BACKOFF, llm.REASONING_BACKOFF])
+
 
 if __name__ == "__main__":
     unittest.main()

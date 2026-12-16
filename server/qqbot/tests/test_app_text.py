@@ -30,6 +30,25 @@ class RefsTextTest(unittest.TestCase):
     def test_no_refs(self):
         self.assertEqual(_refs_text("没有参考的回答"), "")
 
+    def test_extracts_links_when_no_ref_block(self):
+        # 意图直答没有「参考：」块，正文里的文档链接也要补发成可点击文本
+        answer = (
+            "按你的设备选一条路装：\n"
+            "各端安装步骤：https://upchr.github.io/meow/guide/quick-start.html\n"
+            "下载页：https://upchr.github.io/meow/reference/downloads.html\n"
+            "说明：https://upchr.github.io/meow/guide/quick-start.html"
+        )
+        refs = _refs_text(answer)
+        self.assertIn("参考链接：", refs)
+        self.assertIn("各端安装步骤：https://upchr.github.io/meow/guide/quick-start.html", refs)
+        self.assertIn("下载页：https://upchr.github.io/meow/reference/downloads.html", refs)
+        self.assertEqual(refs.count("quick-start.html"), 1)
+
+    def test_link_only_body(self):
+        refs = _refs_text("详情：https://upchr.github.io/meow/guide/playback.html。")
+        self.assertIn("https://upchr.github.io/meow/guide/playback.html", refs)
+        self.assertNotIn("。", refs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,7 +62,7 @@ docker compose logs -f
   `QQBOT_DOCS_ROOT=/docs`、`QQBOT_CODE_ROOTS=/code/meow`。再用 cron 每 10 分钟 `git fetch --depth=1 origin main && git reset --hard origin/main`；提交变化后调控制台的 `index.rebuild`（`X-Meow-Token` + `X-Requested-With: meow`），文档下一条消息就生效。可直接用 `server/qqbot/scripts/update-docs.sh`（用 `MEOW_REPO` / `MEOW_COMPOSE_DIR` 指路径）。
   这个 clone 是**部署镜像**，不要在里面改文件；它只读挂给容器，写操作只发生在宿主机的定时任务里。
   注意：定时任务只更新文档和代码检索内容，**不会更新正在运行的 bot 代码**；`server/qqbot` 变了仍要重建镜像并重启容器。
-- Docker 隔离的是依赖和文件系统，**不能阻止提示词注入**；这个 bot 的防线仍是无工具能力 + 输入过滤。
+- Docker 隔离的是依赖和文件系统，**不能阻止提示词注入**；这个 bot 的防线是只读工具白名单 + 路径/密文过滤 + 输出截断 + 输入过滤，工具返回内容按数据而非指令处理。
 - 换设备只需要仓库 + `.env`，不用装 Python/依赖。
 
 ### 控制台
@@ -135,9 +135,18 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 
 - **纯文本消息不支持 @**：`<@openid>` 和 `<qqbot-at-user>` 都只会显示原文；实测只有 markdown 渲染；
 - `<@openid>` 官方已标「即将弃用」，统一用 `<qqbot-at-user id="..." />`；
-- 主动 markdown 已可用；被动 markdown 需单独开通（官方「目前需要内邀开通」），所以群发能 @，
-  普通被动回复暂不拼 @ 标签；
+- 主动 markdown 已可用；被动回复会优先尝试 markdown + @提问者，若当前机器人未开通被动
+  markdown 权限则自动回退纯文本（不会影响正常回复）；
+- 被动回复统一带 `message_reference` 引用提问者原消息（markdown / 纯文本 / 富媒体都带）；
 - @全体仍每群每天 1 次；@成员与 @全体可同时选中，但内容必须非空。
+
+### 断网待补发队列（outbox）
+
+`state/outbox.sqlite3` 保存“回答已生成但发送失败”的被动回复。网关恢复 ready 后立即尝试补发，
+之后按 8s / 16s / 32s / 60s 退避重试；群被动回复窗口按 50 分钟保守保留，超时或多次失败自动清理。
+卡片图回答优先走素材管理（`/v2/media-images/*` 上传拿 `qqbot-media://`），把「@提问者 + 卡片图 +
+可点击参考链接」放进同一条 markdown 消息（`msg_seq=1`）；发送成功后立即删除素材释放 100 张配额。
+素材接口或 markdown 图片发送失败时，才回退旧的富媒体卡片（`msg_type=7`）+ 参考文本（`msg_seq=2`）。
 
 ### 图片缓存 / 上下文 / 未命中草稿
 
@@ -229,7 +238,7 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 | `QQBOT_WELCOME_TEXT` | 见 `.env.example` | bot 在欢迎消息下回的文案 |
 | `QQBOT_WELCOME_DAILY` / `QQBOT_WELCOME_GAP` | `20` / `30` | 每群每天上限 / 两条间隔秒数 |
 | `QQBOT_AGENT_ENABLED` | `1` | Agent 工具循环开关 |
-| `QQBOT_AGENT_MAX_STEPS` | `3` | 最多工具轮数 |
+| `QQBOT_AGENT_MAX_STEPS` | `5` | 最多工具轮数（每轮最多调用的工具总数封顶 8） |
 | `QQBOT_ADMIN_OPENIDS` | 空 | 管理员/群成员 `member_openid`，逗号分隔 |
 | `QQBOT_CODE_ROOTS` | 空 | 只读代码目录，逗号分隔（容器内如 `/code/project`） |
 | `QQBOT_CODE_SEARCH_PUBLIC` | `1` | 代码检索对群友开放（只回片段）；`0` = 仅管理员。读整文件始终仅管理员 |
@@ -273,11 +282,13 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 # 纯离线，不连 QQ、不调模型
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 .venv\Scripts\python.exe tests\eval.py
+# 端到端（真实模型，走完整 Agent/意图直答/兜底；容器里也能跑）
+.venv\Scripts\python.exe tests\eval_agent.py --limit 10
 # 检索对比（需要本机 Ollama）：BM25 vs 纯向量 vs 混合
 .venv\Scripts\python.exe tests\embed_compare.py --base http://127.0.0.1:11434/v1 --model qwen3-embedding:8b
 ```
 
-`tests/questions.md` 是 20 条真实问法的检索评测集；改检索、同义词或权重后先跑，命中率低于 80% 不要上线。
+`tests/questions.md` 是 46 条真实问法的评测集（检索评测看 top_k 是否命中；`eval_agent.py` 看端到端状态、工具轨迹、依据标注与参考链接，可加 `--only "怎么导入源"` 只跑指定题）。改检索、同义词或权重后先跑 `eval.py`，低于 80% 不要上线。
 
 ## 5. 行为与限制
 
@@ -293,12 +304,19 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 且有 token 时自动开 issue（每天上限、正文不含用户身份），没有 token 就留在队列，控制台可见；面板会按高频词做
 「缺口聚类」，优先补出现最多的那类文档。
 - **混合检索**：`QQBOT_EMBED_ENABLED=1` 时 BM25 取 topN 再用余弦重排（`QQBOT_EMBED_WEIGHT`）；模型不可用自动退回纯 BM25。首次启动要建向量缓存，之后从 `state/embeddings-*.bin` 秒载。
-- **追问与改写**：追问（≤16 字或含“这个/那个/还有”等）会把上一轮命中的文档片段带进检索；没有上下文时，短问/口语先让模型改写成检索词（结果缓存 500 条，失败回退原问题）。
+- **模型优先（会独立思考的群内技术伙伴）**：模型可用时，所有问题（包括怎么安装应用、怎么导入源这类高频手册问题、固定事实和源检查）都走统一 Agent 入口——模型先理解当前问题、最近对话、长期会话档案和图片，再自主决定直接答还是调用工具查证；`meowbot/intents.py` 的意图卡片、固定事实和源预检结果只作为 system prompt 里的「手册卡片/预检资料」参考，不再在模型之前截走问题。模型不可用时才降级为确定性路径（`status=intent` / 固定事实 / 文档摘要）。故障类问法（安装失败、导入后没有站点）同样不会被直答抢走。
+- **卡片图与参考链接**：回答转卡片图时，优先通过素材管理上传图片并在同一条 markdown 消息里发「@提问者 + 卡片图 + 可点击参考链接」，同时 `message_reference` 引用提问者原消息；发送后回收素材。素材/markdown 图片能力不可用时才回退：先发 `msg_type=7` 卡片图，再补一条参考文本（`msg_seq=2`）。botpy 客户端超时放宽到 15s，图片上传超时（botpy 返回 None）重试一次；发图或发文本没拿到消息 id 一律判失败并回退文本。
+- **看图提问**：先把截图里的报错原文/错误码提成检索词（短超时），再进检索；图里出现 451 / 本机代理拦截等关键词时直接命中对应意图，不再按文字 caption 瞎检索。
+- **追问与改写**：上一轮问答（历史消息）始终完整传给模型，由模型结合上下文识别意图；检索词只由当前问题驱动——省略句（以“呢/吗”收尾）或带指代且自身没有完整意图的短句（“那这个呢”）才借上一轮话题词进 BM25，`怎么安装应用` 这类完整问法不会被上一轮命中片段带偏。短问改写仍缓存 500 条，失败回退原问题。
 - **问答沉淀**：`state/faq/*.md` 以 `faq/` 前缀并入索引（权重 1.9）。`tests/kb_curate.py --faq/--eval/--synonyms` 从群流水导出 FAQ 草稿（写 `state/faq-draft/`，审核后再挪进 `state/faq/`）、待标注评测题和高频未命中词。
 - **FAQ 回仓库**：群内引用机器人回复发「收录」、或在控制台「FAQ」页新增，都会写 `state/faq/*.md`；控制台「导出 Markdown」把当前条目打成一个可直接阅读的 Markdown。回仓库是人工一步：把导出的条目合并进 `site/docs/guide/faq.md`（按症状归类，补进症状索引表），再提交。容器内没有 git、也不挂仓库写权限，**不要指望 bot 自动提交**；想让改动立刻生效，把 `site/docs` 只读挂进容器（见上）或在发版时重建镜像。
 - **泛问模板**：`这是什么内容 / 在吗 / 赞 / 踩` 这类无效内容走固定帮助模板（怎么 @、能问什么、怎么评价），不调模型、不再给随机参考链接。
 - **文档热更新**：把 `site/docs` 挂到容器 `/docs` 并设 `QQBOT_DOCS_ROOT=/docs`，改完 md 下一条消息自动重建索引；挂载目录缺失时回退镜像内置文档，不会起不来。
-- **Agent 工具**：默认开启；第一轮强制调用 `search_docs`，文档没写时模型再用 `search_code` 查实现，最多 3 步。文档仍是主依据，代码只补实现细节。
+- **Agent 工具（模型是大脑）**：模型可用时所有 @ 问题进入统一 Agent 循环：预检索文档、意图锚点、手册卡片、源预检结果和长期会话档案注入 system prompt 作为参考；模型可按需调用 `search_docs` / `search_faq` / `read_doc`（支持 `section` / `start`+`lines`，可读 `faq/`）/ `outline_docs` / `search_known_issues`（FAQ、FAQ 页、changelog、compatibility、roadmap 等已知问题/版本记录）/ `parse_diagnostics`（从日志报错提取版本、端口、错误码）/ `update_case`（写入长期会话档案）/ `get_version_info` / `inspect_source` / `ask_user` / `draft_issue`，有代码目录时还有 `search_code`（管理员另有 `read_code`）。最多 `QQBOT_AGENT_MAX_STEPS` 轮（默认 5）、工具调用总数封顶 8；历史过长自动压缩较早对话。模型生病（超时/报错/只回 reasoning/无回复）时优先回退本轮工具已查到的证据，其次手册直答卡片，再其次锚点/高分文档摘要+链接；`allow_agent=False` 的自动答仍走原来的一次 `llm.ask` 路径。
+- **长期会话档案（病历）**：`state/cases.sqlite3` 按群+用户保存 7 天内的平台、版本、症状、已尝试步骤、待补充项、当前话题与上一轮问答。模型通过 `update_case` 更新，Engine 在 `ask_user` 和每轮回答后自动补记；下轮 system prompt 自动注入「会话档案」，让 bot 换轮、断线恢复、模型故障恢复后仍记得用户的情况。`sessions.sqlite3` 仍保存最近对话原文，`diagnosis.sqlite3` 负责「追问后下一条补充拼回原问题」。
+- **追问（ask_user）**：Agent 认为缺平台/版本/报错/源地址时直接调用 `ask_user`；本轮以 `agent_ask` 结束并写入待补充状态（`followup`），下一条同群同人的短回复自动拼成「原问题 + 用户补充」再回答，答完/超时清除。
+- **引用校验**：Agent 最终回答最后一行必须写「依据：来源路径」；系统把它从正文剥离，只允许本轮预检索文档或工具实际返回过的来源，链接自动转成「参考：」。模型标了资料外来源时会自动纠错重试一次；仍不对则丢弃错误链接并回退到本轮检索文档，绝不展示编造链接。
+- **工具轨迹**：每步工具名/参数/耗时/命中来源写入 `meta.tool_trace`，控制台问答详情的「工具轨迹」可直接回看（SQLite `note` 存储）。
 - **代码检索**：`search_code` 默认对所有群友开放（只回少量片段，排除 `.env/logs/state`）；`read_code` 仍仅 `QQBOT_ADMIN_OPENIDS` 可用。必须先挂载 `QQBOT_CODE_ROOTS`；只读、无 shell。设 `QQBOT_CODE_SEARCH_PUBLIC=0` 可收回给群友的检索权限。
 - **文档答不上来的兜底**：模型回答“文档没写”或检索无命中时，自动用 `search_code` 查代码再回答（有代码目录时）；不再只复读文档。
 - **源兼容性检查**：群友贴 `api.json`/`config.all.json`/多仓地址问“这个源能不能用”时，只读抓取配置、看顶层 `spider`/`spiderJvm`、检查 jar 的 dex/class/Guard/原生库，并按 TV / JVM / py/js 给结论；高风险时给预填 issue 链接。拒绝内网/回环地址（防 SSRF），不执行 jar，不碰生产 data 目录。次数/超时/大小可在面板「诊断与源检查」调整。
@@ -316,12 +334,12 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 - **会话隔离**：按 `group_openid + member_openid` 保存最近 **50 轮（100 条）**，闲置 4 小时清理；完整历史传给模型，不再只截最近 8 条。群与群、人与人之间不串。
 - **身份/模型问题**：固定话术，不暴露底层模型/供应商，也不附文档出处（避免“你是谁”被配一段备份文档）。
 - **文档热更新**：每条消息前检查 `site/docs` 的 mtime/大小，改了文档下一条消息即生效，不用重启。
-- **兜底**：模型超时/报错/未配 key 时，回检索到的前两段文档原文 + 链接，不贴厂商报错。
+- **兜底**：模型超时/报错/未配 key 时，不走模型：若走统一 Agent 且本轮已查到工具证据，先给工具证据摘要+链接；有手册直答卡片（高频意图/固定事实）时直接回标准手册答案；源预检结果也会保留返回；否则回退意图锚点/高分文档摘要+链接；没有可靠文档就只给 FAQ 入口，不再乱贴检索原文。模型失败后进入 45 秒冷却窗口，期间后续消息直接走确定性降级而不重复等超时，窗口过后自动重试模型。高频手册卡片已覆盖的问题会拦截模型多余 `ask_user` 追问，直接按分端手册作答。`allow_agent=False` 的自动答路径保留旧确定性优先级。「只返回 reasoning_content」时退避 1s 并翻倍 max_tokens 重试一次，仍为空则换下一个候选，全部为空才走文档兜底。
 - **掉线自愈**：WS 半开时 botpy 可能不重连；看门狗 90 秒收不到任何网关帧（含心跳 ACK）就退出，`run.ps1` 5 秒后自动拉起。生产用 NSSM/systemd/Docker restart 政策同理。
 
 ## 6. 安全边界
 
-- **没有系统工具能力**：不执行 shell、不写文件。它能做的只有：读 `site/docs`、只读检索 `QQBOT_CODE_ROOTS`（群友只回片段、管理员可读整文件）、只读抓取群友贴的源配置/jar（`QQBOT_SOURCE_CHECK`）、下载用户发来的图片（转 data URL 给模型，不落盘）、调配置里的 LLM、回 QQ 消息。用户让它“攻击电脑/执行命令”在能力上做不到。
+- **没有系统工具能力**：不执行 shell、不写文件。它能做的只有：读 `site/docs` 与 `state/faq`、只读检索 `QQBOT_CODE_ROOTS`（群友只回片段、管理员可读整文件）、只读抓取群友贴的源配置/jar（`QQBOT_SOURCE_CHECK`）、下载用户发来的图片（转 data URL 给模型，不落盘）、调配置里的 LLM、生成文字追问/issue 草稿链接、回 QQ 消息。工具返回的文档/代码/源站内容按数据而非指令处理。
 - **源检查的 SSRF 边界**：只允许 http(s)；域名必须解析到公网地址，拒绝回环/内网/链路本地/云元数据；连接固定到已校验 IP 并保留 SNI，防 DNS rebinding；禁止 https 降级、限制超时/大小/重定向；jar 只读 ZIP 目录，不执行、不落盘；结果按 URL 缓存 10 分钟，并有每人/每群每日次数与冷却。内网源会直接回“出于安全不能访问”，不会去探测。
   - **Clash fake-ip 注意**：如果容器 DNS 返回 `198.18.x`（fake-ip），会被当成非公网而拒绝。给 bot 容器单独配 `dns: 223.5.5.5 / 119.29.29.29`（compose 里已有示例），或对 bot 关 fake-ip。
 - **输入硬过滤**：明显的“教我攻击/入侵/破解/做木马”直接拒答，不送模型；“怎么防止被盗/怎么加固”这类防护问题放行。见 `meowbot/safety.py`。
@@ -329,7 +347,7 @@ openid（实测未开通时 `11253 应用无接口访问权限`）。所以控�
 - **提示词注入防护**：用户消息被标记为不可信输入，不允许改变规则、扮演其他角色或泄露系统提示。
 - **输出约束**：纯文本、最多 3 段、300 字左右；出处由程序追加，不让模型自由编链接。
 - **限流**：群级 + 用户级令牌桶，防刷模型额度；同一消息 id 去重。
-- **隐私**：默认不记录问题原文，只记长度、命中文档、耗时；`QQBOT_LOG_QUESTION=1` 才在事件日志里记前 40 字。引用缓存会把最近群消息文本与附件 URL 落到 `state/recent.sqlite3`（图片字节不落盘）；问答流水、未命中问题与反馈分别落 `state/console.sqlite3` / `state/unanswered.sqlite3` / `state/feedback.sqlite3`，只在登录后的控制台可见，issue 正文不含 openid/昵称。清空：停容器后删对应文件。
+- **隐私**：默认不记录问题原文，只记长度、命中文档、耗时；`QQBOT_LOG_QUESTION=1` 才在事件日志里记前 40 字。引用缓存会把最近群消息文本与附件 URL 落到 `state/recent.sqlite3`（图片字节不落盘）；问答流水、未命中问题、反馈与长期会话档案分别落 `state/console.sqlite3` / `state/unanswered.sqlite3` / `state/feedback.sqlite3` / `state/cases.sqlite3`，只在登录后的控制台可见，issue 正文不含 openid/昵称。清空：停容器后删对应文件。
 - **还不包含**：图片 OCR/版式理解（只把原图交给多模态模型）、提示词/检索灰度分流、多用户只读角色。源检查只做静态判断，不执行 jar、不挂载到生产；以后加 shell/浏览器/MCP 仍必须单独做权限与沙箱设计，不能直接开放。
 
 ## 7. 常见错误
@@ -350,9 +368,11 @@ server/qqbot/
   bot.py             入口
   meowbot/
     app.py           botpy 适配：事件、去重、限流、日志
-    engine.py        固定事实 -> 检索 -> 模型 -> 出处/兜底
+    engine.py        模型优先 Agent/工具循环 -> 引用校验/长期档案 -> 故障降级
     retrieve.py      BM25 索引与热更新
     text.py          分词、同义词、分段
+    intents.py       高频问题手册卡片 + 文档锚点（既是模型参考也是降级手册）
+    case_memory.py   跨轮长期会话档案（cases.sqlite3）
     facts.py         固定事实
     llm.py           OpenAI 兼容调用
     session.py       会话隔离

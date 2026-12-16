@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://upchr.github.io/meow/">Docs</a>
   ·
-  <a href="https://github.com/upchr/meow/releases">Downloads</a>
+  <a href="https://github.com/upchr/meow/releases/latest">Download</a>
   ·
   <a href="#community">Community</a>
   ·
@@ -19,14 +19,19 @@
 # Meow
 
 > **⚠️ AI end-to-end development notice**
-> Code, documentation, tests and releases in this project are developed with AI end-to-end involvement and may contain changes that were not reviewed line by line by a human. Evaluate upgrade risks yourself: back up data, verify in a test environment, and only then use it in production.
+> Code, documentation, tests and releases in this project are developed end-to-end with AI assistance, and the author has limited capacity to verify every release. Evaluate upgrade risks yourself: file an issue if you hit a problem, or roll back to an earlier version.
 
 A cross-platform media client: **phone, desktop, TV and NAS share the same sources and playback progress**, with danmaku, live TV, a personal media library, in-app casting and DLNA casting.
 
-One JVM host plus one spider jar serves the browser, Windows / macOS desktop, iOS and Android TV at the same time. The backend loads third-party content sources, aggregates search and danmaku, and proxies playback; all clients share the same Vue frontend.
+One JVM host plus one spider jar serves the browser, Windows / macOS desktop, iOS and Android TV at the same time. The backend loads third-party content sources, aggregates search, danmaku and proxied playback; all clients share the same Vue frontend, with unified features and styling.
 
-> **This project ships no content sources. You are responsible for the compliance of what you import.**
-> Media, site configs and danmaku all come from third parties and are imported by you; this project only provides playback and loading capabilities.
+> This project ships no content sources. You are responsible for the compliance of what you import. Media, site configs and danmaku all come from third parties and are imported by you; this project only provides playback and loading capabilities.
+
+<p align="center">
+  <img src="site/docs/public/screenshots/preview-1.jpg" width="32%" alt="Home · Continue watching and categories" />
+  <img src="site/docs/public/screenshots/preview-4.jpg" width="32%" alt="Player · Danmaku and episodes" />
+  <img src="site/docs/public/screenshots/preview-2.jpg" width="32%" alt="Search · Multi-source results" />
+</p>
 
 ```
 Browser / PC / TV / phone / NAS ──→ one JVM host + one spider jar + one set of config semantics
@@ -34,48 +39,61 @@ Browser / PC / TV / phone / NAS ──→ one JVM host + one spider jar + one se
                 └─→ all clients share the same Vue frontend (features and styling)
 ```
 
-The version number is in [`client/package.json`](client/package.json).
+---
+
+## What it does
+
+| Area | Capability |
+|---|---|
+| Cross-device state | Favorites, progress, history, watch stats and preferences sync across devices; WebDAV backup and restore |
+| Browse & search | Home recommendations, categories, detail pages, aggregated search, search history, favorites and follow-up updates |
+| Playback | HLS/DASH, resolved playback, automatic/manual line switching, resume, speed control, intro/outro skip, subtitles, picture-in-picture, DLNA |
+| Danmaku & live | Multi-source danmaku fallback, blocking and density control, live channel switching, auto-skip of dead channels, IPTV m3u/txt |
+| Library & cache | WebDAV / local / SMB library, poster scraping, single-episode / whole-season offline cache, resumable downloads |
+| Sources & config | CatVod spider jar, drpy JS, Apple CMS, multi-repo index, `/config.json` import; site health and disable |
+| Settings & AI | Appearance / network / danmaku / playback / search / data maintenance; AI assistant (rules + retrieval + model layer) |
+| Client forms | Web: four containers; PC: plugins + built-in MCP; TV: on-device gateway + remote navigation + QR config, and the same APK also installs on Android phones / tablets |
+
+Known limitations:
+
+- **Source freshness**: many playback URLs are bound to client IP and expire within minutes.
+- **Line liveness**: upstream sources often die entirely; manual line switching is required.
+- **type 0 sources**: need browser-side resolution; the backend has no WebView, so unsupported on Web.
+- **Multiple qualities**: only a "try another quality" option on the playback-failure page; no persistent selector.
+- **Some projectors**: aggregated search may crash on Android 9 / armeabi-v7a devices; not fixed yet.
 
 ---
 
-## Background
+## Download & install
 
-Content sources (spiders) are distributed as jars by third parties; every platform used to need its own loader. This project extracts the "host" once and reuses it across all clients:
+All installers are on [GitHub Releases · latest](https://github.com/upchr/meow/releases/latest) (`latest` always points to the newest release). Pick by device (the docs site is in Chinese):
 
-| Client | Where the backend runs | How spider is loaded |
+| Device | What to get | How to install |
 |---|---|---|
-| **Web** | Inside a Docker container (standalone apiserver service) | JVM `classpath` (`Class.forName`) |
-| **PC** | A sidecar process started with the app | Same as above |
-| **TV** | None (the client executes locally) | `DexClassLoader` |
+| NAS / server / browser | Nothing to download: run the backend with Docker, open `http://<host>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
+| fnOS (Feiniu) | `MeowTV_01_fnos_x86_*.fpk` / `MeowTV_01_fnos_arm_*.fpk` | [fnOS guide](https://upchr.github.io/meow/guide/fnos.html) |
+| Windows | `MeowTV_04_win_setup_*.exe` (installer) / `MeowTV_04_win_portable_*.zip` (portable) | [PC guide](https://upchr.github.io/meow/guide/pc.html) |
+| macOS | `MeowTV_05_macos_arm64_*.dmg` (Apple silicon) / `MeowTV_05_macos_x64_*.dmg` (Intel) | [macOS guide](https://upchr.github.io/meow/guide/macos.html) |
+| iPhone / iPad | `MeowTV_03_ios_*.ipa` (unsigned; self-sign required) | [iPhone / iPad guide](https://upchr.github.io/meow/guide/ios.html) |
+| Android TV / projector / phone | `MeowTV_02_tv_*.apk` | [TV guide](https://upchr.github.io/meow/guide/tv.html) |
 
-> **The spider jar and site config come from a "Source Pack"; the repository bundles none of them.**
-> - **Single entry**: `config.all.json`, where the top-level `spider` points to a **CatVod dex jar**
->   (a ZIP containing `classes.dex`, URL carrying `;md5;<32 hex>`).
-> - **Fongmi / TVBox / Meow TV**: load that dex directly; when a site has no `jar`, fall back to the top-level
->   `spider`, so you don't repeat the jar for every `csp_` site.
-> - **Meow JVM** (Docker / PC / self-hosted backend): import the same config directly; without `spiderJvm`
->   the import step runs `Dex2Jvm` to convert dex to class and cache it. `spiderJvm` is an optional
->   JVM optimization / legacy compatibility field, not a required artifact.
-> - Rules, validation scripts and OECT source-service deployment: [`deploy/source-pack/`](deploy/source-pack/README.md)
->   and [`deploy/SOURCE_PACK.md`](deploy/SOURCE_PACK.md).
-> - Import entry: Web/PC Settings → "Search & Sources" → "Configure Source"; TV Settings → "Local Execution" → fill in the config URL and tap **"Import to device"**;
->   scanning a QR code from your phone pushes the **backend address + config URL** to TV (backend mode).
-> - Host the source pack on a private Release / NAS / object storage; the repo keeps only loaders, sample configs and build scripts.
-> - **PC installers and public Releases bundle no source pack**: a fresh install is an empty shell; import a source pack to restore jar-based sites.
+Not sure which one? See [Quick start · choose a route](https://upchr.github.io/meow/guide/quick-start.html). Full asset list and checksums: [Downloads & versions](https://upchr.github.io/meow/reference/downloads.html).
 
-### Supported source formats
+> After startup, import your own source config in Settings; the project ships no sources.
 
-No sources are bundled, but common ecosystem formats can be imported — CatVod / TVBox / Fongmi spider jars, drpy scripts, Apple CMS configs, etc.:
+For build, source-pack and deployment details, see the [docs site](https://upchr.github.io/meow/).
 
-| Format | Loading method |
-|---|---|
-| CatVod spider jar (`csp_*`) | JVM `Class.forName` / TV `DexClassLoader` |
-| drpy `.js` | external Node runtime in `server/drpy` |
-| Apple CMS direct (`type: 1`) | fetched via the CMS protocol |
-| Multi-repo index (`{"urls":[...]}`) | probes each repo's availability; repo list persists and can be switched with one tap (one active at a time) |
-| `/config.json` | CatVod export config; imports sites / live / parse tables |
+---
 
-Sources are prepared by you; the repo ships no site config, spider jar or third-party token.
+## Source packs
+
+Source packs are prepared by you; the repo ships no site config, spider jar or third-party token. Supported: CatVod / TVBox / Fongmi spider jars, drpy `.js`, Apple CMS direct, multi-repo index and `/config.json`.
+
+Ready-made aggregated sources, source-service mirrors, import steps and validation scripts:
+
+- [Import source pack](https://upchr.github.io/meow/guide/source-pack.html)
+- [Source service & ecosystem](https://upchr.github.io/meow/ecosystem/source-service.html)
+- [`deploy/source-pack/`](deploy/source-pack/README.md)
 
 ---
 
@@ -88,171 +106,78 @@ meow/
 │   ├── apps/desktop/   Tauri 2 shell
 │   ├── apps/tv/        Android WebView shell + on-device ExoPlayer + local jar execution
 │   └── brand/          single source of icons (SVG) + generation scripts
-├── server/          backend host
-│   ├── host/src/       ApiServer.java + routes/ + 51 android.* stubs + core/
-│   ├── host/libs/      10 public dependency jars (spider.jar must be supplied / imported)
-│   ├── drpy/           external drpy Node runtime (packaged as a plugin)
-│   ├── plugin-manifests/  plugin manifest templates
-│   └── build-plugin*.ps1  plugin builds (fat jar + jlink JRE)
-├── site/            docs site (VitePress): guide/ + ecosystem/ + reference/ + dev/
-├── deploy/          deployment & release (3 Dockerfiles + 4 compose files, incl. clone-free standalone + scripts)
-└── data/            runtime data (apiserver and danmu are mounted separately)
+├── server/          backend host, drpy runtime, plugin builds
+├── site/            docs site (VitePress)
+├── deploy/          Docker, compose, standalone and release scripts
+└── data/            runtime data mount
 ```
 
 `node_modules/`, `build/`, `data/` and other local artifacts are not committed.
 
 ---
 
-## Features
+## Acknowledgements & upstream
 
-Current capabilities (see [Releases](https://github.com/upchr/meow/releases) for specific versions):
+This project stands on the shoulders of these open-source projects. They are grouped by how their work is used; each licence and attribution belongs to its original authors.
 
-| Area | Capability |
-|---|---|
-| Browse & search | Home recommendations, paginated categories, detail pages, aggregated search (adaptive budget / skip dead sources / result cache), search history, favorites and follow-up updates |
-| Playback | HLS/DASH, `parse=1` resolution (type 1/4), manual/auto line switching, resume, 0.5–3x speed, intro/outro/mid-roll skip, episode autoplay, subtitles (SRT/ASS/HLS embedded), PiP, DLNA casting, stall & 404 watchdog |
-| Danmaku | Multi-source fallback (configurable order), manual search, block/density/opacity/size/speed, local cache, 60fps canvas, prefetch at credits |
-| Live TV | Site aggregation + IPTV m3u/txt, channel switching, auto-skip dead channels, left/right line switching |
-| Library & cache | WebDAV / local / SMB library, Range passthrough, on-demand HLS transcode, poster scraping; per-episode/whole-season offline cache, resumable download, offline-first |
-| Cross-device state | Favorites / progress / history / watch stats / preferences sync; WebDAV backup & restore (snapshot, not real-time) |
-| Sources & config | Multi-repo config import (probe + auto backup), site health / disable / batch management, secure DNS/DoH, drpy JS runtime |
-| Settings & AI | Appearance / network / danmaku / playback / search / data maintenance; AI assistant (rules + semantic tools + model layer) |
-| Client forms | Web: four containers; PC: plugins + built-in MCP + in-app update; TV: on-device gateway with 41 routes + DexClassLoader + remote navigation + QR config + remote debugging (**the same APK also installs on Android phones / tablets**, with touch portrait layout) |
+### A. Code derived from / embedded components
 
-Known limitations:
+The following projects' code or build output is included directly in this project (some are under copyleft terms that apply when you redistribute derivatives):
 
-- **Source freshness**: many playback URLs are bound to client IP and expire within minutes.
-- **Line liveness**: upstream sources often die entirely; manual line switching is required.
-- **Sources needing browser resolution (type 0)**: the backend has no WebView; unsupported on Web.
-- **Multiple qualities**: only a "try another quality" exit on the playback-failure page; no persistent selector.
-- **Projectors (Android 9 / armeabi-v7a)**: aggregated search can still crash the process; unfixed.
-
----
-
-## Getting started
-
-> After startup, import your own source config in Settings; the project ships no sources.
-
-### Web (Docker, four containers)
-
-**Use published images** (recommended, no source needed):
-
-```bash
-cd deploy/docker
-cp .env.example .env
-docker compose up -d
-# open http://localhost:30010 in your browser
-```
-
-**Or don't even clone**: download the standalone compose file and start (defaults are inlined, no `.env` needed; data lands in `./data` next to it):
-
-```bash
-mkdir meow && cd meow
-curl -O https://upchr.github.io/meow/docker-compose.yml
-docker compose up -d
-```
-
-**Build from source**:
-
-```bash
-cd deploy/docker && docker compose -f docker-compose.build.yml up -d --build
-```
-
-| Container | Contents | Port |
+| Project | Used for | License |
 |---|---|---|
-| `web` | nginx + static files (**no JVM**) | 30010 |
-| `apiserver` | JVM + spider jar + ffmpeg (**no nginx**) | 30011 (localhost by default) |
-| `drpy` | Node runtime for `.js`/drpy sources | 30013 |
-| `danmu_api` | Danmaku aggregation (optional) | 30012 (localhost by default) |
+| [Fongmi/TV](https://github.com/Fongmi/TV) | `com/github/catvod/` derived source and QuickJS wrapper, TV contract (nine fields of `/config.json`, `spider;md5` semantics) | GPL-3.0 |
+| [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | Danmaku aggregation protocol and binary payloads, two-stage danmaku fetch | AGPL-3.0 |
+| [FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider) | spider jar class structure and `Class.forName` dynamic loading model | — |
+| [pxb1988/dex2jar](https://github.com/pxb1988/dex2jar) | dex→class conversion for loading external source packs on the JVM (`Dex2Jvm` and bundled tools) | Apache-2.0 |
 
-Both `web` and `apiserver` include **amd64 + arm64**; Docker picks the host architecture automatically.
-Don't drop `drpy`: large configs contain hundreds of `.js` sites, which would all be marked "unavailable" without it.
+<details>
+<summary><strong>B. Third-party runtimes distributed with packages</strong> (click to expand)</summary>
 
-Need a ready source distribution point (serving `config.all.json` to TV / Fongmi)? Run the community source-service image
-`chrplus/meow-sources` (five default repos, 349 site entries / 344 unique, separate version line). See the docs site's "Ready-made source service image" in
-[Import Source Pack](https://upchr.github.io/meow/guide/source-pack.html#现成的源服务镜像).
+The following runtime binaries are distributed with the installers of each client (taken from upstream releases or built with upstream scripts); this project does not modify their licence terms:
 
-Combine as needed:
+| Project | Used for | License |
+|---|---|---|
+| [Oct4Pie/lib-openjdk-9-ios](https://github.com/Oct4Pie/lib-openjdk-9-ios) | iOS JVM (OpenJDK 9 Zero static library), forked from openjdk/mobile | GPLv2+CPE |
+| [openjdk/mobile](https://github.com/openjdk/mobile) | Upstream source of the JVM above | Dual licence |
+| [nodejs-mobile/nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile) | TV `:node` process and iOS drpy / danmaku runtime | MIT |
+| [beeware/Python-Apple-support](https://github.com/beeware/Python-Apple-support) | Prebuilt CPython for iOS / TV (`.py` extension sources) | PSF |
+| [videolan/vlc](https://github.com/videolan/vlc) | iOS native player MobileVLCKit | LGPL |
 
-```bash
-docker compose up -d                             # all four
-docker compose up -d apiserver drpy danmu_api    # backend only (for TV / other clients)
-docker compose up -d web                         # frontend only (connect to a remote backend)
-```
+> Full licences and notices for the runtimes shipped with each client are in `client/apps/ios/THIRD-PARTY-NOTICES.md`.
 
-To run only the frontend against another backend: set `MEOW_APISERVER=http://192.0.2.10:30011` in `.env`, then `up -d web`.
+</details>
 
-### PC
+<details>
+<summary><strong>C. Read-only references</strong> (click to expand)</summary>
 
-Requires Rust + MinGW (no MSVC):
-
-```bash
-rustup toolchain install stable-x86_64-pc-windows-gnu
-winget install BrechtSanders.WinLibs.POSIX.UCRT
-
-cd client && pnpm install
-cd apps/desktop
-powershell -ExecutionPolicy Bypass -File ./build-gnu.ps1 --bundles nsis
-```
-
-Output: `client/apps/desktop/src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/`
-
-> Build the backend plugin first (`server/build-plugin.ps1`);
-> `tauri.conf.json`'s `bundle.resources` points to `server/build/plugins/apiserver/*`.
-
-### Local development
-
-```bash
-# backend (one of two terminals)
-cd server && powershell -ExecutionPolicy Bypass -File ./build-plugin.ps1
-# or quick version:
-cd server/host && ./build.bat && ./start-api.bat      # → 127.0.0.1:9979
-
-# frontend hot reload
-cd client && pnpm install && pnpm dev                 # → localhost:5173
-```
-
-Vite proxies `/api` to `127.0.0.1:9979`, so there is no CORS issue in the browser.
-
----
-
-## Reference projects
-
-The following projects are reference-only for protocols, contracts and interactions — not runtime dependencies:
+The following projects are used only as protocol / contract / interaction references, not as runtime dependencies; the public repo contains none of their source:
 
 | Project | Referenced for |
 |---|---|
-| [Fongmi/TV](https://github.com/Fongmi/TV) | TV contract: nine fields of `/config.json`, `spider;md5` semantics, five `ParseJob` modes, three-state `Site` switch |
-| [Fongmi/CatVodSpider](https://github.com/Fongmi/CatVodSpider) | spider jar class structure and `Class.forName` dynamic loading model |
-| [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | Danmaku aggregation protocol, `SOURCE_ORDER`, two-stage (candidate JSON → XML) |
-| [motao123/webtv](https://github.com/motao123/webtv) | Android client source management, live TV and drpy support mechanisms |
-| [xyoye/DanDanPlayForAndroid](https://github.com/xyoye/DanDanPlayForAndroid) | Danmaku track scheduling and density control interactions |
-| [l429609201/misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server) | Danmaku service protocol differences |
-| [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) | Line selection rules, season-aware relevance filtering, SSRF normalization (rewritten) |
-| [MoonTechLab/LunaTV](https://github.com/MoonTechLab/LunaTV) | Idea of user-scoped storage interfaces (rewritten) |
-| [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) | Three-level TV back-key semantics, long-press repeat, arrow-key blocking while controls are visible |
+| [xyoye/DanDanPlayForAndroid](https://github.com/xyoye/DanDanPlayForAndroid) | Danmaku track scheduling and density control |
+| [LibreSpark/LibreTV](https://github.com/LibreSpark/LibreTV) | Line selection rules and season-aware filtering ideas |
+| [MoonTechLab/LunaTV](https://github.com/MoonTechLab/LunaTV) | User-scoped storage interface ideas |
+| [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) | Three-level TV back-key semantics, long-press repeat, control-bar visibility |
+| [l429609201/misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server) | Danmaku service protocol comparison |
+| [motao123/webtv](https://github.com/motao123/webtv) | Android client source management, live TV and drpy support comparison |
+| [Nwflower/Reims-Go](https://github.com/Nwflower/Reims-Go) | macOS virtual build machine setup |
+| [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) | QQ group bot approach (deployed separately, not in this repo) |
 
-> These projects are read-only references in private development; the public repo contains none of their source.
+> Thanks to all the projects above, and to the many open-source works that provided reference without individual attribution.
 
----
-
-## Ecosystem links
-
-| Project | Description |
-|---|---|
-| [youhunwl/TVAPP](https://github.com/youhunwl/TVAPP) | A collection of Android TV box apps — media, live TV, karaoke, tools, games — with TVBox / media-warehouse interface configs |
+</details>
 
 ---
 
 ## License
 
 This project is open source under [GNU General Public License v3.0](LICENSE) (GPL-3.0-only):
-you may freely use, modify, distribute and use it commercially; when distributing you must provide the corresponding source,
-retain copyright and license notices, and license derivative works under the same license.
 
-The "Meow / 猫窝" name and icons are not covered by the GPL; modified versions must use a different name and icon.
-
-This project ships no content sources; you are responsible for the compliance of what you import.
+- Free to use, modify and distribute, including commercial use.
+- When distributing, you must provide the corresponding source code, retain copyright and license notices, and license derivative works under the same license.
+- The "猫窝 / Meow" name and icons are not covered by the GPL; modified versions must use a different name and icon.
+- This project ships no content sources; you are responsible for the compliance of what you import.
 
 ---
 

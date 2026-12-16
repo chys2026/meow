@@ -77,10 +77,12 @@ class Facts:
                 r"什么版本|最新版|最新版本|当前版本|版本号|更新到|更新了吗|怎么更新|如何更新",
                 f"当前文档对应版本：v{self.version}\n"
                 f"更新说明：{self.changelog}\n"
+                f"升级步骤：{self.site}guide/upgrade.html\n"
                 f"下载页：{self.downloads}",
             ),
             (
-                r"下载|安装包|在哪下|哪里下|安装程序",
+                # 「离线缓存 / 下载整季 / 下载到本机」问的是片库缓存，不是去哪下载安装包
+                r"^(?![\s\S]*(离线|缓存|整季|到本机|原文件|片库))[\s\S]*(下载|安装包|在哪下|哪里下|安装程序)",
                 f"下载页：{self.downloads}\n"
                 "按平台选一个包（Windows / macOS / 安卓 / iOS / TV / 飞牛 / Docker），"
                 "同一平台不要重复装。",

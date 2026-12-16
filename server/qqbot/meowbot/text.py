@@ -50,15 +50,29 @@ QUERY_SYNONYMS = {
     "片库": "片库 媒体库 扫描 海报",
     "转码": "转码 直连 卡顿 硬解",
     "遥控": "遥控器 焦点 返回键 按键",
+    "哪些平台": "兼容性 端支持 应用 端能力",
+    "支持哪些": "兼容性 端支持",
+    "安装应用": "安装 客户端 下载 快速开始",
+    "在线更新": "升级 更新 更新中心",
+    "离线": "离线缓存 缓存 下载到本机 离线播放 我的缓存",
+    "整季": "缓存 下载整季 缓存整季",
+    "源地址": "源配置历史 检查更新 刷新源地址 导入 源包",
+    "不见了": "源配置历史 上一次配置 撤回 备份 恢复",
 }
 
 
-def tokenize(text: str) -> list[str]:
-    """中文按 bigram + 单字，英文/数字按词；虚词碎片在入口就滤掉。"""
+def tokenize(text: str, unigrams: bool = False) -> list[str]:
+    """中文按 bigram（可选单字），英文/数字按词；虚词碎片在入口就滤掉。
+
+    默认不再索引/匹配中文单字：单字命中噪声太大（例如“怎么安装应用”的“装”
+    会把“伪装配置”顶上来）。只有整句切不出一个 bigram 时，调用方才传 unigrams=True。
+    """
     text = text.lower()
     words = [w for w in re.findall(r"[a-z0-9]+", text) if not _is_noise(w)]
     zh = re.findall(r"[\u4e00-\u9fff]", text)
-    grams = ["".join(zh[i : i + 2]) for i in range(len(zh) - 1)] + zh
+    grams = ["".join(zh[i : i + 2]) for i in range(len(zh) - 1)]
+    if unigrams:
+        grams += zh
     return [t for t in (words + grams) if not _is_noise(t)]
 
 

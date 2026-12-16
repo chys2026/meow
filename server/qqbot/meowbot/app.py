@@ -24,6 +24,7 @@ from .alerts import AlertService
 from .announce import AnnouncementService, AnnouncementStore
 from .autoanswer import AutoAnswerer, AutoDecisionStore
 from .cache import CachedMessage, RecentMessages
+from .case_memory import CaseStore
 from .console import _group_name
 from .config import Config
 from .diagnosis import DiagnosisStore
@@ -38,6 +39,7 @@ from .interactions import InteractionStore
 from .members import MemberStore
 from .session import SessionStore
 from .notify import Notifier
+from .outbox import OutboxStore
 from .payload import msg_idx as payload_msg_idx
 from .payload import normalize_attachments, quoted_from_elements, reference
 from .ratelimit import Limiters
@@ -144,14 +146,42 @@ def _pending_is_new_question(text: str) -> bool:
     return bool(_NEW_QUESTION_RE.search(t))
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"'（）()【】]+")
+_REF_LABEL_STRIP = " ：:，,-—·"
+
+
 def _refs_text(text: str) -> str:
-    """从回答里抽出「参考：」块，给图片消息补一条可点击的链接文本。"""
-    idx = (text or "").rfind("参考：")
-    if idx < 0:
+    """从回答里抽出「参考：」块，给图片消息补一条可点击的链接文本。
+
+    意图直答 / 固定答案没有「参考：」块，正文里带文档链接时也要补一条，
+    否则卡片图里的链接点不了、群友只能手打。
+    """
+    body = text or ""
+    idx = body.rfind("参考：")
+    if idx >= 0:
+        block = body[idx:].strip()
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        return "\n".join(lines)[:500]
+    lines = []
+    seen: set[str] = set()
+    for raw in body.splitlines():
+        line = raw.strip()
+        match = _URL_RE.search(line)
+        if not match:
+            continue
+        url = match.group(0).rstrip("，。；、,.;:：）)")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        label = line[: match.start()].strip(_REF_LABEL_STRIP)
+        if len(label) > 20:
+            label = label[:20] + "…"
+        lines.append(f"{label}：{url}" if label else url)
+        if len(lines) >= 4:
+            break
+    if not lines:
         return ""
-    block = text[idx:].strip()
-    lines = [line.strip() for line in block.splitlines() if line.strip()]
-    return "\n".join(lines)[:500]
+    return ("参考链接：\n" + "\n".join(lines))[:500]
 
 
 class SeenSet:
@@ -194,6 +224,7 @@ class MeowClient(botpy.Client):
         diagnosis=None,
         members=None,
         image_store=None,
+        outbox=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -210,11 +241,15 @@ class MeowClient(botpy.Client):
         self.diagnosis = diagnosis
         self.members = members
         self.images = image_store
+        self.outbox = outbox
         if self.auto is not None:
             self.auto.sender = self._send_auto
         self._notify_task = None
         self._brief_task = None
         self._alert_task = None
+        self._outbox_task = None
+        self._mention_markdown_ok = True
+        self._markdown_image_ok = True
         self.seen = SeenSet()
         self.recent = RecentMessages(
             config.state_dir / "recent.sqlite3",
@@ -257,6 +292,78 @@ class MeowClient(botpy.Client):
             self._alert_task = asyncio.create_task(
                 AlertService(self.config, self.settings, self.status).run(self._send_active)
             )
+        if self.outbox is not None and (
+            self._outbox_task is None or self._outbox_task.done()
+        ):
+            self._outbox_task = asyncio.create_task(self._outbox_loop())
+
+    async def _outbox_loop(self) -> None:
+        """网关就绪后立即尝试补发断网期间没发出去的回答，之后按退避轮询。"""
+        while True:
+            try:
+                await self._deliver_outbox_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("待补发队列处理异常")
+            await asyncio.sleep(10)
+
+    async def _deliver_outbox_once(self) -> int:
+        if self.outbox is None:
+            return 0
+        pending = self.outbox.pending(limit=5)
+        delivered = 0
+        for row in pending:
+            msg_id = row.get("msg_id") or ""
+            group = row.get("group_openid") or ""
+            if not msg_id or not group:
+                self.outbox.mark_failed(row["id"], "missing msg_id/group")
+                continue
+            message = GroupMessage(
+                self.api,
+                msg_id,
+                {
+                    "id": msg_id,
+                    "group_openid": group,
+                    "author": {"member_openid": row.get("member_openid") or ""},
+                    "content": "",
+                    "attachments": [],
+                },
+            )
+            try:
+                meta: dict = {}
+                delivery = await self._send(
+                    message,
+                    row.get("text") or "",
+                    row.get("question") or "",
+                    row.get("status") or "",
+                    prefer_image=bool(row.get("prefer_image")),
+                    meta=meta,
+                    allow_outbox=False,
+                )
+            except Exception as exc:
+                delivery = "failed"
+                log.warning("补发异常 id=%s group=%s：%s", row["id"], group, exc)
+            if delivery != "failed":
+                self.outbox.mark_delivered(row["id"], delivery)
+                delivered += 1
+                log.info(
+                    "已补发回答 id=%s group=%s delivery=%s attempts=%s",
+                    row["id"],
+                    group,
+                    delivery,
+                    int(row.get("attempts") or 0),
+                )
+                event_log.event(
+                    event="outbox_delivered",
+                    group=group,
+                    delivery=delivery,
+                    attempts=int(row.get("attempts") or 0),
+                )
+            else:
+                self.outbox.mark_failed(row["id"], "send failed")
+                log.warning("补发仍失败 id=%s group=%s", row["id"], group)
+        return delivered
 
     async def _brief_loop(self) -> None:
         """每天到点把前一日摘要排进群发队列；时间/开关/群都在设置页改。"""
@@ -439,10 +546,33 @@ class MeowClient(botpy.Client):
         status: str = "",
         prefer_image: bool = True,
         meta: dict | None = None,
+        allow_outbox: bool = True,
     ) -> str:
         tried_image = False
         start_seq = 1
         group = message.group_openid
+        original_text = text
+        outbox_row = 0
+        if (
+            allow_outbox
+            and getattr(self, "outbox", None) is not None
+            and message.id
+            and original_text
+        ):
+            try:
+                # 先落盘再发送：即使发送途中进程被 watchdog 重启，回答也能恢复后补发。
+                outbox_row = self.outbox.enqueue(
+                    group=group,
+                    member=self._member_id(message),
+                    msg_id=message.id,
+                    text=original_text,
+                    question=question,
+                    status=status,
+                    prefer_image=prefer_image,
+                    next_retry_ts=time.time() + 45.0,
+                )
+            except Exception:
+                log.exception("写入待补发队列失败 group=%s", group)
         image_reply = self._setting("image_reply", group, self.config.image_reply)
         image_min = int(
             self._setting("image_min_chars", group, self.config.image_min_chars)
@@ -452,37 +582,206 @@ class MeowClient(botpy.Client):
             tried_image = True
             start_seq = 2
             if await self._send_image(message, text, question, status, meta=meta):
+                if outbox_row:
+                    try:
+                        self.outbox.mark_delivered(outbox_row, "image")
+                    except Exception:
+                        log.exception("标记待补发已送达失败 id=%s", outbox_row)
                 return "image"
         # 文本兜底时补一句评价指引：群友不知道可以引用回复发「赞/踩」
+        body = text
         if question and status not in ("quota", "blocked", "empty"):
-            text = f"{text}\n\n（引用本条回复发「赞」或「踩」可评价）"
+            body = f"{text}\n\n（引用本条回复发「赞」或「踩」可评价）"
         segment_len = int(self._setting("segment_len", group, self.config.segment_len))
         max_segments = int(self._setting("max_segments", group, self.config.max_segments))
-        segments = split_reply(text, segment_len, max_segments)
+        segments = split_reply(body, segment_len, max_segments)
         sent_any = False
-        for seq, segment in enumerate(segments, start_seq):
+        for idx, segment in enumerate(segments):
+            seq = start_seq + idx
             try:
                 # msg_seq 必须随同一条被动回复递增，否则后续分段会被丢弃
-                sent = await message.reply(content=segment, msg_seq=seq)
-                sent_id = (sent or {}).get("id") if isinstance(sent, dict) else getattr(sent, "id", "")
-                ref_idx = (
-                    str(((sent or {}).get("ext_info") or {}).get("ref_idx") or "")
-                    if isinstance(sent, dict)
-                    else ""
+                sent = await self._reply_text(
+                    message,
+                    segment,
+                    seq,
+                    with_mention=(idx == 0 and status != "welcome"),
                 )
+                sent_id, ref_idx = self._sent_info(sent)
                 if sent_id:
                     if meta is not None and not meta.get("reply_id"):
                         meta["reply_id"] = sent_id
                     self.recent.put(message.group_openid, sent_id, "bot", segment, (), ref_idx)
                     if self.feedback and question:
                         self.feedback.record_answer(message.group_openid, sent_id, question, status)
-                sent_any = True
+                    sent_any = True
+                else:
+                    log.warning("发送文本无返回 id group=%s seq=%s", message.group_openid, seq)
+                    if sent is None:
+                        break
             except Exception:
                 log.exception("发送分段失败 group=%s seq=%s", message.group_openid, seq)
                 break
         if not sent_any:
+            if outbox_row:
+                try:
+                    self.outbox.mark_failed(outbox_row, "send failed")
+                except Exception:
+                    log.exception("标记待补发失败 id=%s", outbox_row)
+            elif allow_outbox and getattr(self, "outbox", None) is not None:
+                try:
+                    row_id = self.outbox.enqueue(
+                        group=group,
+                        member=self._member_id(message),
+                        msg_id=message.id or "",
+                        text=original_text,
+                        question=question,
+                        status=status,
+                        prefer_image=prefer_image,
+                    )
+                    if row_id:
+                        log.info(
+                            "发送失败已入待补发队列 group=%s mid=%s id=%s",
+                            group,
+                            message.id,
+                            row_id,
+                        )
+                        event_log.event(event="outbox_enqueued", group=group)
+                except Exception:
+                    log.exception("写入待补发队列失败 group=%s", group)
             return "failed"
-        return "text_fallback" if tried_image else "text"
+        delivery = "text_fallback" if tried_image else "text"
+        if outbox_row:
+            try:
+                self.outbox.mark_delivered(outbox_row, delivery)
+            except Exception:
+                log.exception("标记待补发已送达失败 id=%s", outbox_row)
+        return delivery
+
+    @staticmethod
+    def _member_id(message) -> str:
+        author = getattr(message, "author", None)
+        return str(getattr(author, "member_openid", "") or "").strip()
+
+    @staticmethod
+    def _sent_info(sent) -> tuple[str, str]:
+        if isinstance(sent, dict):
+            sent_id = str(sent.get("id") or "")
+            ref_idx = str(((sent.get("ext_info") or {}) if isinstance(sent.get("ext_info"), dict) else {}).get("ref_idx") or "")
+            return sent_id, ref_idx
+        return str(getattr(sent, "id", "") or ""), ""
+
+    async def _reply_text(
+        self,
+        message: GroupMessage,
+        content: str,
+        seq: int,
+        with_mention: bool = True,
+    ):
+        """发文本；有提问者 openid 时优先用 markdown 渲染 @，失败自动回退纯文本。"""
+        member = self._member_id(message)
+        tag = richmedia.mention_tag(member) if (with_mention and member) else ""
+        if tag and getattr(self, "_mention_markdown_ok", True):
+            try:
+                sent = await richmedia.send_markdown(
+                    self.api,
+                    message.group_openid,
+                    f"{tag} {content}",
+                    message.id,
+                    seq,
+                    reference_id=message.id,
+                )
+                sent_id, _ = self._sent_info(sent)
+                if sent_id:
+                    return sent
+                if sent is None:
+                    # 请求超时：多半是出口网络抖动，别再用纯文本多等一轮，交给补发队列。
+                    return None
+                log.warning(
+                    "markdown @ 回复无返回 id，回退纯文本 group=%s seq=%s",
+                    message.group_openid,
+                    seq,
+                )
+            except Exception as exc:
+                name = type(exc).__name__
+                low = str(exc).lower()
+                if isinstance(exc, asyncio.TimeoutError) or "timeout" in low or "timed" in low:
+                    log.warning("markdown @ 回复超时 group=%s：%s", message.group_openid, exc)
+                    return None
+                # 权限/能力类错误（例如当前机器人没开被动 markdown）：本进程后续直接走纯文本。
+                self._mention_markdown_ok = False
+                log.warning(
+                    "markdown @ 回复失败（%s），后续回退纯文本 group=%s：%s",
+                    name,
+                    message.group_openid,
+                    exc,
+                )
+        # 纯文本兜底：也带 message_reference 引用提问者；不支持时再退回 botpy 普通回复
+        try:
+            sent = await richmedia.send_text(
+                self.api,
+                message.group_openid,
+                content,
+                message.id,
+                seq,
+                reference_id=message.id,
+            )
+            sent_id, _ = self._sent_info(sent)
+            if sent_id:
+                return sent
+            if sent is None:
+                log.warning(
+                    "纯文本引用回复超时 group=%s seq=%s", message.group_openid, seq
+                )
+                return None
+            log.warning(
+                "纯文本引用回复无返回 id，回退普通回复 group=%s seq=%s",
+                message.group_openid,
+                seq,
+            )
+        except Exception as exc:
+            low = str(exc).lower()
+            if isinstance(exc, asyncio.TimeoutError) or "timeout" in low or "timed" in low:
+                log.warning("纯文本引用回复超时 group=%s：%s", message.group_openid, exc)
+                return None
+            log.warning(
+                "纯文本引用回复失败（%s），回退普通回复 group=%s：%s",
+                type(exc).__name__,
+                message.group_openid,
+                exc,
+            )
+        return await message.reply(content=content, msg_seq=seq)
+
+    def _record_card_sent(
+        self,
+        message: GroupMessage,
+        sent_id: str,
+        png: bytes,
+        ref_idx: str,
+        text: str,
+        question: str,
+        status: str,
+        meta: dict | None = None,
+    ) -> None:
+        # 卡片图落盘：群友引用这张图问“图片是什么内容”时，直接把原图再喂给模型
+        local_path = self._save_card(sent_id, png)
+        if meta is not None:
+            meta["reply_id"] = sent_id
+            meta["card_path"] = local_path
+        attachments = (
+            (
+                {
+                    "content_type": "image/png",
+                    "url": "",
+                    "local_path": local_path,
+                    "size": len(png),
+                },
+            )
+            if local_path
+            else ()
+        )
+        self.recent.put(message.group_openid, sent_id, "bot", text[:300], attachments, ref_idx)
+        if self.feedback and question:
+            self.feedback.record_answer(message.group_openid, sent_id, question, status)
 
     async def _send_image(
         self,
@@ -492,7 +791,11 @@ class MeowClient(botpy.Client):
         status: str,
         meta: dict | None = None,
     ) -> bool:
-        """渲染 → 上传 → msg_type=7；任何一步失败返回 False，由调用方回退文本。"""
+        """渲染卡片图，优先把「@提问者 + 图片 + 参考链接」发成同一条 Markdown。
+
+        失败时回退旧的富媒体卡片 + 文本参考（两条），任何一步失败都返回 False，
+        由调用方回退文本。
+        """
         try:
             png = await asyncio.to_thread(
                 render.render_png,
@@ -504,59 +807,105 @@ class MeowClient(botpy.Client):
         except Exception:
             log.exception("卡片渲染失败，回退文本 group=%s", message.group_openid)
             return False
+        member = self._member_id(message)
+        refs = _refs_text(text)
+        # 首选：素材管理上传图片 + 自定义 Markdown（msg_type=2）同条展示。
+        # 官方文档：qqbot-media:// 图片可嵌在 Markdown 里；发送后平台已转存副本，
+        # 可立即删除素材释放 100 张配额。
+        if getattr(self, "_markdown_image_ok", True):
+            uploaded = await richmedia.upload_material(self.api, png)
+            if uploaded:
+                image_id, media_url = uploaded
+                parts = []
+                tag = richmedia.mention_tag(member) if member else ""
+                if tag:
+                    parts.append(tag)
+                parts.append(f"![MeowBot 答疑卡片]({media_url})")
+                parts.append(refs if refs else "详情见上图。")
+                content = "\n\n".join(parts)
+                sent = None
+                try:
+                    sent = await richmedia.send_markdown(
+                        self.api,
+                        message.group_openid,
+                        content,
+                        message.id,
+                        1,
+                        reference_id=message.id,
+                    )
+                except Exception as exc:
+                    name = type(exc).__name__
+                    low = str(exc).lower()
+                    if any(k in low for k in ("403", "permission", "11253", "not support")):
+                        self._markdown_image_ok = False
+                    log.warning(
+                        "Markdown 图文同条失败（%s），回退富媒体卡片 group=%s：%s",
+                        name,
+                        message.group_openid,
+                        exc,
+                    )
+                if image_id:
+                    try:
+                        await richmedia.delete_material(self.api, image_id)
+                    except Exception:
+                        log.warning("回收素材失败 image_id=%s", image_id, exc_info=True)
+                sent_id, ref_idx = self._sent_info(sent)
+                if sent_id:
+                    self._record_card_sent(
+                        message, sent_id, png, ref_idx, text, question, status, meta
+                    )
+                    log.info("已发图文卡片 group=%s bytes=%s", message.group_openid, len(png))
+                    return True
+                log.warning(
+                    "Markdown 图文同条无返回 id，回退富媒体卡片 group=%s",
+                    message.group_openid,
+                )
+        # 回退：旧的富媒体卡片图（msg_type=7）+ 一条文本参考。
         info = await richmedia.upload_image(self.api, message.group_openid, png)
         if not info:
             return False
         try:
             sent = await richmedia.send_image(
-                self.api, message.group_openid, info, message.id, 1
+                self.api,
+                message.group_openid,
+                info,
+                message.id,
+                1,
+                reference_id=message.id,
             )
         except Exception:
             log.exception("发图失败，回退文本 group=%s", message.group_openid)
             return False
-        sent_id = (sent or {}).get("id") if isinstance(sent, dict) else getattr(sent, "id", "")
-        ref_idx = (
-            str(((sent or {}).get("ext_info") or {}).get("ref_idx") or "")
-            if isinstance(sent, dict)
-            else ""
-        )
-        if sent_id:
-            # 卡片图落盘：群友引用这张图问“图片是什么内容”时，直接把原图再喂给模型
-            local_path = self._save_card(sent_id, png)
-            if meta is not None:
-                meta["reply_id"] = sent_id
-                meta["card_path"] = local_path
-            attachments = (
-                (
-                    {
-                        "content_type": "image/png",
-                        "url": "",
-                        "local_path": local_path,
-                        "size": len(png),
-                    },
-                )
-                if local_path
-                else ()
-            )
-            self.recent.put(message.group_openid, sent_id, "bot", text[:300], attachments, ref_idx)
-            if self.feedback and question:
-                self.feedback.record_answer(message.group_openid, sent_id, question, status)
+        sent_id, ref_idx = self._sent_info(sent)
+        if not sent_id:
+            # botpy 遇到超时直接返回 None，不抛异常；没拿到 id 说明图没发出去，回退文本
+            log.warning("发图无返回 id，回退文本 group=%s", message.group_openid)
+            return False
+        self._record_card_sent(message, sent_id, png, ref_idx, text, question, status, meta)
         # 图片里的链接点不了：补一条纯文本参考（seq=2），失败不影响图片。
         # 自动答选了卡片图就只发一张图；再补一条文本会变成“图片+文字”两条。
-        refs = _refs_text(text) if status != "auto" else ""
-        if refs:
+        legacy_refs = refs if status != "auto" else ""
+        if legacy_refs:
             try:
-                sent_refs = await message.reply(content=refs, msg_seq=2)
-                rid = (sent_refs or {}).get("id") if isinstance(sent_refs, dict) else getattr(sent_refs, "id", "")
-                ridx = (
-                    str(((sent_refs or {}).get("ext_info") or {}).get("ref_idx") or "")
-                    if isinstance(sent_refs, dict)
-                    else ""
+                sent_refs = await self._reply_text(
+                    message, legacy_refs, 2, with_mention=True
                 )
+                rid, ridx = self._sent_info(sent_refs)
                 if rid:
-                    self.recent.put(message.group_openid, rid, "bot", refs, (), ridx)
+                    self.recent.put(
+                        message.group_openid, rid, "bot", legacy_refs, (), ridx
+                    )
             except Exception:
                 log.warning("补发参考链接失败 group=%s", message.group_openid, exc_info=True)
+        elif member and getattr(self, "_mention_markdown_ok", True):
+            # 没有参考链接时补一句带 @提问者 的短文本，避免卡片图看不出在回谁。
+            try:
+                sent_note = await self._reply_text(message, "见上图。", 2, with_mention=True)
+                rid, ridx = self._sent_info(sent_note)
+                if rid:
+                    self.recent.put(message.group_openid, rid, "bot", "见上图。", (), ridx)
+            except Exception:
+                log.warning("补发 @ 提示失败 group=%s", message.group_openid, exc_info=True)
         log.info("已发卡片图 group=%s bytes=%s", message.group_openid, len(png))
         return True
 
@@ -940,6 +1289,7 @@ class MeowClient(botpy.Client):
             )
 
             if self.interactions:
+                trace = answer.meta.get("tool_trace") or []
                 self.interactions.record(
                     group=group_id,
                     user=member_id,
@@ -954,6 +1304,7 @@ class MeowClient(botpy.Client):
                     images=len(images),
                     delivery=delivery,
                     quote=via,
+                    note=json.dumps(trace, ensure_ascii=False)[:4000] if trace else "",
                     answer=answer.text,
                     reply_id=str(send_meta.get("reply_id") or ""),
                     card_path=str(send_meta.get("card_path") or ""),
@@ -1099,7 +1450,11 @@ def main():
     sessions = SessionStore(
         config.state_dir / "sessions.sqlite3", max_turns=config.max_turns, ttl=config.session_ttl
     )
-    engine = Engine(config, store, facts, settings=settings, sessions=sessions)
+    case_memory = CaseStore(config.state_dir / "cases.sqlite3")
+    outbox = OutboxStore(config.state_dir / "outbox.sqlite3")
+    engine = Engine(
+        config, store, facts, settings=settings, sessions=sessions, case_store=case_memory
+    )
     limiter = Limiters(
         group_rate=config.group_rate,
         group_burst=config.group_burst,
@@ -1186,7 +1541,10 @@ def main():
             diagnosis=diagnosis,
             members=members,
             image_store=image_store,
+            outbox=outbox,
             intents=botpy.Intents(public_messages=True),
+            # botpy 默认 5s：上传卡片图（base64）偶发超过 5s 就被判超时，回退纯文本
+            timeout=15,
         )
         try:
             # 近 24h 消息缓存里已经出现过的人先补进名册；之后靠 _note_members 增量记。

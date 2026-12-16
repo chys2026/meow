@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://upchr.github.io/meow/">文档站</a>
   ·
-  <a href="https://github.com/upchr/meow/releases">下载</a>
+  <a href="https://github.com/upchr/meow/releases/latest">下载</a>
   ·
   <a href="#交流群">交流群</a>
   ·
@@ -26,6 +26,12 @@
 同一套 JVM 宿主 + 同一份 spider jar，同时服务浏览器、Windows｜macOS 桌面端、iOS 和 Android TV。后端负责加载第三方内容源、聚合搜索、弹幕聚合与代理播放；各端共用同一份 Vue 前端，功能、风格样式统一！
 
 > 本项目不提供任何内容源，用户自行承担合规责任。影视内容、站点配置与弹幕数据均来自第三方，由用户自行导入；本项目只提供播放与加载能力。
+
+<p align="center">
+  <img src="site/docs/public/screenshots/preview-1.jpg" width="32%" alt="首页 · 继续观看与分类" />
+  <img src="site/docs/public/screenshots/preview-4.jpg" width="32%" alt="播放 · 弹幕与选集" />
+  <img src="site/docs/public/screenshots/preview-2.jpg" width="32%" alt="搜索 · 多源结果" />
+</p>
 
 ```
 浏览器 / PC / 电视 / 手机 / NAS ──→ 同一个 JVM 宿主 + 同一份 spider jar + 同一套配置语义
@@ -58,7 +64,20 @@
 
 ---
 
-## 快速开始
+## 下载安装
+
+所有安装包都在 [GitHub Releases · 最新版](https://github.com/upchr/meow/releases/latest)（`latest` 始终指向最新一版），按设备选：
+
+| 设备 | 装什么 | 怎么装 |
+|---|---|---|
+| NAS / 服务器 / 浏览器 | 不下载：Docker 起后端，浏览器打开 `http://<主机>:30010` | [Web Docker](https://upchr.github.io/meow/guide/web-docker.html) |
+| 飞牛 fnOS | `MeowTV_01_fnos_x86_*.fpk` / `MeowTV_01_fnos_arm_*.fpk` | [飞牛指南](https://upchr.github.io/meow/guide/fnos.html) |
+| Windows | `MeowTV_04_win_setup_*.exe`（安装版）/ `MeowTV_04_win_portable_*.zip`（免安装） | [PC 指南](https://upchr.github.io/meow/guide/pc.html) |
+| macOS | `MeowTV_05_macos_arm64_*.dmg`（Apple 芯片）/ `MeowTV_05_macos_x64_*.dmg`（Intel） | [macOS 指南](https://upchr.github.io/meow/guide/macos.html) |
+| iPhone / iPad | `MeowTV_03_ios_*.ipa`（未签名，需自签） | [iPhone / iPad 指南](https://upchr.github.io/meow/guide/ios.html) |
+| 安卓电视 / 投影仪 / 手机 | `MeowTV_02_tv_*.apk` | [TV 指南](https://upchr.github.io/meow/guide/tv.html) |
+
+不确定装哪个：看[快速开始 · 路线选择](https://upchr.github.io/meow/guide/quick-start.html)。完整资产清单与校验见[下载与版本](https://upchr.github.io/meow/reference/downloads.html)。
 
 > 启动后需要在设置页导入你自己的源配置；本项目不自带任何源。
 
@@ -112,7 +131,8 @@ meow/
 | [FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider) | spider jar 的 class 结构与 `Class.forName` 动态加载模型参考 | — |
 | [pxb1988/dex2jar](https://github.com/pxb1988/dex2jar) | dex→class 转换，用于 JVM 加载外部源包（`Dex2Jvm` 与插件内 tools） | Apache-2.0 |
 
-### B. 随包分发的第三方运行时
+<details>
+<summary><strong>B. 随包分发的第三方运行时</strong>（点击展开）</summary>
 
 以下运行时的二进制件随各端安装包分发（来自上游 Release 或按上游脚本构建），本项目不修改其授权条款：
 
@@ -126,7 +146,10 @@ meow/
 
 > 各端随包运行时的完整许可与声明见 `client/apps/ios/THIRD-PARTY-NOTICES.md`。
 
-### C. 只读参考
+</details>
+
+<details>
+<summary><strong>C. 只读参考</strong>（点击展开）</summary>
 
 以下项目只作协议、契约与交互参考，不作为运行时依赖，公开库不包含其源码：
 
@@ -142,6 +165,8 @@ meow/
 | [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) | QQ 群答疑 bot 方案（bot 独立部署，不入库） |
 
 > 感谢以上所有项目，以及众多提供参考但未逐一标注的开源工作。
+
+</details>
 
 ---
 

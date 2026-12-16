@@ -14,6 +14,7 @@ STATUS_LABELS = {
     "llm": "模型答",
     "agent": "工具答",
     "fixed": "固定答",
+    "intent": "文档直答",
     "fallback": "原文兜底",
     "no_hit": "未命中",
     "auto": "自动答",
@@ -43,7 +44,7 @@ def build(
     stats = interactions.stats_range(start, end) if interactions else {"total": 0, "statuses": {}}
     statuses = stats.get("statuses") or {}
     total = int(stats.get("total") or 0)
-    hit = sum(int(statuses.get(k) or 0) for k in ("llm", "agent", "fixed", "auto"))
+    hit = sum(int(statuses.get(k) or 0) for k in ("llm", "agent", "fixed", "intent", "auto"))
     miss = int(statuses.get("no_hit") or 0)
     fallback = int(statuses.get("fallback") or 0)
 

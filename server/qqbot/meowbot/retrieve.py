@@ -87,7 +87,9 @@ def _make_chunk(source: str, title: str, body: str, doc_title: str = "") -> Chun
     # 文件名本身是强信号：“ios.md / web-docker.md”里的 ios/docker 要能命中，
     # 否则“iOS 怎么安装”会被 FAQ 的“安装与启动”抢走（实测）。
     stem = " ".join(tokenize(Path(source).stem))
-    tokens = tuple(tokenize(f"{title} {body} {stem}"))
+    # 索引保留单字（权重 0.25），只给“卡/慢”这类整句切不出 bigram 的查询兜底；
+    # 正常查询默认只发 bigram，避免“装”这种单字把“伪装配置”误捞上来。
+    tokens = tuple(tokenize(f"{title} {body} {stem}", unigrams=True))
     if not tokens:
         return None
     return Chunk(
@@ -96,7 +98,7 @@ def _make_chunk(source: str, title: str, body: str, doc_title: str = "") -> Chun
         body=body,
         tokens=tokens,
         tf=dict(Counter(tokens)),
-        title_tf=dict(Counter(tokenize(f"{title} {stem}"))),
+        title_tf=dict(Counter(tokenize(f"{title} {stem}", unigrams=True))),
         doc_title=doc_title.strip(),
     )
 
@@ -153,13 +155,17 @@ def bm25_search(
     top_k: int = 4,
     k1: float = 1.5,
     b: float = 0.75,
+    n_total: int | None = None,
 ) -> list[Chunk]:
     if not chunks:
         return []
     terms = tokenize(expand_query(query))
     if not terms:
+        # 整句都是单字碎片（例如“卡”“弹幕？”已拆不出 bigram）时才退回单字，避免漏召回
+        terms = tokenize(expand_query(query), unigrams=True)
+    if not terms:
         return []
-    n = len(chunks)
+    n = n_total or len(chunks)
     avg_len = avg_len or 1.0
     scored: list[Chunk] = []
     for c in chunks:
@@ -292,6 +298,24 @@ class DocStore:
             ]
             blended.sort(key=lambda c: -c.rank)
             return blended[:top_k]
+
+    def anchors(self, query: str, sources, per_doc: int = 1) -> list[Chunk]:
+        """意图锚点：从指定文档里按 query 找最相关的一块；找不到也要给首块。"""
+        out: list[Chunk] = []
+        with self.lock:
+            for src in sources:
+                sub = [c for c in self.chunks if c.source == src]
+                if not sub:
+                    continue
+                hits = bm25_search(
+                    query, sub, self.df, self.avg_len, top_k=per_doc, n_total=len(self.chunks)
+                )
+                if hits:
+                    out.extend(hits[:per_doc])
+                else:
+                    first = next((c for c in sub if len(c.body) >= 40), sub[0])
+                    out.append(first)
+        return out
 
     def stats(self) -> dict:
         with self.lock:

@@ -61,7 +61,7 @@ SOLVED_WORDS = (
 )
 HEDGE_WORDS = (
     "没找到", "没有找到", "不确定", "无法确定", "不太清楚", "建议咨询",
-    "文档没写", "文档里没", "无法回答",
+    "文档没写", "文档里没", "无法回答", "模型暂时不可用", "稍后再试",
 )
 INSTRUCTION_TAIL = re.compile(r"(一下|看看|试试|试试看)$")
 
@@ -823,7 +823,9 @@ class AutoAnswerer:
         top = str(meta.get("top") or "")
         min_docs = int(self.settings.value("auto_min_docs", group))
         if status == "no_hit" or (
-            not images and status != "fixed" and (score < min_score or docs < min_docs)
+            not images
+            and status not in ("fixed", "intent")
+            and (score < min_score or docs < min_docs)
         ):
             self.decisions.record(
                 group=group, user=candidate.user, question=candidate.content,

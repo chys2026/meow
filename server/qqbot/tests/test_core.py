@@ -219,6 +219,10 @@ class FactsTest(unittest.TestCase):
         self.assertIsNone(facts.answer("1.5.6 版本播不了"))
         self.assertIsNone(facts.answer("TV 客户端返回键没反应"))
         self.assertIn("下载页", facts.answer("在哪下载"))
+        # 离线缓存/整季下载属于片库缓存，不能被“下载”固定事实抢走
+        self.assertIsNone(facts.answer("怎么离线下载"))
+        self.assertIsNone(facts.answer("下载整季怎么用"))
+        self.assertIsNone(facts.answer("缓存下载在哪里看"))
 
     def test_doc_url(self):
         config = Config.from_env(require_credentials=False)

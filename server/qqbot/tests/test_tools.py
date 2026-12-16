@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import sys
 import tempfile
 import unittest
@@ -96,7 +97,11 @@ class AgentTest(unittest.TestCase):
         root = Path(self.tmp.name)
         (root / "guide").mkdir()
         (root / "guide" / "library.md").write_text(DOC, encoding="utf-8")
-        self.config = Config.from_env(require_credentials=False)
+        self.config = dataclasses.replace(
+            Config.from_env(require_credentials=False),
+            llm_api_key="test-key",
+            rewrite_enabled=False,
+        )
         self.store = DocStore(root)
         self.engine = Engine(self.config, self.store, Facts("1", "https://example.com/", "1.0"))
 
@@ -114,13 +119,16 @@ class AgentTest(unittest.TestCase):
                 }
             ],
         }
-        second = {"content": "打开片库，选择目录扫描。", "tool_calls": []}
+        second = {"content": "打开片库，选择目录扫描。\n依据：guide/library.md", "tool_calls": []}
         with patch("meowbot.engine.llm.chat", side_effect=[first, second]) as chat:
             answer = self.engine.answer("g", "u", "转码很卡怎么办")
         self.assertEqual(answer.meta["status"], "agent")
         self.assertIn("search_docs", answer.meta["tools"])
+        self.assertEqual(answer.meta["evidence"], ["guide/library.md"])
+        self.assertTrue(answer.meta["tool_trace"])
         self.assertIn("打开片库", answer.text)
         self.assertIn("参考：", answer.text)
+        self.assertNotIn("依据：", answer.text)
         self.assertGreaterEqual(chat.call_count, 2)
 
 

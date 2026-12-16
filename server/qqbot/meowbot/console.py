@@ -23,9 +23,11 @@ QBOT_GUANJIA = "B13DB866C00B9114BFD63E0725E6E0DE"
 
 STATUS_LABEL = {
     "agent": ("查文档回答", "ok"),
+    "agent_ask": ("Agent 追问", "blue"),
     "llm": ("直接回答", "blue"),
     "cache": ("命中缓存", "muted"),
     "fixed": ("固定回答", "muted"),
+    "intent": ("文档直答", "ok"),
     "no_hit": ("文档没找到", "warn"),
     "source_check": ("源兼容检查", "blue"),
     "source_need_url": ("等源地址", "muted"),
@@ -575,6 +577,7 @@ async function openDetail(id){
       ? fbItems.map(v => `${v.vote === 'up' ? '👍' : '👎'} ${esc((v.voter || '').slice(-6))}${v.reason ? '（' + esc(v.reason) + '）' : ''}`).join('、')
       : '无';
     const img = d.card_url ? `<img class="dimg" src="${d.card_url}" alt="回答卡片">` : '';
+    const trace = d.note ? (() => { try { return JSON.stringify(JSON.parse(d.note), null, 2); } catch (e) { return d.note; } })() : '';
     const nb = d.neighbors || {};
     const nav = `<div class="row-actions" style="margin:12px 0">
       <button class="btn sm" ${nb.prev?'':'disabled'} onclick="openDetail(${nb.prev || 0})">← 上一条</button>
@@ -586,6 +589,7 @@ async function openDetail(id){
       ${dmeta([esc(d.ts_text), esc(d.group_name), `<span class="badge">${esc(d.status_label)}</span>`, esc(d.delivery_label)])}
       <h4>问题</h4><pre class="dtext">${esc(d.question)}</pre>
       <h4>回答</h4><pre class="dtext">${esc(d.answer || '（未记录）')}</pre>
+      ${trace ? `<h4>工具轨迹</h4><pre class="dtext">${esc(trace)}</pre>` : ''}
       ${img}
       ${nav}
       <h4>指标</h4>
