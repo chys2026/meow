@@ -105,14 +105,6 @@ def _github_repo_list(html_text: str) -> list[str]:
     return out
 
 
-def _allowed_host(host: str, domains: tuple[str, ...] | list[str]) -> bool:
-    allow = [str(d).strip().lower().lstrip(".") for d in (domains or ()) if str(d).strip()]
-    if not allow:
-        return True
-    host = host.lower().strip(".")
-    return any(host == d or host.endswith("." + d) for d in allow)
-
-
 def _decode(data: bytes, content_type: str) -> str:
     charset = ""
     m = re.search(r"charset=([\w-]+)", content_type or "", re.I)
@@ -134,7 +126,6 @@ def fetch_page(
     timeout: float = DEFAULT_TIMEOUT,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_chars: int = DEFAULT_MAX_CHARS,
-    allowed_domains: tuple[str, ...] | list[str] = (),
 ) -> WebPage:
     raw = str(url or "").strip()
     if not raw:
@@ -148,8 +139,6 @@ def fetch_page(
     host = (parts.hostname or "").strip().lower()
     if not host:
         raise WebFetchError("网址没有主机名")
-    if not _allowed_host(host, allowed_domains):
-        raise WebFetchError(f"域名不在白名单里：{host}")
     try:
         fetched = SafeFetcher(timeout=timeout, max_bytes=max_bytes).fetch(raw)
     except SourceError as exc:

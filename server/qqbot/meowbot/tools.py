@@ -1025,17 +1025,7 @@ class Toolbox:
         enabled = self._setting("web_fetch_enabled", group_openid, getattr(self.config, "web_fetch_enabled", True))
         if not bool(enabled):
             return ToolResult("当前群未开启联网抓取；请只基于文档和 FAQ 回答。")
-        domains_raw = str(
-            self._setting("web_fetch_domains", "", getattr(self.config, "web_fetch_domains", ()) or "")
-        )
-        if isinstance(domains_raw, (tuple, list, set)):
-            domains = tuple(str(d) for d in domains_raw if str(d).strip())
-        else:
-            domains = tuple(
-                item.strip().lower()
-                for item in str(domains_raw).replace("，", ",").split(",")
-                if item.strip()
-            )
+        # 不限域名：模型按意图决定是否抓取；内网/本机地址由 SafeFetcher 拦截，限时限量。
         # 单个工具调用频率保护：同一群每分钟最多 4 次抓取，避免被当爬虫。
         now = __import__("time").time()
         bucket = getattr(self, "_web_fetch_times", None)
@@ -1061,7 +1051,6 @@ class Toolbox:
                 url,
                 timeout=float(getattr(self.config, "web_fetch_timeout", 12)),
                 max_bytes=int(getattr(self.config, "web_fetch_max_bytes", 1024 * 1024)),
-                allowed_domains=domains,
             )
         except Exception as exc:
             if type(exc).__name__ == "WebFetchError":

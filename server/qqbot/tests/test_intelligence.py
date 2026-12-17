@@ -197,7 +197,7 @@ class WebToolTest(unittest.TestCase):
         with self.assertRaises(webtool.WebFetchError):
             webtool.fetch_page("file:///etc/passwd")
         with self.assertRaises(webtool.WebFetchError):
-            webtool.fetch_page("https://evil.example/a", allowed_domains=("example.com",))
+            webtool.fetch_page("http:///nohost")
 
     def test_extract_html(self):
         fake = SimpleNamespace(
@@ -207,7 +207,7 @@ class WebToolTest(unittest.TestCase):
                  b"<nav>GitHub navigation noise</nav><footer>footer noise</footer></body></html>",
         )
         with patch.object(webtool.SafeFetcher, "fetch", return_value=fake):
-            page = webtool.fetch_page("https://example.com/a", allowed_domains=("example.com",))
+            page = webtool.fetch_page("https://example.com/a")
         self.assertEqual(page.title, "Meow")
         self.assertIn("Hello", page.text)
         self.assertIn("World & more", page.text)
@@ -227,9 +227,7 @@ class WebToolTest(unittest.TestCase):
             content_type="text/html; charset=utf-8", data=html,
         )
         with patch.object(webtool.SafeFetcher, "fetch", return_value=fake):
-            page = webtool.fetch_page(
-                "https://github.com/upchr?tab=repositories", allowed_domains=("github.com",)
-            )
+            page = webtool.fetch_page("https://github.com/upchr?tab=repositories")
         self.assertIn("GitHub 仓库列表（2 个）", page.text)
         self.assertIn("- meow：猫窝 Meow TV", page.text)
         self.assertIn("- meow-sources-hub：聚合源", page.text)

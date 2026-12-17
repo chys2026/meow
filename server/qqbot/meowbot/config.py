@@ -180,7 +180,6 @@ class Config:
     ack_delay_sec: float = 15.0
     web_fetch_timeout: int = 12
     web_fetch_max_bytes: int = 1024 * 1024
-    web_fetch_domains: tuple[str, ...] = ()
     code_release_dir: Path = Path("/code/meow-release")
     code_release_repo: str = "upchr/meow"
     # --- 上下文预算 / Agent 循环（1M 模型可用大窗口，但不无脑灌满） ---
@@ -384,11 +383,6 @@ class Config:
             ack_delay_sec=max(0.0, _env_float("QQBOT_ACK_DELAY", 15.0)),
             web_fetch_timeout=max(3, _env_int("QQBOT_WEB_FETCH_TIMEOUT", 12)),
             web_fetch_max_bytes=max(4096, _env_int("QQBOT_WEB_FETCH_MAX_BYTES", 1024 * 1024)),
-            web_fetch_domains=tuple(
-                item.strip().lower()
-                for item in _env("QQBOT_WEB_FETCH_DOMAINS").replace("，", ",").split(",")
-                if item.strip()
-            ),
             code_release_dir=Path(_env("QQBOT_CODE_RELEASE_DIR") or "/code/meow-release"),
             code_release_repo=_env("QQBOT_CODE_RELEASE_REPO", "upchr/meow"),
             agent_max_calls=max(4, _env_int("QQBOT_AGENT_MAX_CALLS", 24)),

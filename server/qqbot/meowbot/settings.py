@@ -192,10 +192,7 @@ def build_specs(config) -> dict[str, Spec]:
              minimum=0, maximum=500, per_group=False,
              help="会话整理/话题总结/语义复核/冲突判断合计上限；0=不限，超限自动跳过等待次日"),
         Spec("web_fetch_enabled", "联网只读网页", "bool", True, "memory",
-             help="允许模型抓取公网文本页面补充资料；自动屏蔽内网地址"),
-        Spec("web_fetch_domains", "联网域名白名单", "str",
-             ",".join(getattr(config, "web_fetch_domains", ()) or ()), "memory", per_group=False,
-             help="逗号分隔；留空=允许任意公网文本页"),
+             help="允许模型按意图抓取任意公网文本页面补充资料；自动屏蔽内网地址"),
 
         Spec("min_score", "@问答置信度门槛", "float", config.min_score, "retrieval",
              minimum=0, maximum=100),
