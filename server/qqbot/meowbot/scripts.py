@@ -48,18 +48,28 @@ def _looks_code_line(line: str) -> bool:
     return bool(re.match(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z][A-Za-z0-9]*\b", t))
 
 
-def _clean_region(text: str) -> str:
-    """把标记后区域整理成纯脚本：去掉模型夹带的编号说明与尾部 prose。"""
-    lines = [ln for ln in text.replace("\r\n", "\n").splitlines() if not _PROSE_HEADING_RE.match(ln)]
+def _strip_leading_prose(lines: list[str]) -> list[str]:
+    lines = [ln for ln in lines if not _PROSE_HEADING_RE.match(ln)]
     start = None
     for i, ln in enumerate(lines):
-        if _looks_code_line(ln) and ln.strip() and not ln.strip().startswith(("参考：",)):
+        if _looks_code_line(ln) and ln.strip() and not ln.strip().startswith("参考："):
             start = i
             break
-    if start is None:
+    return lines[start:] if start is not None else []
+
+
+def _clean_marked(text: str) -> str:
+    """显式 SCRIPT 标记之间：只裁掉开头的中文说明，正文完整保留（含空行）。"""
+    lines = _strip_leading_prose(text.replace("\r\n", "\n").splitlines())
+    return "\n".join(lines).strip()
+
+
+def _clean_region(text: str) -> str:
+    """把标记后区域整理成纯脚本：去掉模型夹带的编号说明与尾部 prose。"""
+    lines = _strip_leading_prose(text.replace("\r\n", "\n").splitlines())
+    if not lines:
         return ""
-    lines = lines[start:]
-    # 遇到空行后跟着不像脚本的说明文字就截断
+    # 无显式结束标记时：遇到空行后跟着不像脚本的说明文字就截断
     for i in range(1, len(lines)):
         if lines[i].strip():
             continue
@@ -119,9 +129,9 @@ def extract_script(text: str) -> dict | None:
         bm = _BEGIN_RE.search(region)
         em = _END_RE.search(region)
         if bm and em and em.start() > bm.end():
-            code = _clean_region(region[bm.end() : em.start()])
+            code = _clean_marked(region[bm.end() : em.start()])
         elif bm:
-            code = _clean_region(region[bm.end() :])
+            code = _clean_marked(region[bm.end() :])
         else:
             code = _clean_region(region)
         return _ext(name, code, summary)

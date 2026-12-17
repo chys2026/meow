@@ -154,6 +154,18 @@ def _pending_is_new_question(text: str) -> bool:
     return bool(_NEW_QUESTION_RE.search(t))
 
 
+def _quote_context_text(text: str, limit: int = 300) -> str:
+    """引用上下文去噪：去掉旧「参考：」块和 URL，只留正文摘要，避免诱导模型复读旧链接。"""
+    t = str(text or "")
+    idx = t.rfind("参考：")
+    if idx >= 0:
+        t = t[:idx]
+    t = re.sub(r"https?://[^\s<>\"'（）()【】]+", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    t = re.sub(r"\n{2,}", "\n", t).strip()
+    return t[:limit]
+
+
 def _wants_script_reply(text: str) -> bool:
     """要求写脚本/命令的提问用可复制的纯文本回，不要渲染成卡片图。"""
     return humanize.wants_script_reply(text)
@@ -1521,9 +1533,10 @@ class MeowClient(botpy.Client):
         )
         quoted, via = self._resolve_quote(group_id, data)
         if quoted:
-            text = quoted.content or ("[图片]" if quoted.has_image else "[非文本消息]")
+            raw_text = quoted.content or ("[图片]" if quoted.has_image else "[非文本消息]")
+            text = _quote_context_text(raw_text)
             label = "我之前的回复" if quoted.is_bot else "群友消息"
-            question = f"（引用{label}：{text[:300]}）\n{question}"
+            question = f"（引用{label}：{text}）\n{question}"
             log.info("解析引用消息 group=%s via=%s mid=%s len=%s", group_id, via, quoted.mid, len(text))
             if self.status:
                 self.status.quote_event(True, via)

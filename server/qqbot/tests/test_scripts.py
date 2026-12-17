@@ -82,6 +82,21 @@ class ExtractScriptTest(unittest.TestCase):
         self.assertTrue(doc["code"].startswith("$p ="))
         self.assertNotIn("右键管理员", doc["code"])
 
+    def test_marked_block_keeps_blank_lines_and_plain_commands(self):
+        text = (
+            "说明。\n脚本文件名：a.ps1\n<<<SCRIPT\n"
+            "猫窝 Windows 卸载\n\n"
+            "$ErrorActionPreference = 'Stop'\n\n"
+            "msiexec /x {123}\n"
+            "Write-Host 'done'\n"
+            "SCRIPT>>>\n"
+        )
+        doc = extract_script(text)
+        self.assertIsNotNone(doc)
+        self.assertNotIn("猫窝 Windows 卸载", doc["code"])
+        self.assertIn("msiexec /x {123}", doc["code"])
+        self.assertIn("Write-Host 'done'", doc["code"])
+
     def test_normal_answer_returns_none(self):
         self.assertIsNone(extract_script("卸载本身不会删数据，要清干净得手动删目录。"))
 
