@@ -10,7 +10,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from meowbot.app import MeowClient, SeenSet  # noqa: E402
+from meowbot.app import _needs_prev_context  # noqa: E402
 from meowbot.cache import RecentMessages  # noqa: E402
+from meowbot.images import ImageStore  # noqa: E402
 from meowbot.diagnosis import DiagnosisStore  # noqa: E402
 from meowbot.engine import Answer  # noqa: E402
 import tempfile  # noqa: E402
@@ -25,9 +27,11 @@ class FakeEngine:
     def __init__(self):
         self.toolbox = FakeToolbox()
         self.last_question = ""
+        self.last_images = []
 
     def answer(self, group, user, question, images, **kwargs):
         self.last_question = question
+        self.last_images = list(images)
         return Answer("测试回答", {"status": "llm", "hits": 1, "top": "guide/faq.md", "total_ms": 10})
 
 
@@ -131,6 +135,64 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("这个源能否兼容", client.engine.last_question)
         self.assertIn("用户补充：tv", client.engine.last_question)
         self.assertIsNone(client.diagnosis.get("g1", "u1"))
+
+    def test_needs_prev_context_for_above_question(self):
+        self.assertTrue(_needs_prev_context("看一下上面问题"))
+        self.assertTrue(_needs_prev_context("楼上那个报错怎么回事"))
+        self.assertFalse(_needs_prev_context("怎么安装应用"))
+
+    async def test_above_question_pulls_recent_messages_and_images(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        png = root / "err.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        images = ImageStore(root / "images.sqlite3", root / "files")
+        images.capture(
+            "g1", "m_img", "u2",
+            [{
+                "content_type": "image/png", "url": "", "local_path": str(png),
+                "size": png.stat().st_size, "filename": "err.png",
+            }],
+        )
+        client = MeowClient.__new__(MeowClient)
+        client.config = FakeConfig()
+        client.engine = FakeEngine()
+        client.limiter = FakeLimiter()
+        client.status = SimpleNamespace(quote_event=lambda *a: None)
+        client.feedback = None
+        client.misses = None
+        client.interactions = None
+        client.recent = RecentMessages()
+        client.images = images
+        client.members = None
+        client.seen = SeenSet()
+        client._unseen_groups = set()
+        client._logged_groups = set()
+        client.recent.put("g1", "m_img", "u2", "", [{"content_type": "image/png"}])
+        client.recent.put("g1", "m_txt", "u2", "不管是你的源站还是肥猫，都不能读取配置地址了")
+        sent = []
+
+        async def fake_send(message, text, question="", status="", prefer_image=True, meta=None):
+            sent.append(text)
+            return "text"
+
+        client._send = fake_send
+        message = SimpleNamespace(
+            group_openid="g1", author=SimpleNamespace(member_openid="u1"),
+            id="m_cur", content="看一下上面问题", attachments=[],
+        )
+        raw = {
+            "id": "m_cur", "group_openid": "g1", "content": "看一下上面问题",
+            "author": {"member_openid": "u1"}, "attachments": [], "message_reference": {},
+        }
+        await client.on_group_at_message_create(message, raw)
+        self.assertEqual(sent, ["测试回答"])
+        self.assertIn("群里最近消息", client.engine.last_question)
+        self.assertIn("肥猫", client.engine.last_question)
+        self.assertIn("[图片×1]", client.engine.last_question)
+        self.assertEqual(len(client.engine.last_images), 1)
+        self.assertTrue(client.engine.last_images[0].startswith("data:image/png;base64,"))
 
 
 if __name__ == "__main__":

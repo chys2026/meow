@@ -693,11 +693,11 @@ class Engine:
         any_response = False
         started = time.monotonic()
         step = 0
-        max_steps = max(1, int(getattr(self.config, "agent_max_steps", 3) or 3))
+        max_steps = max(1, int(getattr(self.config, "agent_max_steps", 7) or 7))
         if wants_script_reply(session_q):
             # 脚本请求走轻量流程：已有平台档案/文档时一轮查资料、下一轮直接出脚本。
             max_steps = min(max_steps, 2)
-        max_calls = max(4, min(8, max_steps * 2))
+        max_calls = max(4, min(12, max_steps * 2))
         require_first_tool = (
             (not contexts) and (not images) and (not force_code) and (not hint)
         )

@@ -90,6 +90,34 @@ class ToolboxTest(unittest.TestCase):
         self.assertIn("!**/.env*", seen["cmd"])
         self.assertIn("!**/*.pem", seen["cmd"])
 
+    def test_search_code_symbol_and_relation_ranking(self):
+        code = Path(self.tmp.name) / "code"
+        (code / "svc.py").write_text(
+            "class SourceService:\n"
+            "    def fetch_config(self, url):\n"
+            "        return decode_config(url)\n\n"
+            "def decode_config(url):\n"
+            "    return url\n\n"
+            "def run_source(url):\n"
+            "    return SourceService().fetch_config(url)\n",
+            encoding="utf-8",
+        )
+        result = self.tools.run("search_code", '{"query":"fetch_config"}', "admin")
+        self.assertIn("符号定义", result.content)
+        self.assertIn("svc.py", result.content)
+        self.assertIn("fetch_config", result.content)
+        self.assertIn("调用/引用点", result.content)
+        self.assertIn("return SourceService().fetch_config(url)", result.content)
+
+    def test_read_code_header_clamps_to_new_limit(self):
+        code = Path(self.tmp.name) / "code"
+        (code / "big.py").write_text(
+            "".join(f"line {i}\n" for i in range(1, 401)), encoding="utf-8"
+        )
+        result = self.tools.run("read_code", '{"path":"big.py","start":1,"lines":999}', "admin")
+        self.assertIn("第 1-320 行 / 共 400 行", result.content)
+        self.assertIn("后面还有 80 行", result.content)
+
 
 class AgentTest(unittest.TestCase):
     def setUp(self):

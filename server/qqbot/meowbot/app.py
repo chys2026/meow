@@ -21,6 +21,7 @@ from . import attachments as attach
 from . import render, richmedia, scripts as script_delivery, view, watchdog
 from . import brief as brief_mod
 from . import humanize
+from . import media
 from . import safety
 from .alerts import AlertService
 from .proactive import ProactiveService
@@ -131,10 +132,19 @@ _GENERIC_FOLLOWUP_RE = re.compile(
 )
 
 
+_RECENT_CONTEXT_RE = re.compile(
+    r"(?:上面|楼上|以上|前面|刚才|刚刚|上一条|先前|之前)(?:的|那)?(?:问题|报错|情况|内容|消息|记录|截图|图|那个|这个|这些|几条|两条|三条)|"
+    r"(?:看|看下|看一下|看看|分析|处理|接着)(?:上面|楼上|以上|前面)"
+)
+
+
 def _needs_prev_context(text: str) -> bool:
-    """泛追问：把同一用户上一条文字当“上文”，避免拿六个字去检索。"""
+    """追问/指代上文：把最近群消息（含图片）补进本轮上下文。"""
     raw = "".join((text or "").split())
-    return bool(raw) and bool(_GENERIC_FOLLOWUP_RE.match(raw))
+    return bool(raw) and (
+        bool(_GENERIC_FOLLOWUP_RE.match(raw))
+        or bool(_RECENT_CONTEXT_RE.search(raw))
+    )
 
 
 _NEW_QUESTION_RE = re.compile(
@@ -704,6 +714,85 @@ class MeowClient(botpy.Client):
 
     async def _send_active(self, group_openid: str, content: str):
         await self.api.post_group_message(group_openid=group_openid, msg_type=0, content=content)
+
+    def _recent_group_context(
+        self,
+        group_id: str,
+        member_id: str,
+        message_id: str,
+        *,
+        window: float = 1500,
+        max_messages: int = 12,
+        max_images: int = 4,
+    ) -> tuple[str, list[str]]:
+        """用户说“看上面问题/刚才那个”时，把最近群消息和群图一起补给模型。"""
+        if getattr(self, "recent", None) is None:
+            return "", []
+        now = time.time()
+        try:
+            timeline = self.recent.timeline(group_id, before_ts=now, limit=30)
+        except Exception:
+            timeline = []
+        picked = [
+            m for m in timeline
+            if m.mid != message_id and ((m.content or "").strip() or m.attachments)
+        ]
+        picked = [m for m in picked if now - m.ts <= window][-max_messages:]
+        if not picked:
+            return "", []
+        labels: dict[str, str] = {}
+
+        def label(author: str) -> str:
+            if author == "bot":
+                return "MeowBot"
+            if author == member_id:
+                return "提问者"
+            if author in labels:
+                return labels[author]
+            alias = ""
+            try:
+                item = (
+                    self.members.get(group_id, author)
+                    if getattr(self, "members", None) is not None else None
+                )
+                alias = str((item or {}).get("alias") or "").strip()
+            except Exception:
+                alias = ""
+            if not alias:
+                alias = f"群友{len(labels) + 1}"
+            labels[author] = alias
+            return alias
+
+        lines: list[str] = []
+        for m in picked:
+            content = re.sub(r"<@[^>]+>", "@群友", (m.content or "").strip())
+            n_img = sum(
+                1 for a in (m.attachments or ())
+                if str((a or {}).get("content_type") or "").startswith("image/")
+            )
+            if n_img:
+                content = f"{content} [图片×{n_img}]".strip() if content else f"[图片×{n_img}]"
+            elif not content:
+                content = "[附件]" if m.attachments else "（空消息）"
+            lines.append(
+                f"- {time.strftime('%H:%M', time.localtime(m.ts))} {label(m.author)}：{content[:240]}"
+            )
+        note = "群里最近消息（用户可能在问这些，按时间顺序）：\n" + "\n".join(lines)
+        images: list[str] = []
+        if getattr(self, "images", None) is not None:
+            try:
+                ids = {m.mid for m in picked}
+                cached = self.images.recent(group_id, since=now - window, limit=50)
+                selected = [item for item in reversed(cached) if item["message_id"] in ids][-max_images:]
+                if selected:
+                    images = media.fetch_image_data_urls(
+                        [item["attachment"] for item in selected], max_images=max_images
+                    )
+                    if images:
+                        note += f"\n（已结合群里最近 {len(images)} 张图片）"
+            except Exception as exc:
+                log.debug("最近图片上下文失败：%s", type(exc).__name__)
+        return note, images
 
     def _miss_context(self, group: str, member: str, question: str, answer) -> dict:
         """未命中草稿的现场数据：最近消息、群底图片、机器人回答。"""
@@ -1806,7 +1895,26 @@ class MeowClient(botpy.Client):
                     log.info("引用消息图片 group=%s count=%s", group_id, len(quoted_bundle.images))
             images = bundle.images
             context_note = ""
-            if not images and getattr(self, "images", None) is not None and not (quoted and quoted.has_image):
+            recent_needed = _needs_prev_context(user_question) and not quoted
+            recent_images: list[str] = []
+            if recent_needed:
+                recent_note, recent_images = self._recent_group_context(
+                    group_id, member_id, message_id
+                )
+                if recent_note:
+                    context_note += recent_note + "\n"
+                    log.info(
+                        "泛问补充群上下文 group=%s images=%s",
+                        group_id, len(recent_images),
+                    )
+                if recent_images:
+                    images = (images + recent_images)[:4]
+            if (
+                not images
+                and not recent_needed
+                and getattr(self, "images", None) is not None
+                and not (quoted and quoted.has_image)
+            ):
                 cached, ambiguous = self.images.context_images(
                     group_id, current_author=member_id
                 )
@@ -1818,7 +1926,7 @@ class MeowClient(botpy.Client):
                 elif cached:
                     images = [item["attachment"] for item in cached][: self.config.max_images]
                     context_note = "（已结合群里最近一张图片）"
-            if _needs_prev_context(question) and not quoted and self.recent is not None:
+            if recent_needed and not recent_images and not context_note and self.recent is not None:
                 prev = self.recent.previous(
                     group_id, member_id, window=180, exclude_mid=message_id
                 )

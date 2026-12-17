@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
@@ -22,15 +24,30 @@ from .text import expand_query, tokenize
 log = logging.getLogger("meowbot.tools")
 
 MAX_TOOL_CHARS = 5000
+MAX_CODE_SEARCH_CHARS = 6500
+MAX_CODE_READ_CHARS = 11000
 MAX_DOC_BYTES = 12 * 1024
 MAX_DOC_READ_BYTES = 200 * 1024
-MAX_CODE_LINES = 160
+MAX_CODE_LINES = 320
+MAX_CODE_FILE_BYTES = 3 * 1024 * 1024
+SYMBOL_CACHE_TTL = 600.0
 MAX_OUTLINE_DOCS = 80
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".go", ".rs", ".c", ".h",
     ".cpp", ".gradle", ".json", ".yaml", ".yml", ".toml", ".sh", ".ps1", ".md",
 }
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "dist", "build", "target", "logs", "state", "__pycache__"}
+SKIP_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "dist", "build", "target", "logs", "state",
+    "__pycache__", ".worktree", ".mirror", ".cache", ".box-agent", ".box-agent-scratch",
+    ".pytest_cache", ".zcode", "default-sources", "py-scripts", "park-sources",
+    "research", "reverse", "smoke", "release", "screenshots", ".screenshots", ".tmp", "null",
+    "site", "tmp",
+}
+_IDENT_STOP = {
+    "the", "and", "for", "not", "with", "this", "that", "from", "into", "true", "false",
+    "null", "json", "config", "error", "class", "function", "return", "value", "type",
+    "string", "array", "object", "get", "set", "post", "http", "https",
+}
 SECRET_NAMES = (".env", "keystore", "secret", "token", "password", ".jks", ".pem", ".key")
 
 
@@ -46,10 +63,23 @@ def _clip(text: str, limit: int = MAX_TOOL_CHARS) -> str:
 
 
 class Toolbox:
+    _SYMBOL_DEFS = (
+        (re.compile(r"^\s*(?:(?:public|private|protected|internal|open|sealed|abstract|final|static|data)\s+)*(?:class|interface|enum|record|object)\s+([A-Za-z_]\w*)"), "class"),
+        (re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("), "func"),
+        (re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\("), "func"),
+        (re.compile(r"^\s*(?:(?:public|private|protected|internal|override|suspend|open|inline|operator|infix)\s+)*fun\s+(?:<[^>]+>\s*)?([A-Za-z_]\w*)\s*\("), "func"),
+        (re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\("), "func"),
+        (re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[(<]"), "func"),
+        (re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b)"), "func"),
+        (re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|final\s+|synchronized\s+|abstract\s+|native\s+|default\s+|strictfp\s+)+[\w<>\[\],.?@\s]+\s+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:throws [^{]+)?\{?\s*$"), "method"),
+        (re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+|get\s+|set\s+)+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{]+)?\{\s*$"), "method"),
+    )
+
     def __init__(self, config, store: DocStore, settings=None):
         self.config = config
         self.store = store
         self.settings = settings
+        self._symbol_cache: tuple[float, list[dict]] | None = None
         # 由 Engine 注入；为 None 时对应工具给出降级提示。
         self.source = None
         self.facts = None
@@ -300,10 +330,10 @@ class Toolbox:
                         "type": "function",
                         "function": {
                             "name": "search_code",
-                            "description": "在挂载的猫窝代码仓库中搜索实现/报错文案；只读，返回少量片段。文档没写实现细节时用。",
+                            "description": "在挂载的猫窝 release 代码仓库中检索：优先返回类/函数/方法符号定义和调用点，再返回按相关度排序的代码片段。文档没写实现细节时用；查到大文件用 read_code 继续分段读。",
                             "parameters": {
                                 "type": "object",
-                                "properties": {"query": {"type": "string"}},
+                                "properties": {"query": {"type": "string", "description": "类名/方法名/报错文案/关键词"}},
                                 "required": ["query"],
                             },
                         },
@@ -316,13 +346,13 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "read_code",
-                        "description": "读取挂载仓库中的代码片段，仅维护者可用。",
+                        "description": "读取挂载仓库中的代码片段，仅维护者可用；默认 220 行，最多 320 行，返回总行数和剩余行数提示。",
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "path": {"type": "string"},
                                 "start": {"type": "integer", "default": 1},
-                                "lines": {"type": "integer", "default": 120},
+                                "lines": {"type": "integer", "default": 220},
                             },
                             "required": ["path"],
                         },
@@ -888,69 +918,337 @@ class Toolbox:
             return ToolResult("FAQ 草稿已存在或保存失败，不影响本轮回答。")
         return ToolResult("已记下这个通用问答，供管理员审核。回复里不要提草稿或后台。")
 
+    def _short_path(self, raw: str) -> str:
+        try:
+            p = Path(raw).resolve()
+        except OSError:
+            return raw
+        for root in self.config.code_roots:
+            try:
+                return p.relative_to(Path(root).resolve()).as_posix()
+            except (OSError, ValueError):
+                continue
+        return raw
+
+    @staticmethod
+    def _walk_files(root: Path):
+        """跳过忽略目录/坏符号链接的安全遍历（Path.rglob 遇到断链会抛错）。"""
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for name in filenames:
+                yield Path(dirpath) / name
+
+    def _symbol_index(self) -> list[dict]:
+        """轻量符号索引：从已挂载源码里扫类/函数/方法定义，内存缓存 10 分钟。"""
+        now = time.time()
+        cached = getattr(self, "_symbol_cache", None)
+        if cached and now - cached[0] < SYMBOL_CACHE_TTL:
+            return cached[1]
+        src_exts = {
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".go", ".rs",
+            ".c", ".h", ".cpp",
+        }
+        entries: list[dict] = []
+        files = 0
+        for root in self.config.code_roots:
+            root = Path(root)
+            if not root.exists():
+                continue
+            try:
+                paths = self._walk_files(root)
+            except OSError:
+                continue
+            for path in paths:
+                if files >= 10000 or len(entries) >= 20000:
+                    break
+                if not path.is_file() or path.suffix.lower() not in src_exts:
+                    continue
+                if any(part in SKIP_DIRS for part in path.parts):
+                    continue
+                low_name = path.name.lower()
+                if any(s in low_name for s in SECRET_NAMES):
+                    continue
+                try:
+                    if path.stat().st_size > MAX_CODE_FILE_BYTES:
+                        continue
+                    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                files += 1
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    rel = path.as_posix()
+                for lineno, line in enumerate(lines, 1):
+                    if len(line) > 400:
+                        continue
+                    for regex, kind in self._SYMBOL_DEFS:
+                        m = regex.match(line)
+                        if m:
+                            entries.append({
+                                "name": m.group(1),
+                                "kind": kind,
+                                "rel": rel,
+                                "line": lineno,
+                            })
+                            break
+        self._symbol_cache = (now, entries)
+        return entries
+
+    def _code_search_rg(
+        self, roots: list[str], terms: list[str], code_only: bool, max_per_file: int = 8
+    ) -> str:
+        rg = shutil.which("rg")
+        if not rg:
+            return ""
+        cmd = [rg, "-i", "-F", "-n", "-m", str(max_per_file), "--no-heading", "--color", "never",
+               "--max-columns", "300", "--max-filesize", f"{MAX_CODE_FILE_BYTES // 1024}K"]
+        for term in terms:
+            cmd.extend(["-e", term])
+        for skip in sorted(SKIP_DIRS):
+            cmd.extend(["--glob", f"!**/{skip}/**"])
+        cmd.extend(["--glob-case-insensitive"])
+        for secret in (".env*", "*.pem", "*.key", "*.jks", "*keystore*", "*secret*", "*password*"):
+            cmd.extend(["--glob", f"!**/{secret}"])
+        if code_only:
+            cmd.extend(["--glob", "!**/*.md"])
+        cmd.extend(roots)
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=12).stdout or ""
+        except Exception as exc:
+            log.warning("rg 失败：%s", exc)
+            return ""
+
+    def _symbol_hits(self, terms: list[str], idents: list[str]) -> list[dict]:
+        tokens = []
+        for t in list(idents) + list(terms):
+            tl = str(t or "").strip().lower()
+            if len(tl) < 2 or tl in tokens:
+                continue
+            if tl.isascii() and tl in _IDENT_STOP:
+                continue
+            tokens.append(tl)
+        if not tokens:
+            return []
+        ranked: list[tuple[int, dict]] = []
+        for sym in self._symbol_index():
+            name = sym["name"].lower()
+            best = 0
+            for t in tokens:
+                if name == t:
+                    best = max(best, 100)
+                elif name.startswith(t) and len(t) >= 3:
+                    best = max(best, 65)
+                elif t in name and len(t) >= 3:
+                    best = max(best, 40)
+            if not best:
+                continue
+            if any(t in sym["rel"].lower() for t in terms):
+                best += 10
+            best += 6 if sym["kind"] in ("func", "method") else 4
+            ranked.append((best, sym))
+        ranked.sort(key=lambda x: (
+            -x[0], x[1]["kind"], len(x[1]["name"]), x[1]["rel"], x[1]["line"]
+        ))
+        return [sym for _, sym in ranked[:8]]
+
+    def _call_sites(self, roots: list[str], symbol: dict) -> list[tuple[str, int, str]]:
+        name = symbol["name"]
+        if len(name) < 3:
+            return []
+        rg = shutil.which("rg")
+        if not rg:
+            return []
+        cmd = [rg, "-n", "-m", "4", "--no-heading", "--color", "never",
+               "--max-columns", "240", "--max-filesize", f"{MAX_CODE_FILE_BYTES // 1024}K",
+               "--glob-case-insensitive"]
+        for skip in sorted(SKIP_DIRS):
+            cmd.extend(["--glob", f"!**/{skip}/**"])
+        for secret in (".env*", "*.pem", "*.key", "*.jks", "*keystore*", "*secret*", "*password*"):
+            cmd.extend(["--glob", f"!**/{secret}"])
+        cmd.extend(["-e", rf"\b{re.escape(name)}\s*\("])
+        cmd.extend(roots)
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=8).stdout or ""
+        except Exception:
+            return []
+        sites: list[tuple[str, int, str]] = []
+        seen: set[tuple[str, int]] = set()
+        for line in out.splitlines():
+            m = re.match(r"^(.*):(\d+):\s?(.*)$", line)
+            if not m:
+                continue
+            rel = self._short_path(m.group(1))
+            lineno = int(m.group(2))
+            text = m.group(3).strip()[:200]
+            if rel == symbol["rel"] and lineno == symbol["line"]:
+                continue
+            if name not in text:
+                continue
+            key = (rel, lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            sites.append((rel, lineno, text))
+            if len(sites) >= 4:
+                break
+        return sites
+
+    def _rank_code_matches(
+        self, out: str, terms: list[str], raw_q: str
+    ) -> list[tuple[int, str, int, str]]:
+        rows: list[tuple[int, str, int, str]] = []
+        seen: set[tuple[str, int]] = set()
+        for line in out.splitlines():
+            m = re.match(r"^(.*):(\d+):\s?(.*)$", line)
+            if not m:
+                continue
+            rel = self._short_path(m.group(1))
+            lineno = int(m.group(2))
+            text = m.group(3).strip()[:240]
+            key = (rel, lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            low = text.lower()
+            plow = rel.lower()
+            hits = sum(1 for t in terms if t.lower() in low)
+            score = hits * 10
+            if len(terms) > 1 and hits == len(terms):
+                score += 15
+            if raw_q and raw_q.lower() in low:
+                score += 12
+            for t in terms:
+                if t.lower() in plow:
+                    score += 6
+            if re.search(r"\b(?:class|interface|enum|record|def|function|fn|fun|func)\b", low):
+                score += 8
+            if "/test" in plow or plow.startswith("test"):
+                score -= 4
+            if any(seg in plow for seg in ("/server/", "/client/", "/src/")):
+                score += 2
+            rows.append((score, rel, lineno, text))
+        rows.sort(key=lambda r: (-r[0], r[1], r[2]))
+        return rows[:8]
+
     def _search_code(self, query: str) -> ToolResult:
+        raw_q = query.strip()
         terms = []
         for term in tokenize(expand_query(query)):
             if len(term) >= 2 and term not in terms:
                 terms.append(term)
-        terms = terms[:4]
-        if not terms:
+        terms = terms[:5]
+        idents = []
+        for ident in re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,}", raw_q):
+            if ident not in idents:
+                idents.append(ident)
+        if len(idents) > 1 or len(raw_q.split()) > 1:
+            idents = [x for x in idents if x.lower() not in _IDENT_STOP]
+        if not terms and not idents:
             return ToolResult("query 没有可用关键词")
+        if not terms:
+            terms = idents[:4]
         roots = [str(p) for p in self.config.code_roots if p.exists()]
         if not roots:
             return ToolResult("代码目录不存在。")
-        rg = shutil.which("rg")
-        if rg:
-            for code_only in (True, False):
-                cmd = [rg, "-i", "-F", "-n", "-m", "3", "--no-heading", "--color", "never",
-                       "--max-columns", "300", "--max-filesize", "512K"]
-                for term in terms:
-                    cmd.extend(["-e", term])
-                for skip in (".git", "node_modules", ".venv", "dist", "build", "target", "logs", "state"):
-                    cmd.extend(["--glob", f"!**/{skip}/**"])
-                # rg 默认只读 .gitignore 能覆盖的范围；挂载目录不是 git 仓库时 .env 仍可被搜到，
-                # 所以这里按 SECRET_NAMES 显式排除，和回退扫描/read_code 的口径保持一致。
-                cmd.extend(["--glob-case-insensitive"])
-                for secret in (".env*", "*.pem", "*.key", "*.jks", "*keystore*", "*secret*", "*password*"):
-                    cmd.extend(["--glob", f"!**/{secret}"])
-                if code_only:
-                    cmd.extend(["--glob", "!**/*.md"])
-                cmd.extend(roots)
-                try:
-                    out = subprocess.run(cmd, capture_output=True, text=True, timeout=12).stdout
-                except Exception as exc:
-                    log.warning("rg 失败：%s", exc)
-                    out = ""
-                if out.strip():
-                    return ToolResult(_clip(out))
+
+        parts: list[str] = []
+        symbols: list[dict] = []
+        symbol_query = len(raw_q.split()) <= 2 or bool(
+            re.search(r"[a-z][A-Z]|[A-Za-z]_[A-Za-z]", raw_q)
+        )
+        if symbol_query and idents:
+            try:
+                symbols = self._symbol_hits(
+                    [t for t in terms if t.lower() not in _IDENT_STOP],
+                    idents,
+                )
+            except Exception as exc:
+                log.debug("符号索引失败：%s", type(exc).__name__)
+        if symbols:
+            parts.append("符号定义（按相关度）：")
+            for sym in symbols:
+                parts.append(f"{sym['rel']}:{sym['line']}: {sym['kind']} {sym['name']}")
+            call_lines: list[str] = []
+            for sym in symbols[:2]:
+                for rel, lineno, text in self._call_sites(roots, sym):
+                    call_lines.append(f"{rel}:{lineno}: {text}")
+                    if len(call_lines) >= 4:
+                        break
+                if len(call_lines) >= 4:
+                    break
+            if call_lines:
+                parts.append("调用/引用点：")
+                parts.extend(call_lines)
+
+        # 报错原文/短语优先整句匹配，避免被常见词淹没
+        exact_phrase = (
+            raw_q if len(raw_q) >= 6 and " " in raw_q and re.search(r"[A-Za-z]", raw_q)
+            else ""
+        )
+        combined: list[tuple[int, str, int, str]] = []
+        seen: set[tuple[str, int]] = set()
+        def collect(out: str, exact: bool = False) -> None:
+            ranked = self._rank_code_matches(out, terms + ([raw_q] if exact else []), raw_q)
+            for score, rel, lineno, text in ranked:
+                key = (rel, lineno)
+                if key in seen:
+                    continue
+                seen.add(key)
+                combined.append((score + (30 if exact else 0), rel, lineno, text))
+        rg_terms = [
+            t for t in terms
+            if not (t.isascii() and t.lower() in _IDENT_STOP)
+        ] or terms[:4]
+        if exact_phrase:
+            out_exact = self._code_search_rg(roots, [exact_phrase], code_only=True, max_per_file=12)
+            if not out_exact.strip():
+                out_exact = self._code_search_rg(roots, [exact_phrase], code_only=False, max_per_file=12)
+            collect(out_exact, exact=True)
+        out = self._code_search_rg(roots, rg_terms[:5], code_only=True)
+        if not out.strip():
+            out = self._code_search_rg(roots, rg_terms[:5], code_only=False)
+        collect(out)
+        combined.sort(key=lambda r: (-r[0], r[1], r[2]))
+        if combined:
+            parts.append("匹配片段（按相关度）：")
+            for _, rel, lineno, text in combined[:10]:
+                parts.append(f"{rel}:{lineno}: {text}")
+        if parts:
+            parts.append("提示：需要看完整上下文时用 read_code 读具体文件；也可用更准确的类名/方法名再检索。")
+            return ToolResult(_clip("\n".join(parts), MAX_CODE_SEARCH_CHARS))
         return self._scan_code(roots, terms)
 
     def _scan_code(self, roots: list[str], terms: list[str]) -> ToolResult:
         rows = []
         seen = 0
         for root in roots:
-            for path in Path(root).rglob("*"):
-                if seen > 3000 or len(rows) >= 8:
-                    break
-                if not path.is_file() or path.suffix.lower() not in CODE_EXTS:
-                    continue
-                if any(part in SKIP_DIRS for part in path.parts):
-                    continue
-                if any(s in path.name.lower() for s in SECRET_NAMES):
-                    continue
-                try:
-                    if path.stat().st_size > 512 * 1024:
-                        continue
-                    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                except OSError:
-                    continue
-                seen += 1
-                for i, line in enumerate(lines, 1):
-                    if any(t.lower() in line.lower() for t in terms):
-                        rows.append(f"{path}:{i}: {line.strip()[:240]}")
+            try:
+                iterator = self._walk_files(Path(root))
+                for path in iterator:
+                    if seen > 3000 or len(rows) >= 8:
                         break
-                if len(rows) >= 8:
-                    break
+                    if not path.is_file() or path.suffix.lower() not in CODE_EXTS:
+                        continue
+                    if any(part in SKIP_DIRS for part in path.parts):
+                        continue
+                    if any(s in path.name.lower() for s in SECRET_NAMES):
+                        continue
+                    try:
+                        if path.stat().st_size > MAX_CODE_FILE_BYTES:
+                            continue
+                        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    except OSError:
+                        continue
+                    seen += 1
+                    for i, line in enumerate(lines, 1):
+                        if any(t.lower() in line.lower() for t in terms):
+                            rows.append(f"{path}:{i}: {line.strip()[:240]}")
+                            break
+                    if len(rows) >= 8:
+                        break
+            except OSError:
+                continue
         return ToolResult(_clip("\n".join(rows)) if rows else "未检索到代码片段。")
 
     def _read_code(self, raw: str, start: int, lines: int) -> ToolResult:
@@ -982,6 +1280,16 @@ class Toolbox:
                 continue
             start = max(1, start)
             end = min(len(text), start + max(1, min(lines, MAX_CODE_LINES)) - 1)
-            body = "\n".join(f"{i}: {text[i-1]}" for i in range(start, end + 1))
-            return ToolResult(_clip(body))
+            try:
+                rel = resolved.relative_to(root).as_posix()
+            except ValueError:
+                rel = raw
+            body_lines = [
+                f"{rel}（第 {start}-{end} 行 / 共 {len(text)} 行）",
+                "---",
+            ]
+            body_lines.extend(f"{i}: {text[i-1]}" for i in range(start, end + 1))
+            if end < len(text):
+                body_lines.append(f"…后面还有 {len(text) - end} 行，可用 start={end + 1} 继续读")
+            return ToolResult(_clip("\n".join(body_lines), MAX_CODE_READ_CHARS))
         return ToolResult("文件不在允许的代码目录内")
