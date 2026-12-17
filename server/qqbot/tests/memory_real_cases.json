@@ -1,0 +1,116 @@
+[
+  {
+    "name": "安装应用-windows安装包",
+    "question": "怎么安装应用",
+    "memories": [
+      {"content": "Windows 安装 MeowTV：下载 setup 安装包，双击安装并按向导完成", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["setup", "安装包"]
+  },
+  {
+    "name": "windows免安装版与安装版区别",
+    "question": "windows 免安装版和安装版有什么区别，选哪个",
+    "memories": [
+      {"content": "Windows 免安装版是绿色 zip 包，解压运行 MeowTV.exe，不写注册表；安装版用 setup.exe 安装", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["zip", "setup.exe"]
+  },
+  {
+    "name": "卸载与彻底清理",
+    "question": "写我一键卸载清除脚本",
+    "memories": [
+      {"content": "卸载先运行安装目录 uninstall.exe；彻底清理再删除 %APPDATA%\\MeowTV 和缓存目录", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["uninstall.exe", "%APPDATA%"]
+  },
+  {
+    "name": "肥猫源重定向与HTML报错",
+    "question": "肥猫源不能读取配置地址，报 not a JSON config",
+    "memories": [
+      {"content": "肥猫源地址已变更，导入前先点读取确认返回 JSON；遇到 301/302 跟随跳转后仍返回 HTML 说明地址已失效", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["JSON", "301"]
+  },
+  {
+    "name": "iOS加密源解密失败-旧版覆盖",
+    "question": "iOS 加密源解密失败怎么办",
+    "memories": [
+      {"content": "iOS 1.5.12 加密源解密失败需等修复", "kind": "fact", "key": "ios-decrypt", "version": "1.5.12"},
+      {"content": "iOS 加密源解密失败先升级到 1.5.13，旧版 Guard 解密已修复", "kind": "fact", "key": "ios-decrypt", "version": "1.5.13"}
+    ],
+    "expect_contains": ["1.5.13", "修复"],
+    "expect_not_contains": ["等修复"]
+  },
+  {
+    "name": "播放失败-代理451拦截",
+    "question": "播放失败本机代理拦截了这个地址怎么办",
+    "memories": [
+      {"content": "播放失败先切直连，再换线路；遇到本机代理拦截 451 时关闭代理或改用直连", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["直连", "代理"]
+  },
+  {
+    "name": "片库添加WebDAV",
+    "question": "片库怎么添加 WebDAV",
+    "memories": [
+      {"content": "片库添加 WebDAV：进入片库页新增目录，填服务器地址、账号密码并扫描", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["WebDAV", "扫描"]
+  },
+  {
+    "name": "弹幕不显示",
+    "question": "弹幕不显示怎么办，弹幕源怎么弄",
+    "memories": [
+      {"content": "弹幕不显示：先检查弹幕开关和弹幕源地址，再在播放页手动搜索弹幕", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["弹幕源", "手动搜索"]
+  },
+  {
+    "name": "配置外部后端",
+    "question": "怎么配置外部后端",
+    "memories": [
+      {"content": "外部后端在设置→后端里填 http://主机IP:30010，PC 与 TV 可以共用同一个 apiserver", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["30010", "apiserver"]
+  },
+  {
+    "name": "升级与降级",
+    "question": "怎么降级旧版本",
+    "memories": [
+      {"content": "升级到最新版在设置→关于里检查更新；降级需要先卸载当前版本再安装旧版安装包，数据目录保留", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["旧版", "数据目录"]
+  },
+  {
+    "name": "反馈bug",
+    "question": "怎么反馈 bug",
+    "memories": [
+      {"content": "反馈 bug 请在群里说明平台、版本、复现步骤和报错，或到 GitHub issues 提交", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["版本", "issues"]
+  },
+  {
+    "name": "js源与py源区别",
+    "question": "js源和py源有什么区别",
+    "memories": [
+      {"content": "JavaScript 源用于 TV/PC 客户端，Python 源由后端运行环境加载；不要把脚本源当 JSON 配置导入", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["JavaScript", "Python"]
+  },
+  {
+    "name": "本地后端局域网访问",
+    "question": "本地后端其他设备连不上怎么办",
+    "memories": [
+      {"content": "本地后端默认监听 127.0.0.1:30010，仅本机可用；同一局域网设备访问要改用电脑局域网 IP", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["30010", "局域网"]
+  },
+  {
+    "name": "导入源包",
+    "question": "怎么导入源包",
+    "memories": [
+      {"content": "导入源包：打开设置→搜索与源，选择导入源包文件，读取确认后保存并刷新站点列表", "kind": "fact", "pinned": true}
+    ],
+    "expect_contains": ["导入源包", "搜索与源"]
+  }
+]

@@ -611,9 +611,14 @@ class AutoAnswerer:
         if len(text) >= 15:
             self._cancel(group, "someone_replied")
 
-    @staticmethod
-    def _session_key(group: str, user: str) -> str:
-        # 与 @ 问答共用同一 (群,人) 会话；auto 只读不写，实际发出后再由 app 补写。
+    def _session_key(self, group: str, user: str) -> str:
+        # 与 @ 问答共用同一会话策略：member/ member_context 按人，group 全群共享；auto 只读不写。
+        fn = getattr(self.engine, "session_key_for", None)
+        if callable(fn):
+            try:
+                return fn(group, user)
+            except Exception:
+                pass
         return f"{group}:{user}"
 
     def _cancel(self, group: str, reason: str) -> None:

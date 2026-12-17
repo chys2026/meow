@@ -3,10 +3,10 @@
 
 在 GitHub Actions 的临时检出中运行，覆盖：
   diagnose - 从报错/日志文字里结构化提取问题分类与排查方向
-  source   - 源配置抓取/跳转/HTML 检测（SourceInspector）+ 后端导入 dryRun
+  source   - 源配置抓取/跳转链/HTML/坏 JSON 检测（SourceInspector）+ 后端导入 dryRun
   search   - 后端 /api/search 返回结构
-  play     - 本地片库保存、列目录、Range 播放、路径穿越拦截
-  tests    - qqbot 单测 + 检索评测
+  play     - 本地片库保存、列目录、Range 播放、中文文件名、路径穿越拦截
+  tests    - qqbot 单测 + 检索评测 + 记忆质量评测
 
 结果写入 JSON / Markdown，由 workflow 负责回写 issue 评论或失败 issue；
 本脚本绝不写仓库文件，也不执行 git push/merge。
@@ -71,6 +71,19 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(301)
             self.send_header("Location", "/config.json")
             self.end_headers()
+            return
+        if path == "/redirect-chain":
+            self.send_response(302)
+            self.send_header("Location", "/redirect")
+            self.end_headers()
+            return
+        if path == "/bad.json":
+            body = b"{not-json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if path == "/html":
             body = b"<html><body>not a config</body></html>"
@@ -255,6 +268,22 @@ def check_source(checks: Checks, url: str, backend_url: str = "") -> None:
                 f"ok={bad.ok} text={bad.text[:80]}",
                 int((time.time() - t1) * 1000),
             )
+            t1b = time.time()
+            chain = _inspector(allow_private=True).inspect(local + "/redirect-chain", "sandbox", "ci")
+            checks.add(
+                "source.follow_redirect_chain",
+                bool(chain.ok and chain.meta.get("sites", 0) >= 1),
+                f"ok={chain.ok} sites={chain.meta.get('sites')} reason={chain.meta.get('reason')}",
+                int((time.time() - t1b) * 1000),
+            )
+            t1c = time.time()
+            bad_json = _inspector(allow_private=True).inspect(local + "/bad.json", "sandbox", "ci")
+            checks.add(
+                "source.detect_invalid_json",
+                not bad_json.ok,
+                f"ok={bad_json.ok} text={bad_json.text[:80]}",
+                int((time.time() - t1c) * 1000),
+            )
         if backend_url:
             t2 = time.time()
             st, body, _ = _http(
@@ -269,6 +298,23 @@ def check_source(checks: Checks, url: str, backend_url: str = "") -> None:
                 f"HTTP {st} keys={list(body)[:6]}",
                 int((time.time() - t2) * 1000),
             )
+            if not url:
+                t3 = time.time()
+                try:
+                    st_html, body_html, _ = _http(
+                        "POST",
+                        backend_url + "/api/config/import",
+                        {"url": local + "/html", "dryRun": True},
+                        timeout=60,
+                    )
+                except Exception as exc:
+                    st_html, body_html = 400, {"error": type(exc).__name__}
+                checks.add(
+                    "source.backend_import_html_rejected",
+                    st_html < 500 and isinstance(body_html, dict) and (st_html != 200 or body_html.get("ok") is False or "error" in body_html),
+                    f"HTTP {st_html} keys={list(body_html)[:5] if isinstance(body_html, dict) else body_html}",
+                    int((time.time() - t3) * 1000),
+                )
 
 
 def check_search(checks: Checks, backend_url: str, keyword: str) -> None:
@@ -296,6 +342,8 @@ def check_play(checks: Checks, backend_url: str) -> None:
     with tempfile.TemporaryDirectory(prefix="meow-sandbox-lib-") as libdir:
         media = Path(libdir) / "sandbox.mp4"
         media.write_bytes(bytes(2048))
+        unicode_media = Path(libdir) / "测试 视频.mp4"
+        unicode_media.write_bytes(bytes(1024))
         t0 = time.time()
         st, body, _ = _http(
             "POST",
@@ -326,8 +374,8 @@ def check_play(checks: Checks, backend_url: str) -> None:
         names = [str((x or {}).get("name") or "") for x in (files or [])]
         checks.add(
             "play.library_list",
-            st == 200 and any("sandbox.mp4" in n for n in names),
-            f"HTTP {st} files={names[:4]}",
+            st == 200 and any("sandbox.mp4" in n for n in names) and any("测试 视频.mp4" in n for n in names),
+            f"HTTP {st} files={names[:6]}",
             int((time.time() - t1) * 1000),
         )
         t2 = time.time()
@@ -342,6 +390,22 @@ def check_play(checks: Checks, backend_url: str) -> None:
             st in (200, 206) and size > 0,
             f"HTTP {st} bytes={size}",
             int((time.time() - t2) * 1000),
+        )
+        t2b = time.time()
+        unicode_stream = (
+            backend_url
+            + "/api/library/stream?lib=sandbox-local&path="
+            + urllib.parse.quote("测试 视频.mp4")
+        )
+        try:
+            st_u, _, size_u = _http("GET", unicode_stream, headers={"Range": "bytes=0-31"}, timeout=30)
+        except Exception as exc:
+            st_u, size_u = 0, 0
+        checks.add(
+            "play.library_stream_unicode_name",
+            st_u in (200, 206) and size_u > 0,
+            f"HTTP {st_u} bytes={size_u}",
+            int((time.time() - t2b) * 1000),
         )
         t3 = time.time()
         try:
@@ -395,6 +459,22 @@ def check_tests(checks: Checks) -> None:
         eval_proc.returncode == 0,
         " / ".join(tail2)[-250:],
         int((time.time() - t1) * 1000),
+    )
+    t2 = time.time()
+    mem_proc = subprocess.run(
+        [sys.executable, "tests/eval_memory.py", "--min-rate", "1.0"],
+        cwd=str(HERE),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    tail3 = ((mem_proc.stdout or "") + (mem_proc.stderr or "")).strip().splitlines()[-2:]
+    checks.add(
+        "tests.memory_eval",
+        mem_proc.returncode == 0,
+        " / ".join(tail3)[-250:],
+        int((time.time() - t2) * 1000),
     )
 
 

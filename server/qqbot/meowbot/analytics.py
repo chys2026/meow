@@ -355,6 +355,45 @@ class MetricsStore:
             log.debug("maintenance_runs 记录失败：%s", exc)
             return False
 
+    def background_calls_today(self) -> int:
+        """今天后台任务已消耗的模型调用次数（会话整理/话题总结/冲突判断/语义复核）。"""
+        start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        try:
+            with self._lock:
+                row = self._db.execute(
+                    "SELECT COUNT(*) FROM model_calls WHERE ts>=? AND task IN ('summarize','consolidate','conflict','judge')",
+                    (start,),
+                ).fetchone()
+            return int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            return 0
+
+    def maintenance_history(self, days: int = 7, limit: int = 50) -> list[dict]:
+        since = time.time() - max(1, int(days)) * 86400
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT ts,kind,ok,duration_ms,detail FROM maintenance_runs"
+                    " WHERE ts>=? ORDER BY id DESC LIMIT ?",
+                    (since, max(1, min(200, int(limit)))),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for ts, kind, ok, duration_ms, detail in rows:
+            try:
+                parsed = json.loads(detail or "{}")
+            except ValueError:
+                parsed = {}
+            out.append(
+                {
+                    "ts": float(ts or 0), "kind": kind or "hourly",
+                    "ok": bool(ok), "duration_ms": int(duration_ms or 0),
+                    "detail": parsed if isinstance(parsed, dict) else {},
+                }
+            )
+        return out
+
     def maintenance_status(self, limit: int = 20) -> list[dict]:
         """每类后台任务返回最近一次运行状态（按最近运行时间倒序）。"""
         try:

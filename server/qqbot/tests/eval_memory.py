@@ -488,6 +488,46 @@ def _consolidation():
         assert mem.list_memories("g1") == []
 
 
+def _load_real_cases():
+    path = HERE / "memory_real_cases.json"
+    if not path.exists():
+        return
+    try:
+        specs = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        specs = []
+
+    def make_runner(spec):
+        def runner():
+            with sandbox() as sb:
+                mem = sb.memory()
+                for item in spec.get("memories") or []:
+                    mem.add_memory(
+                        spec.get("group", "g1"), item["content"],
+                        user=item.get("user", ""), kind=item.get("kind", "fact"),
+                        key=item.get("key", ""), version=item.get("version", ""),
+                        pinned=bool(item.get("pinned", False)),
+                    )
+                for item in spec.get("shared") or []:
+                    mem.add_shared_memory(item, pinned=bool(spec.get("shared_pinned", False)))
+                text = mem.format_for_prompt(
+                    spec.get("group", "g1"), spec.get("user", "u1"),
+                    spec.get("question", ""),
+                    current_version=spec.get("current_version", ""),
+                )
+                for expect in spec.get("expect_contains") or []:
+                    assert expect in text, f"缺少期望内容：{expect}"
+                for bad in spec.get("expect_not_contains") or []:
+                    assert bad not in text, f"不应出现：{bad}"
+        return runner
+
+    for item in specs:
+        CASES.append((f"real:{item.get('name') or item.get('question', 'case')}", make_runner(item)))
+
+
+_load_real_cases()
+
+
 def run_all() -> list[dict]:
     results = []
     for name, fn in CASES:

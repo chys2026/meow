@@ -914,8 +914,16 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         status.metrics.model_call_stats(hours=24)
                         if getattr(status, "metrics", None) is not None else {}
                     ),
+                    "models_7d": (
+                        status.metrics.model_call_stats(hours=24 * 7)
+                        if getattr(status, "metrics", None) is not None else {}
+                    ),
                     "maintenance": (
                         status.metrics.maintenance_status(limit=20)
+                        if getattr(status, "metrics", None) is not None else []
+                    ),
+                    "maintenance_history": (
+                        status.metrics.maintenance_history(days=7, limit=30)
                         if getattr(status, "metrics", None) is not None else []
                     ),
                     "state_dir": str(status.config.state_dir),
@@ -1593,7 +1601,14 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         sessions = getattr(status, "sessions", None)
                         if sessions is not None:
                             try:
-                                sessions.clear(f"{group}:{user}")
+                                engine = getattr(status, "engine", None)
+                                skey = (
+                                    engine.session_key_for(group, user)
+                                    if engine is not None and callable(getattr(engine, "session_key_for", None))
+                                    else f"{group}:{user}"
+                                )
+                                if skey and not str(skey).endswith(":__group__"):
+                                    sessions.clear(skey)
                             except Exception:
                                 pass
                         result.update({

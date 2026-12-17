@@ -469,6 +469,12 @@ class MeowClient(botpy.Client):
             loop_started = time.monotonic()
             loop_detail: dict = {}
             try:
+                bg_limit = int(self.settings.value("background_daily_model_limit") or 0)
+                bg_used = self.metrics.background_calls_today() if self.metrics is not None else 0
+                bg_ok = bg_limit <= 0 or bg_used < bg_limit
+                loop_detail["background_budget"] = {
+                    "limit": bg_limit, "used": bg_used, "ok": bg_ok,
+                }
                 today = time.strftime("%Y-%m-%d")
                 last = ""
                 if last_path.exists():
@@ -500,7 +506,7 @@ class MeowClient(botpy.Client):
                         )
                     except Exception:
                         log.debug("回归题候选写入失败", exc_info=True)
-                    if bool(self.settings.value("memory_candidate_auto")) and self.memory is not None:
+                    if bg_ok and bool(self.settings.value("memory_candidate_auto")) and self.memory is not None:
                         try:
                             cand = await asyncio.to_thread(
                                 operations.generate_memory_candidates,
@@ -529,7 +535,7 @@ class MeowClient(botpy.Client):
                         "定期维护：merged=%s pruned=%s drafts=%s",
                         result["merged"], result["pruned"], result["drafts"],
                     )
-                if bool(self.settings.value("semantic_review_auto")) and self.metrics is not None:
+                if bg_ok and bool(self.settings.value("semantic_review_auto")) and self.metrics is not None:
                     try:
                         review = await asyncio.to_thread(
                             operations.run_semantic_reviews, self.status, 3
@@ -545,7 +551,7 @@ class MeowClient(botpy.Client):
                 # 低频后台记忆整理：空闲会话 → 用户档案字段 + 待审核记忆候选；话题 → 模型总结。
                 engine_obj = getattr(self.status, "engine", None) if self.status is not None else None
                 model_healthy = bool(engine_obj._model_healthy()) if engine_obj is not None else False
-                if model_healthy and self.memory is not None:
+                if bg_ok and model_healthy and self.memory is not None:
                     if (
                         bool(self.settings.value("memory_consolidate_auto"))
                         and getattr(self.status, "sessions", None) is not None
@@ -1086,6 +1092,15 @@ class MeowClient(botpy.Client):
             await self._send(message, "导出失败，请到控制台查看。", prefer_image=False)
         return True
 
+    def _session_key(self, group_id: str, member_id: str) -> str:
+        fn = getattr(getattr(self, "engine", None), "session_key_for", None)
+        if callable(fn):
+            try:
+                return str(fn(group_id, member_id) or "")
+            except Exception:
+                pass
+        return f"{group_id}:{member_id}"
+
     def _user_memory_command(self, group_id: str, member_id: str, text: str) -> str:
         """群友个人记忆命令：只作用于当前群+当前群友，不触碰群记忆/共享知识。"""
         q = re.sub(r"\s+", "", str(text or "")).lower()
@@ -1111,7 +1126,9 @@ class MeowClient(botpy.Client):
             sessions = getattr(status, "sessions", None) if status is not None else None
             if sessions is not None:
                 try:
-                    sessions.clear(f"{group_id}:{member_id}")
+                    skey = self._session_key(group_id, member_id)
+                    if skey and not skey.endswith(":__group__"):
+                        sessions.clear(skey)
                 except Exception:
                     pass
             detail = f"个人记忆 {notes} 条" + ("和排障档案" if case_cleared else "和短期对话")

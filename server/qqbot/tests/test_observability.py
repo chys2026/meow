@@ -45,6 +45,15 @@ class ObservabilityTest(unittest.TestCase):
         self.assertEqual(by_task["gate"]["ok_rate"], 0.75)
         self.assertEqual(by_task["chat"]["fallback"], 1)
 
+    def test_background_calls_today_and_history(self):
+        for task in ("summarize", "consolidate", "conflict", "judge", "chat", "gate"):
+            self.metrics.record_model_call(task=task, provider="p", model="m", ok=True, ms=10)
+        self.assertEqual(self.metrics.background_calls_today(), 4)
+        self.metrics.record_maintenance("topics", True, 50, {"updated": 1})
+        hist = self.metrics.maintenance_history(days=7)
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["kind"], "topics")
+
     def test_maintenance_status_keeps_latest_per_kind(self):
         self.metrics.record_maintenance("consolidate", True, 100, {"sessions": 1})
         self.metrics.record_maintenance("consolidate", False, 200, {"error": "Timeout"})

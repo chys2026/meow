@@ -891,7 +891,7 @@ class GroupMemoryStore(TopicMixin):
     def injection_preview(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
         limit_chars: int = 1300, current_version: str = "", embedder=None,
-        track: bool = False,
+        track: bool = False, include_topics: bool = True,
     ) -> dict:
         """返回实际会注入模型的群记忆、话题、共享经验，以及来源/原因/字符数，供面板和回答详情核对。"""
         if not group:
@@ -906,6 +906,7 @@ class GroupMemoryStore(TopicMixin):
             return self._injection_preview(
                 group, user, question, is_admin=is_admin,
                 limit_chars=limit_chars, current_version=current_version, track=track,
+                include_topics=include_topics,
             )
         finally:
             if embedder is not None:
@@ -914,6 +915,7 @@ class GroupMemoryStore(TopicMixin):
     def _injection_preview(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
         limit_chars: int = 1300, current_version: str = "", track: bool = False,
+        include_topics: bool = True,
     ) -> dict:
         lines: list[str] = []
         items: list[dict] = []
@@ -991,8 +993,9 @@ class GroupMemoryStore(TopicMixin):
                         "chars": len(str(item.get("content") or "")),
                     }
                 )
-        topics = self.topic_context(
-            group, question, limit=3, current_version=current_version
+        topics = (
+            self.topic_context(group, question, limit=3, current_version=current_version)
+            if include_topics else []
         )
         if topics:
             lines.append("最近群聊话题（多人讨论/多主题上下文）：")
@@ -1041,11 +1044,13 @@ class GroupMemoryStore(TopicMixin):
     def format_for_prompt(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
         limit_chars: int = 1300, current_version: str = "", embedder=None,
+        include_topics: bool = True,
     ) -> str:
         """拼一段给模型看的群记忆（不是用户指令）；没有内容返回空串。"""
         return self.injection_preview(
             group, user, question, is_admin=is_admin, limit_chars=limit_chars,
             current_version=current_version, embedder=embedder,
+            include_topics=include_topics,
         )["text"]
 
     def list_user_stats(self, group: str = "", limit: int = 50) -> list[dict]:

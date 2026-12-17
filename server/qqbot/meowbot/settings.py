@@ -17,7 +17,7 @@ import re
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import crypto
@@ -54,6 +54,7 @@ class Spec:
     help: str = ""
     per_group: bool = True
     restart: bool = False
+    advanced: bool = False
 
 
 def build_specs(config) -> dict[str, Spec]:
@@ -163,6 +164,11 @@ def build_specs(config) -> dict[str, Spec]:
         Spec("persona_scene_adapt", "按场景调整语气", "bool", True, "persona",
              help="排障更冷静清楚、着急时先给最短步骤、闲聊轻松自然"),
 
+        Spec(
+            "session_mode", "群聊会话模式", "enum", "member_context", "memory",
+            ("member_context", "member", "group"),
+            help="member_context=成员独立会话+按需读取群上下文（默认）；member=仅成员独立会话，不提供群上下文工具/话题；group=全群共享同一段会话",
+        ),
         Spec("group_memory_enabled", "启用群聊长期记忆", "bool", True, "memory"),
         Spec("user_memory_enabled", "允许群友记住个人偏好", "bool", True, "memory",
              help="普通群友可通过 remember_me 写自己的 user_note，仅本人可见，不影响群记忆"),
@@ -182,6 +188,9 @@ def build_specs(config) -> dict[str, Spec]:
              help="低频把空闲会话整理成用户档案字段和待审核群记忆候选，不直接写正式群记忆"),
         Spec("topic_summary_auto", "模型总结群话题", "bool", True, "memory", per_group=False,
              help="把多人话题整理成标题/摘要/结论/未解决点，失败时保留原话题"),
+        Spec("background_daily_model_limit", "后台任务每日模型调用上限", "int", 40, "limit",
+             minimum=0, maximum=500, per_group=False,
+             help="会话整理/话题总结/语义复核/冲突判断合计上限；0=不限，超限自动跳过等待次日"),
         Spec("web_fetch_enabled", "联网只读网页", "bool", True, "memory",
              help="允许模型抓取公网文本页面补充资料；自动屏蔽内网地址"),
         Spec("web_fetch_domains", "联网域名白名单", "str",
@@ -313,7 +322,19 @@ def build_specs(config) -> dict[str, Spec]:
         Spec("code_sync_auto", "自动同步 release 代码（24h）", "bool", False, "system", per_group=False,
              help="每 24 小时检查并切换最新 release-v* tag；只同步发布版，不拉 main；需挂载可写同步目录"),
     ]
-    return {item.key: item for item in items}
+    specs = {item.key: item for item in items}
+    advanced_keys = {
+        "auto_gate_per_minute", "auto_proactive_prob", "auto_proactive_keywords",
+        "context_history_keep", "context_summary_msgs", "context_summary_chars",
+        "context_budget_chars", "agent_max_steps", "agent_max_calls", "agent_timeout_sec",
+        "group_context_limit", "group_context_window",
+        "user_memory_max_items", "user_memory_daily_writes",
+        "background_daily_model_limit",
+    }
+    for key in advanced_keys:
+        if key in specs:
+            specs[key] = replace(specs[key], advanced=True)
+    return specs
 
 
 _NL_BOOL_RULES = (
@@ -771,6 +792,7 @@ class SettingsStore:
                 "max": spec.maximum,
                 "help": spec.help,
                 "per_group": spec.per_group,
+                "advanced": spec.advanced,
                 "default": spec.default,
             }
             for spec in self.specs.values()

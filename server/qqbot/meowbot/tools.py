@@ -125,7 +125,8 @@ class Toolbox:
         return bool(getattr(self.config, "code_search_public", True))
 
     def schemas(
-        self, include_code: bool, include_read: bool = False, include_docs: bool = True
+        self, include_code: bool, include_read: bool = False, include_docs: bool = True,
+        include_group_context: bool = True,
     ) -> list[dict]:
         tools = []
         if include_docs:
@@ -215,7 +216,7 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "read_group_context",
-                        "description": "查看当前群最近的消息记录和群内缓存的截图（含时间、发言者和图片对应关系）。当用户说“上面/刚才/前面/这个报错/看下截图”等依赖群聊上下文，或需要确认最近谁发过什么图时调用；由你判断是否需要以及是否带图，不要凭关键词猜测。默认最近 30 分钟、最多 15 条消息、最多 8 张截图（上限 12，自动压缩）；可按需放宽到 24 小时/150 条。",
+                        "description": "查看当前群最近的消息记录和群内缓存的截图（含时间、发言者和图片对应关系）。当用户说“上面/刚才/前面/他说的/这个报错/看下截图”等依赖群聊上下文，或需要确认最近谁发过什么图时，优先先调用本工具看清上下文再回答；结合发言者和时间理解指代，不要让用户重复贴已经发过的内容。默认最近 30 分钟、最多 15 条消息、最多 8 张截图（上限 12，自动压缩）；可按需放宽到 24 小时/150 条。",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -411,6 +412,11 @@ class Toolbox:
         assert_read_only_tools(
             str((item.get("function") or {}).get("name") or "") for item in tools
         )
+        if not include_group_context:
+            tools = [
+                item for item in tools
+                if str((item.get("function") or {}).get("name") or "") != "read_group_context"
+            ]
         return tools
 
     def run(self, name: str, arguments: str, member_openid: str, group_openid: str = "") -> ToolResult:
