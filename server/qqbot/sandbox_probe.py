@@ -166,7 +166,7 @@ def build_job_spec(payload: dict, name: str) -> dict:
                                             {
                                                 "key": "kubernetes.io/hostname",
                                                 "operator": "In",
-                                                "values": ["panther0"],
+                                                "values": ["panther0", "panther1", "panther2"],
                                             }
                                         ]
                                     }
