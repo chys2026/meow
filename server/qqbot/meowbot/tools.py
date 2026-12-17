@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,7 @@ MAX_DOC_BYTES = 12 * 1024
 MAX_DOC_READ_BYTES = 200 * 1024
 MAX_CODE_LINES = 320
 MAX_CODE_FILE_BYTES = 3 * 1024 * 1024
-SYMBOL_CACHE_TTL = 600.0
+SYMBOL_CACHE_TTL = 3600.0
 MAX_OUTLINE_DOCS = 80
 CODE_EXTS = {
     ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".kt", ".go", ".rs", ".c", ".h",
@@ -80,6 +81,12 @@ class Toolbox:
         self.store = store
         self.settings = settings
         self._symbol_cache: tuple[float, list[dict]] | None = None
+        # 启动后后台预热符号索引，避免第一条查代码问题冷启动等 5~10 秒
+        if getattr(config, "code_roots", None):
+            try:
+                threading.Thread(target=self._warm_symbols, daemon=True).start()
+            except Exception:
+                pass
         # 由 Engine 注入；为 None 时对应工具给出降级提示。
         self.source = None
         self.facts = None
@@ -929,6 +936,12 @@ class Toolbox:
             except (OSError, ValueError):
                 continue
         return raw
+
+    def _warm_symbols(self) -> None:
+        try:
+            self._symbol_index()
+        except Exception as exc:
+            log.debug("符号索引预热失败：%s", type(exc).__name__)
 
     @staticmethod
     def _walk_files(root: Path):
