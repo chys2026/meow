@@ -152,24 +152,29 @@ describe('「搜索与源」分组顺序', () => {
     const body = tpl.slice(start, end)
     const groups = [...body.matchAll(/<span class="font-medium text-ink-2">([^<]+)<\/span>/g)]
       .map((m) => m[1].trim())
+    // 2026-12-16：网盘登录归回源侧，搜索相关拆出独立小标题；测试按当前结构收口。
     expect(groups).toEqual([
       '换源',
       '源更新',
       '源包与导出',
       '站点明细与源健康',
-      '运行时与过滤',
+      '源运行环境',
+      '网盘登录',
+      '搜索相关',
       '搜索行为',
     ])
   })
 
-  it('网盘登录在「播放」区，不在「搜索与源」区', () => {
+  it('网盘登录在「搜索与源」区，不再在「播放」区', () => {
+    // 2026-12-16 用户改口：网盘是取流地址的来源，登录属于账号/源侧，不是播放行为。
+    // 原用例（2026-12-15）按“挪去播放”写，已与当前产品决定冲突。
     const src = readSettings()
     const tpl = src.slice(src.indexOf('<template>'))
     const source = tpl.slice(tpl.indexOf('data-sec="source"'), tpl.indexOf('data-sec="live"'))
-    expect(source, '网盘登录不该留在搜索与源').not.toContain('登录网盘')
+    expect(source, '网盘登录应留在搜索与源').toContain('登录网盘')
     const play = tpl.slice(tpl.indexOf('data-sec="play"'), tpl.indexOf('data-sec="danmaku"'))
     expect(play.indexOf('data-sec="play"'), '找不到 play 分区').toBeGreaterThan(-1)
-    expect(play, '网盘登录应落在播放区').toContain('登录网盘')
+    expect(play, '网盘登录不该再出现在播放区').not.toContain('登录网盘')
   })
 
   it('出站体检有从源侧直达的入口（面板仍在维护区，不重复实现）', () => {

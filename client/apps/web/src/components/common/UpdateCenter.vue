@@ -260,6 +260,23 @@ function toggleAuto(key: keyof typeof auto, value: boolean): void {
  * 可用，TV/PC 连的是 30010，硬做等于把应用中心写权限搬到客户端。
  */
 const backendFpk = ref<{ current: string; latest: FpkLatest | null } | null>(null)
+
+/**
+ * 当前端是否真的有「可检查的行」。
+ *
+ * Web 直连后端时 capability=none、updPlatform=web：下面没有任何一行，只剩
+ * 「更新中心 · 检查全部」一个点了没结果的按钮（2026-12-17 截图确认）。
+ * 这种时候整块不渲染，由设置页的「Web 端没有安装包」负责说明。
+ */
+const hasUpdateRows = computed(
+  () =>
+    updPlatform.value !== 'web' ||
+    tvModule ||
+    desktop ||
+    hasPythonModule.value ||
+    (!desktop && !tv && capability.value === 'fpk') ||
+    (capability.value === 'shell' && !!backendFpk.value),
+)
 const backendChecking = ref(false)
 
 async function checkBackend(): Promise<void> {
@@ -291,7 +308,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mt-3 border-t border-line pt-3 text-[11px] text-ink-2" data-update-center>
+  <div v-if="hasUpdateRows" class="mt-3 border-t border-line pt-3 text-[11px] text-ink-2" data-update-center>
     <div class="flex flex-wrap items-center gap-2">
       <span class="font-medium text-ink-2">更新中心</span>
       <span class="text-[11px] text-ink-3">{{ scopeLabel }} · 统一查看</span>
@@ -521,7 +538,14 @@ onMounted(() => {
       <template v-if="lastParts.length">最近检查：{{ lastParts.join(' · ') }}</template>
     </p>
 
-    <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px]">
+    <!--
+      Web 的 capability=none：下面没有任何一端会跑自动检查。
+      继续显示「启动自动检查：」会变成一句没有控件的空设置（2026-12-17 截图确认）。
+    -->
+    <div
+      v-if="capability && capability !== 'none'"
+      class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px]"
+    >
       <span class="text-ink-3">启动自动检查：</span>
       <!-- 勾选框只显示「这一端真的会跑」的通道：Web 上「壳」勾了也没行为（2026-11-16 修） -->
       <label v-if="capability === 'shell'" class="flex items-center gap-1 text-ink-2">

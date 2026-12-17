@@ -2088,10 +2088,81 @@ html[data-tv='1'] .ai-fab {
   .set-title {
     font-size: 0.8125rem;
   }
-  .set-head > .set-hint,
-  .set-head > .set-actions {
+  /* 手机标题行：标题 + 说明/操作两行，不再把标题、说明、链接、统计拆成四行。
+     grid 第二列固定给说明/操作；说明单行省略，避免长文案把整块顶高。 */
+  .set-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.375rem 0.5rem;
+  }
+  .set-head > .set-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .set-head > button.text-accent {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
     margin-left: 0;
-    flex-basis: 100%;
+  }
+  .set-head > .set-hint {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+    margin-left: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .set-head > .set-actions {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    margin-left: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  /* 直播源：手机端卡片改为“名称/内置标记 → 完整 URL → 操作”三段，
+     避免名称和 URL 都被 truncate，删除按钮单独掉到下一行。 */
+  .live-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .live-name {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+    line-height: 1.35;
+  }
+  .live-badge {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .live-url {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    line-height: 1.4;
+  }
+  .live-actions {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-content: flex-end;
+  }
+  .live-edit {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-edit-actions {
+    justify-content: flex-end;
+  }
+  .live-add {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   /* 长路径必须能断行。实测：缓存目录 C:\Users\... 一行 369px，
@@ -2116,7 +2187,14 @@ html[data-tv='1'] .ai-fab {
   }
   .tile > .truncate {
     font-size: 0.8125rem;
+    /* 两列磁贴在 390px 下可用宽度约 160px；允许长标签换行，
+       不再用省略号把「音轨解不了时 / 慢时自动降清晰度」截断。 */
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.25;
   }
+
 
   /* 分组小标题 + 说明：手机上说明独立成行，别和标题挤一条
      （「运行时与过滤 drpy 站需要外部 Node；…」挤在一起很难扫） */
@@ -2409,6 +2487,7 @@ progress {
   background: var(--color-card);
   padding: 0.375rem 0.625rem;
   font-size: var(--fs-mini);
+  font-weight: 500;
   line-height: 1.4;
   color: var(--color-ink);
   transition: background-color 0.15s, border-color 0.15s, color 0.15s;
@@ -2419,6 +2498,19 @@ progress {
 }
 .set-btn:disabled {
   opacity: 0.45;
+}
+.set-btn:focus-visible {
+  outline: 2px solid rgb(var(--color-accent-rgb) / 0.6);
+  outline-offset: 2px;
+}
+.set-btn--warn {
+  border-color: var(--color-warn);
+  background: transparent;
+  color: var(--color-warn);
+}
+.set-btn--warn:hover {
+  background: var(--color-card-hover);
+  border-color: var(--color-warn);
 }
 .set-btn--primary {
   border-color: transparent;

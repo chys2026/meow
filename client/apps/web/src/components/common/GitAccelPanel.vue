@@ -193,6 +193,10 @@ onMounted(() => {
       「测连通」只验证小文件可达性；持续低速会自动换线。
     </p>
 
+    <p v-if="!accel.enabled" class="mt-2 rounded-md border border-line bg-field/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-ink-3">
+      启用后可配置访问令牌、适用渠道和线路顺序。
+    </p>
+    <template v-if="accel.enabled">
     <div v-if="props.showToken" class="mt-2 flex items-center gap-2">
       <span class="w-16 shrink-0 text-[11px] text-ink-3">访问令牌</span>
       <input
@@ -225,83 +229,159 @@ onMounted(() => {
     <div
       v-for="(p, i) in accel.proxies"
       :key="p.id"
-      class="mt-1.5 flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
+      class="git-proxy-row mt-1.5 flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
     >
       <input v-model="p.enabled" type="checkbox" :disabled="!accel.enabled" @change="persist()" />
       <template v-if="editingId === p.id">
-        <input v-model="editName" data-tv-input-owner class="w-24 rounded-md border border-line bg-card-sunken px-2 py-0.5 text-[11px]" placeholder="名称" />
-        <input
-          v-model="editPrefix"
-          data-tv-input-owner
-          class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2 py-0.5 font-mono text-[11px]"
-          placeholder="https://example.com/ 或 https://example.com/{url}"
-        />
-        <button class="set-btn set-btn--primary" @click="saveEdit(p)">
-          保存
-        </button>
-        <button class="set-btn set-btn--ghost" @click="cancelEdit()">取消</button>
+        <div class="git-proxy-edit flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <input v-model="editName" data-tv-input-owner class="w-24 rounded-md border border-line bg-card-sunken px-2 py-0.5 text-[11px]" placeholder="名称" />
+          <input
+            v-model="editPrefix"
+            data-tv-input-owner
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2 py-0.5 font-mono text-[11px]"
+            placeholder="https://example.com/ 或 https://example.com/{url}"
+          />
+          <button class="set-btn set-btn--primary" @click="saveEdit(p)">
+            保存
+          </button>
+          <button class="set-btn set-btn--ghost" @click="cancelEdit()">取消</button>
+        </div>
       </template>
       <template v-else>
-        <span class="w-24 shrink-0 truncate text-[11px] text-ink-2" :title="p.name">{{ p.name }}</span>
-        <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-3" :title="p.prefix">
+        <span class="git-proxy-name w-28 shrink-0 truncate text-[11px] text-ink-2" :title="p.name">{{ p.name }}</span>
+        <span class="git-proxy-prefix min-w-0 flex-1 truncate font-mono text-[11px] text-ink-3" :title="p.prefix">
           {{ p.prefix }}
         </span>
-        <span v-if="p.note" class="text-[10px] text-ink-3">{{ p.note }}</span>
-        <button
-          class="set-btn"
-          :disabled="!!testingId"
-          @click="testProxy(p)"
-        >
-          {{ testingId === p.id ? '检测中…' : '测连通' }}
-        </button>
-        <span v-if="testMsg[p.id]" class="text-[10px] text-ink-3">{{ testMsg[p.id] }}</span>
-        <button v-if="!p.builtin" class="set-btn set-btn--ghost" @click="startEdit(p)">
-          编辑
-        </button>
-        <button
-          v-if="!p.builtin"
-          class="set-btn set-btn--ghost set-btn--danger"
-          @click="removeProxy(p)"
-        >
-          删除
-        </button>
-        <button
-          class="set-btn set-btn--ghost set-btn--icon"
-          :disabled="i === 0"
-          @click="move(i, -1)"
-        >
-          ↑
-        </button>
-        <button
-          class="set-btn set-btn--ghost set-btn--icon"
-          :disabled="i === accel.proxies.length - 1"
-          @click="move(i, 1)"
-        >
-          ↓
-        </button>
+        <span v-if="p.note" class="git-proxy-note text-[10px] text-ink-3">{{ p.note }}</span>
+        <div class="git-proxy-actions flex flex-wrap items-center gap-2">
+          <button
+            class="set-btn"
+            :disabled="!!testingId"
+            @click="testProxy(p)"
+          >
+            {{ testingId === p.id ? '检测中…' : '测连通' }}
+          </button>
+          <span v-if="testMsg[p.id]" class="text-[10px] text-ink-3">{{ testMsg[p.id] }}</span>
+          <button v-if="!p.builtin" class="set-btn set-btn--ghost" @click="startEdit(p)">
+            编辑
+          </button>
+          <button
+            v-if="!p.builtin"
+            class="set-btn set-btn--ghost set-btn--danger"
+            @click="removeProxy(p)"
+          >
+            删除
+          </button>
+          <button
+            class="set-btn set-btn--ghost set-btn--icon"
+            :disabled="i === 0"
+            @click="move(i, -1)"
+          >
+            ↑
+          </button>
+          <button
+            class="set-btn set-btn--ghost set-btn--icon"
+            :disabled="i === accel.proxies.length - 1"
+            @click="move(i, 1)"
+          >
+            ↓
+          </button>
+        </div>
       </template>
     </div>
 
-    <div class="mt-1.5 flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5">
+    <div class="git-proxy-add mt-1.5 flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5">
       <input
         v-model="newName"
         data-tv-input-owner
-        class="w-28 rounded-md border border-line bg-card-sunken px-2 py-1 text-[11px]"
+        class="git-proxy-add-name w-28 rounded-md border border-line bg-card-sunken px-2 py-1 text-[11px]"
         placeholder="名称（可选）"
       />
       <input
         v-model="newPrefix"
         data-tv-input-owner
-        class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2 py-1 font-mono text-[11px]"
+        class="git-proxy-add-prefix min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2 py-1 font-mono text-[11px]"
         placeholder="https://example.com/ 或 https://example.com/{url}"
       />
-      <button class="set-btn set-btn--primary" @click="addCustom()">
-        添加自定义
-      </button>
-      <button class="set-btn" @click="resetDefaults()">
-        恢复默认
-      </button>
-      <span v-if="msg" class="text-[11px] text-accent">{{ msg }}</span>
+      <div class="git-proxy-add-actions flex flex-wrap items-center gap-2">
+        <button class="set-btn set-btn--primary" @click="addCustom()">
+          添加自定义
+        </button>
+        <button class="set-btn" @click="resetDefaults()">
+          恢复默认
+        </button>
+        <span v-if="msg" class="text-[11px] text-accent">{{ msg }}</span>
+      </div>
     </div>
+    </template>
   </div>
 </template>
+
+<style scoped>
+/*
+ * 手机竖屏：代理行的 URL 不再挤在名称和按钮之间。
+ * 390/412 下原本 URL 只剩 0~35px；这里把 URL 和说明各放一整行，
+ * 按钮留在第一行，避免“名称+省略号+测连通+上下箭头”互相顶掉。
+ */
+@media (max-width: 639px) {
+  .git-proxy-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .git-proxy-row > input[type='checkbox'] {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .git-proxy-name {
+    grid-column: 2;
+    grid-row: 1;
+    width: auto;
+    max-width: none;
+    min-width: 0;
+  }
+  .git-proxy-actions {
+    grid-column: 3;
+    grid-row: 1;
+    display: flex;
+    width: max-content;
+    max-width: none;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 0.375rem;
+  }
+  .git-proxy-prefix {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    word-break: break-all;
+    line-height: 1.4;
+  }
+  .git-proxy-note {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    white-space: normal;
+    line-height: 1.4;
+  }
+  .git-proxy-edit {
+    grid-column: 2 / -1;
+    grid-row: 1;
+  }
+  .git-proxy-add {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .git-proxy-add-name,
+  .git-proxy-add-prefix {
+    width: 100%;
+    flex: none;
+  }
+  .git-proxy-add-actions {
+    grid-column: 1;
+  }
+}
+
+</style>
