@@ -112,6 +112,11 @@ class IntentMatchTest(unittest.TestCase):
         self.assertIsNotNone(answer)
         self.assertIn("meow-sources-hub/vod", answer)
 
+    def test_fault_cast_subtitle_danmaku_do_not_hit_direct(self):
+        for q in ("投屏失败怎么办", "字幕报错", "弹幕卡住了"):
+            hit = intents.match(q)
+            self.assertFalse(bool(hit and hit.direct), q)
+
     def test_fault_questions_get_topic_anchor(self):
         self.assertEqual(intents.match("导入源包后没有站点").name, "source_issue")
         self.assertEqual(intents.match("播不了怎么办").name, "playback_issue")

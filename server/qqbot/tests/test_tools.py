@@ -61,6 +61,26 @@ class ToolboxTest(unittest.TestCase):
         bad = self.tools.run("read_doc", '{"path":"../secret.md"}', "u")
         self.assertIn("无效", bad.content)
 
+    def test_web_fetch_cache_and_fresh_bypass(self):
+        calls = {"n": 0}
+
+        def fake_fetch_page(url, **kwargs):
+            calls["n"] += 1
+            return SimpleNamespace(title="T", url=url, text="网页正文")
+
+        with patch("meowbot.webtool.fetch_page", side_effect=fake_fetch_page):
+            r1 = self.tools.run("web_fetch", '{"url":"https://example.com/doc"}', "u", "g")
+            r2 = self.tools.run("web_fetch", '{"url":"https://example.com/doc"}', "u", "g")
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(r1.content, r2.content)
+            r3 = self.tools.run("web_fetch", '{"url":"https://example.com/doc","fresh":true}', "u", "g")
+            self.assertEqual(calls["n"], 2)
+            # 时间/版本/状态类 URL 自动跳过缓存
+            r4 = self.tools.run(
+                "web_fetch", '{"url":"https://timeanddate.com/worldclock/china/beijing"}', "u", "g"
+            )
+            self.assertEqual(calls["n"], 3)
+
     def test_code_search_public_but_read_admin_only(self):
         # 源码检索对群友开放（只回片段）；读整文件仍只给管理员。
         result = self.tools.run("search_code", '{"query":"hello"}', "u")

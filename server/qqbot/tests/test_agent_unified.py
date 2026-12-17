@@ -307,7 +307,7 @@ class ModelFirstTest(unittest.TestCase):
         tools = {t["function"]["name"]: t["function"] for t in self.engine.toolbox.schemas(False)}
         self.assertIn("web_fetch", tools)
         self.assertNotIn("get_current_time", tools)
-        self.assertIn("bing.com/search", tools["web_fetch"]["description"])
+        self.assertIn("fresh", tools["web_fetch"]["parameters"]["properties"])
 
     def test_guard_skipped_when_web_fetch_source_present(self):
         def fake_chat(config, messages, **kwargs):
