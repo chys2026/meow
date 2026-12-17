@@ -2680,16 +2680,6 @@ html[data-legacy-css='1'] .glass-panel {
   -webkit-backdrop-filter: blur(14px);
 }
 /*
- * 添加片库弹框单独加厚一档（2026-12-17 用户反馈 0.92 仍偏透）。
- *
- * <p>只给这一个弹框：表单面积大、常压在首页海报上，0.92 时输入框和文字
- * 下方能看到海报轮廓。0.96 仍保留玻璃透光感，但不再影响读表单。
- * 不要改全局 .glass-dialog —— 其它弹窗的用户口径是 0.92。
- */
-.glass-dialog.glass-dialog-dense::before {
-  opacity: 0.96;
-}
-/*
  * 弹层：保留 ::before 的 0.92 底色 + 只丢 blur（用户 2026-12-06 明确要求）。
  * 代价同 glass-panel：无模糊时 8% 的背景文字会透出来。不要再擅自改回实底。
  */
