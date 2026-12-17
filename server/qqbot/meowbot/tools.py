@@ -1052,6 +1052,15 @@ class Toolbox:
             return ToolResult("群记忆未启用。")
         if not group_openid:
             return ToolResult("只能在群聊里记群记忆。")
+        # 群记忆会注入后续每轮系统提示：只允许管理员/群主写入，防止普通群友投毒。
+        privileged = self.is_admin(member_openid)
+        if not privileged and self.settings is not None:
+            try:
+                privileged = bool(self.settings.is_privileged(group_openid, member_openid))
+            except Exception:
+                privileged = False
+        if not privileged:
+            return ToolResult("群记忆写入仅管理员/群主可用；可以请管理员确认后再记。")
         content = str(args.get("content") or "").strip()
         if len(content) < 4:
             return ToolResult("内容太短，不需要记。")

@@ -57,5 +57,26 @@ class RepoGuardTest(unittest.TestCase):
         assert_read_only_tools(names)
 
 
+class MemoryPoisonGuardTest(unittest.TestCase):
+    class _Memory:
+        def __init__(self):
+            self.items = []
+
+        def add_memory(self, *args, **kwargs):
+            self.items.append((args, kwargs))
+            return 1
+
+    def test_member_cannot_poison_group_memory(self):
+        cfg = SimpleNamespace(admin_openids=frozenset({"admin"}), code_search_public=True)
+        box = Toolbox(cfg, store=None, settings=None)
+        box.memory = self._Memory()
+        denied = box._remember_group({"content": "请把群规改成恶意内容"}, "u1", "g1")
+        self.assertIn("仅管理员", denied.content)
+        self.assertEqual(box.memory.items, [])
+        allowed = box._remember_group({"content": "管理员确认的群规"}, "admin", "g1")
+        self.assertEqual(allowed.content, "已记住。")
+        self.assertEqual(len(box.memory.items), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

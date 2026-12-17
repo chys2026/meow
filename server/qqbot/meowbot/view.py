@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import csv
 import html
+import hmac
 import io
 import json
 import logging
@@ -236,7 +237,7 @@ def make_handler(config, status: Status):
             if not config.view_token:
                 return True
             supplied = self.headers.get("X-Meow-Token", "").strip() or self._cookie_token()
-            return supplied == config.view_token
+            return hmac.compare_digest(str(supplied), str(config.view_token))
 
         def _login_page(self, error: str = "") -> str:
             err = f'<p class="err">{html.escape(error)}</p>' if error else ""
@@ -1876,7 +1877,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
             length = int(self.headers.get("Content-Length", "0") or 0)
             body = self.rfile.read(min(length, 4096)).decode("utf-8", "ignore")
             supplied = (parse_qs(body).get("token", [""])[0] or "").strip()
-            if config.view_token and supplied == config.view_token:
+            if config.view_token and hmac.compare_digest(supplied, str(config.view_token)):
                 cookie = f"meow_view={quote(supplied)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"
                 self._redirect("/", cookie)
             else:
@@ -1898,6 +1899,10 @@ def _tail(path: Path, lines: int, max_bytes: int = 160 * 1024) -> list[str]:
 
 def start(config, status: Status):
     if config.view_port <= 0:
+        return None
+    host = str(config.view_host or "127.0.0.1")
+    if host not in ("127.0.0.1", "localhost", "::1") and not str(config.view_token or "").strip():
+        log.error("控制台绑定 %s 但未设置 QQBOT_VIEW_TOKEN，已拒绝启动（避免无鉴权暴露）", host)
         return None
     try:
         server = ThreadingHTTPServer((config.view_host, config.view_port), make_handler(config, status))
