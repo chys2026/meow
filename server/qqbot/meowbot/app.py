@@ -166,6 +166,28 @@ def _quote_context_text(text: str, limit: int = 300) -> str:
     return t[:limit]
 
 
+_FAULT_WORDS_RE = re.compile(
+    r"(播不了|播放失败|黑屏|转圈|卡顿|报错|错误|失败|闪退|打不开|连不上|没反应|"
+    r"不显示|不可用|无法|崩溃|异常|缺失|空白)",
+    re.I,
+)
+_DIAG_MENTION_RE = re.compile(r"(诊断中心|运行日志|诊断包|截图|报错原文|日志)")
+
+
+def _diagnostic_hint(question: str, answer: str, has_images: bool = False) -> str:
+    """故障类回答若没提到取证路径，自动补一句最省事的截图/诊断包引导。"""
+    if has_images:
+        return ""
+    if not _FAULT_WORDS_RE.search(question or ""):
+        return ""
+    if _DIAG_MENTION_RE.search(answer or ""):
+        return ""
+    return (
+        "\n\n如果还没解决，直接发一张整屏截图（播放类带上「播放错误」「换线错误」两行），"
+        "或到 设置 → 运行日志 → 诊断中心 导出诊断包发我。"
+    )
+
+
 def _wants_script_reply(text: str) -> bool:
     """要求写脚本/命令的提问用可复制的纯文本回，不要渲染成卡片图。"""
     return humanize.wants_script_reply(text)
@@ -1893,9 +1915,13 @@ class MeowClient(botpy.Client):
             }
             if answer_start_seq and answer_start_seq > 1:
                 send_kwargs["start_seq"] = answer_start_seq
+            reply_text = answer.text + miss_text
+            reply_text += _diagnostic_hint(
+                user_question or question, reply_text, bool(images)
+            )
             delivery = await self._send(
                 message,
-                answer.text + miss_text,
+                reply_text,
                 user_question or question,
                 status,
                 **send_kwargs,
