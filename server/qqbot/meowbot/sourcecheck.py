@@ -188,10 +188,18 @@ class SafeFetcher:
         return p.scheme.lower(), host_ascii, port
 
     def _resolve(self, host: str, port: int) -> list[str]:
-        try:
-            rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            raise SourceError(f"解析不了主机名：{host}") from exc
+        rows = None
+        last_exc: socket.gaierror | None = None
+        for attempt in range(2):
+            try:
+                rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                break
+            except socket.gaierror as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.25)
+        if rows is None:
+            raise SourceError(f"解析不了主机名：{host}") from last_exc
         ips: list[str] = []
         for row in rows:
             ip = row[4][0].split("%", 1)[0]
