@@ -749,6 +749,17 @@ async function requestUncached<T>(
       } catch {
         /* 不是 JSON 就原样展示 */
       }
+      /*
+       * 写操作令牌缺失/错误：后端统一回 401。通知设置页把令牌行展开并聚焦，
+       * 否则用户只看到一条请求错误，不知道该去哪里补令牌。
+       */
+      if (res.status === 401) {
+        try {
+          window.dispatchEvent(new CustomEvent('meow:auth-required'))
+        } catch {
+          /* 非浏览器环境忽略 */
+        }
+      }
       throw new Error(`[${method}] ${path} → ${res.status} ${detail.slice(0, 200) || res.statusText}`)
     }
     const raw = await res.text()

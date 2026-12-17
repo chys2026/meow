@@ -152,6 +152,19 @@ function openDoc(path: string): void {
               <path d="m9 18 6-6-6-6" />
             </svg>
           </button>
+
+          <details class="mt-2 rounded-lg border border-line/60 bg-field/30 px-3 py-2">
+            <summary class="cursor-pointer list-none text-[12px] font-medium text-ink-2">
+              名词解释
+            </summary>
+            <dl class="mt-2 space-y-1.5 text-[11px] leading-relaxed text-ink-3">
+              <div><dt class="inline text-ink-2">后端：</dt><dd class="inline">真正干活的服务；搜索、播放地址、缓存都由它提供。</dd></div>
+              <div><dt class="inline text-ink-2">插件：</dt><dd class="inline">按需下载的扩展，比如影视后端、JS/Python 运行时。</dd></div>
+              <div><dt class="inline text-ink-2">运行时：</dt><dd class="inline">让 .js / .py 源能跑起来的环境，不等于后端地址。</dd></div>
+              <div><dt class="inline text-ink-2">写操作令牌：</dt><dd class="inline">后端开启写保护时才会用到；由部署后端的人设置，不是你账号的密码。</dd></div>
+              <div><dt class="inline text-ink-2">WebDAV：</dt><dd class="inline">用来同步观看记录和设置备份的网盘协议。</dd></div>
+            </dl>
+          </details>
         </div>
 
         <p class="shrink-0 border-t border-line px-4 py-2 text-[10px] leading-relaxed text-ink-3">

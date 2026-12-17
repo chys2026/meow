@@ -30,7 +30,10 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fileNameFor, formatNoteLines } from '@/api/appUpdate'
+import { isDesktop, tauriInvoke } from '@/api'
+import { isTvShell } from '@/compat/shell'
 import { useReducedMotion } from '@/composables/useReducedMotion'
+import GithubIcon from './GithubIcon.vue'
 import IosUpdateDialog from './IosUpdateDialog.vue'
 import {
   busy,
@@ -73,6 +76,50 @@ const isIos = computed(() => found.value?.kind === 'ios')
 const noteLines = computed(() => {
   return formatNoteLines(found.value?.notes || '')
 })
+
+/** 项目仓库 + 一个轻量的“点星星”入口 */
+const REPO_URL = 'https://github.com/upchr/meow'
+const repoMsg = ref('')
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    /* 落到下面的兜底 */
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function openRepo() {
+  if (isTvShell()) {
+    const ok = await copyText(REPO_URL)
+    repoMsg.value = ok ? '已复制项目地址，可在手机上打开' : REPO_URL
+    return
+  }
+  if (isDesktop()) {
+    try {
+      await tauriInvoke('desktop_open_url', { url: REPO_URL })
+      return
+    } catch {
+      /* 兜底复制 */
+    }
+  }
+  window.open(REPO_URL, '_blank', 'noopener')
+}
 
 /**
  * 弹框里的品牌图标：下载/安装中换成「扫光动图」，其余时候静态图。
@@ -293,7 +340,7 @@ watch(phase, (v) => {
       aria-modal="true"
       aria-labelledby="upd-title"
     >
-      <div class="flex items-center gap-3 border-b border-line px-4 py-3">
+      <div class="flex flex-wrap items-center gap-3 border-b border-line px-4 py-3">
         <!--
           品牌图标：**只在下载/安装中扫光**（= "在干活"），其余时候静态。
           弹框可能被用户放着读更新说明，一直扫会分心；动图 WebP 又不听 CSS 的
@@ -323,6 +370,19 @@ watch(phase, (v) => {
             {{ fileName }}
           </div>
         </div>
+        <button
+          type="button"
+          class="mt-1 flex w-full items-center gap-2 rounded-lg border border-line bg-field/30 px-2.5 py-1.5 text-left transition hover:border-accent/40 hover:bg-card-hover"
+          title="打开 GitHub 项目仓库"
+          aria-label="好用的话，给猫窝点个星星吧，喵喵"
+          @click="openRepo"
+        >
+          <GithubIcon class="h-4 w-4 text-ink-2" />
+          <span class="min-w-0 flex-1 text-[11px] leading-relaxed text-ink-2">
+            好用的话，给猫窝点个星星吧<span class="text-accent">⭐</span> 喵喵~
+          </span>
+        </button>
+        <p v-if="repoMsg" class="w-full text-[11px] text-ink-3">{{ repoMsg }}</p>
       </div>
 
       <!--

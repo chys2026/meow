@@ -12,6 +12,7 @@ import { computed, ref } from 'vue'
 import TileSelect from '@/components/common/TileSelect.vue'
 import { currentShell } from '@/compat/shell'
 import { devIdentityChoice, setDevIdentity, type DevIdentity } from '@/compat/devShell'
+import { found as updFound, openDialog as openUpdateDialog } from '@/stores/appUpdate'
 
 const props = defineProps<{
   /** 自动识别出来的安装文档身份（pc / macos / tv / ios / fnos / web） */
@@ -46,6 +47,33 @@ function openPreview(w: number, h: number) {
 }
 
 const shellNow = computed(() => currentShell())
+
+/** 预览升级弹框：假版本号，只用于看样式；不会真的下载。 */
+function previewUpdate() {
+  updFound.value = {
+    version: '9.9.9',
+    url: 'https://github.com/upchr/meow/releases',
+    sha256: '',
+    size: 12582912,
+    notes: [
+      '1. 修复播放页偶发黑屏。',
+      '2. 增强搜索源的健康检查。',
+      '3. 优化 TV 遥控器焦点路径。',
+      '4. 修复部分网盘登录状态不刷新的问题。',
+      '5. 调整设置页说明文字。',
+      '6. 这是一条比较长的更新说明，用来检查自动换行、行高和滚动区域是否正常。',
+      '7. 提升缓存清理的稳定性。',
+      '8. 修复 iOS 外部后端切换后的状态显示。',
+      '9. 更新依赖与构建脚本。',
+      '10. 其他细节优化。',
+    ].join(String.fromCharCode(10)),
+    lasttime: '2026-12-17',
+    kind: 'shell',
+    packageId: 'meow-pc',
+    fileName: 'Meow-9.9.9-preview.exe',
+  }
+  openUpdateDialog()
+}
 </script>
 
 <template>
@@ -94,6 +122,13 @@ const shellNow = computed(() => currentShell())
       @click="openPreview(412, 915)"
     >
       Android 412×915
+    </button>
+    <button
+      type="button"
+      class="rounded-md border border-accent/40 px-2 py-1 text-[11px] text-accent hover:bg-accent/10"
+      @click="previewUpdate"
+    >
+      预览升级弹框
     </button>
   </div>
 

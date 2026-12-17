@@ -5,7 +5,7 @@ import './compat/legacyPolyfills'
 // 设备档案（壳/形态/方向）→ `html[data-*]`。必须早于业务模块：
 // 首屏样式与 isTvEnv() 都依赖 data-tv / data-form 已就位。
 import './compat/deviceProfile'
-import { installDevTauriStub, installDevTvNav } from './compat/devShell'
+import { installDevIosStub, installDevTauriStub, installDevTvNav } from './compat/devShell'
 // 输入方式（触摸 / 键盘）→ 决定画不画焦点环。同样要在首帧前装好，
 // 否则手机首屏会先闪一下环再消失。
 import './compat/inputModality'
@@ -959,5 +959,6 @@ async function startStateChannel() {
 if (import.meta.env.DEV) {
   installDevTauriStub()
   installDevTvNav()
+  installDevIosStub()
 }
 void bootstrap()

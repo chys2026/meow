@@ -114,6 +114,53 @@ export function installDevTauriStub(): void {
 }
 
 /**
+ * 浏览器里模拟 iOS 壳时的最小桥。
+ *
+ * 真机 iOS 壳会注入 `setApiBackend`，设置页据此显示“可连外部后端”和
+ * 扫描入口；浏览器里没有 WKWebView 桥，补这个桩让模拟 iOS 与真机一致。
+ *
+ * 端内默认地址用当前页面地址：dev 页面在 5173，`/api` 由 Vite 代理到
+ * 本机后端；用户填外部地址后，和真机一样 reload 让桥改写 apiBase。
+ */
+const IOS_DEV_API_KEY = 'meow.dev.iosApiBackend'
+
+export function installDevIosStub(): void {
+  if (!import.meta.env.DEV) return
+  if (devShellOverride() !== 'ios') return
+  const w = window as unknown as {
+    meowIos?: Record<string, unknown> & {
+      setApiBackend?: (u: string) => boolean
+    }
+  }
+  if (w.meowIos) return
+  let saved = ''
+  try {
+    saved = localStorage.getItem(IOS_DEV_API_KEY) || ''
+  } catch {
+    /* 隐私模式 */
+  }
+  w.meowIos = {
+    platform: 'ios',
+    version: 'dev',
+    build: 'dev',
+    runtime: '模拟 iOS 桥',
+    // 没有手填外部地址时走当前 dev 页面，/api 由 Vite 代理到 9979。
+    apiBase: saved || location.origin,
+    apiBackend: saved,
+    setApiBackend(u: string) {
+      try {
+        const v = String(u || '').trim()
+        if (v) localStorage.setItem(IOS_DEV_API_KEY, v)
+        else localStorage.removeItem(IOS_DEV_API_KEY)
+        return true
+      } catch {
+        return false
+      }
+    },
+  }
+}
+
+/**
  * 模拟 TV 时把真实 TV 壳的 `tv-nav.js` 装进来。
  *
  * 不装的话 `data-shell='tv'` 只有样式与分区，方向键没人处理；
