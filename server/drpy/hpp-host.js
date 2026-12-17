@@ -519,7 +519,7 @@ function headersToObj(h) {
   return out
 }
 
-function makeHttp(meta, jar, cacheStore) {
+function makeHttp(meta, jar, cacheStore, guard) {
   const allowInsecure = !!meta.allowInsecureHttp
 
   function assertUrl(raw) {
@@ -586,6 +586,13 @@ function makeHttp(meta, jar, cacheStore) {
       const req = request && typeof request === 'object' ? request : {}
       const signal = req.signal
       if (signal && signal.aborted) throw new PluginError('CANCELLED', '调用已取消')
+      /*
+       * 动作预算：handle 的软 deadline（它到点后同一条被放弃的调用链不应继续打上游）。
+       * 见 hpp-engine 的 doHome：getSections 超预算被放弃后，链还会在微任务里续跑。
+       */
+      if (guard && guard.deadlineAt && Date.now() > guard.deadlineAt) {
+        throw new PluginError('CANCELLED', '调用已超时（动作预算）')
+      }
       const u = buildUrl(req)
       const method = String(req.method || 'GET').toUpperCase()
       const headers = Object.assign({}, req.headers || {})
@@ -655,6 +662,14 @@ function makeHttp(meta, jar, cacheStore) {
             fromCache: false,
           }
           if (cacheKey) cacheStore.set(cacheKey, { exp: Date.now() + Number(req.cache.ttlSec) * 1000, res: out })
+          /*
+           * ★ 让出一次事件循环再返回（2026-12-17 实测）。
+           * 同步 HTTP 走 syncRequest 是阻塞的，整条 await 链全在微任务里跑 ——
+           * setTimeout 的定时器（withTimeout 的超时预算）永远没机会触发，
+           * 结果就是 HOME_BUDGET_MS 形同虚设、插件要等所有请求跑完才回。
+           * setImmediate 让事件循环走一圈：定时器先到点，超时才会真的生效。
+           */
+          await new Promise((resolve) => setImmediate(resolve))
           return out
         } catch (e) {
           if (e instanceof PluginError) {
@@ -701,6 +716,7 @@ function createHost(meta, opts) {
   const jar = makeJar(id, stateDir)
   const storage = makeStorage(id, stateDir)
   const cacheStore = new Map()
+  const guard = (opts && opts.guard) || null
   const settingsDefaults = {}
   if (Array.isArray(m.settings)) {
     for (const s of m.settings) {
@@ -736,7 +752,7 @@ function createHost(meta, opts) {
         return String(endpointState.current.url).replace(/\/$/, '') + path
       },
     },
-    http: makeHttp(m, jar, cacheStore),
+    http: makeHttp(m, jar, cacheStore, guard),
     cookies: {
       async get(params) { return jar.get((params && params.url) || '') },
       async set(params) { jar.set((params && params.url) || '', params && params.cookie) },

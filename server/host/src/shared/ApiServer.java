@@ -18774,6 +18774,12 @@ public class ApiServer {
     };
 
     /**
+     * 引擎源页（"源脚本跟源链走"的三个顶层字段）：导入时同步脚本，导入后必须落盘，
+     * 否则合并/重新加载/导出都会丢。见 import 里的注释。
+     */
+    private static final String[] ENGINE_SOURCE_KEYS = {"parkSources", "hgxSources", "hppSources"};
+
+    /**
      * 内置的公共直播源（开盒即用）。
      *
      * <p>为什么要有：直播是"配置里没有就完全没有"的功能 —— 我们的 jar 里
@@ -20120,26 +20126,93 @@ public class ApiServer {
     }
 
     /**
-     * 同步 HPP 插件：{base}/index.json 列 {@code <id>.js} 文件名，逐个拉到 {appData}/hpp-sources。
+     * 同步 HPP 插件。
      *
-     * <p>与 Park / HGhubX 同一套语义（源服务提供、客户端落盘、重导即更新）。
-     * 只做最轻的静态校验：必须同时含 {@code export const meta} 与 {@code export default}
-     * （HPP 插件是单文件 ES 模块）；单个坏文件只跳过，不阻断导入。
+     * <p>两种源页形态都认（2026-12-17）：
+     * <ol>
+     *   <li><b>HPP 仓库 manifest</b>（HGhub 原生格式）：
+     *       {@code {"name":..., "plugins":[{"id","name","version","url":"plugins/x.js"}]}}，
+     *       地址形如 {@code https://raw.githubusercontent.com/<u>/<r>/main/manifest.json}。
+     *       逐条按 {@code url} 下载（相对路径以 manifest 的 URL 为基准），落成 {@code <id>.js}。
+     *       用户直接把上游插件仓库地址填进来即可，不用自己建 index.json。</li>
+     *   <li><b>自建 index.json</b>：{@code ["a.js","b.js"]}，与 park/hgx 同一套语义。</li>
+     * </ol>
+     *
+     * <p>判据：源页地址以 {@code .json} 结尾，或拉回来的内容是对象且带 {@code plugins} 数组，
+     * 就按 manifest 处理；否则按 index 列表处理。两种都只做最轻的静态校验
+     * （必须含 {@code export const meta} 与 {@code export default}），坏文件只跳过。
      */
     private static int syncHppSources(String base, List<String> proxies) {
         int ok = 0;
         try {
             String b = base.trim().replaceAll("/$", "");
-            String idx = fetchTextAccel(b + "/index.json", 15000, proxies);
+            String low = b.toLowerCase();
+            /*
+             * 源页本身就指向 manifest：b 是完整文件地址，不再拼 /index.json。
+             * 其它形态（目录）才去找 index.json。
+             */
+            boolean looksManifest = low.endsWith(".json") && !low.endsWith("/index.json");
+            String idxUrl = looksManifest ? b : (b + "/index.json");
+            String idxBase = looksManifest ? b.substring(0, b.lastIndexOf('/') + 1) : b + "/";
+            String idx = fetchTextAccel(idxUrl, 15000, proxies);
             if (idx == null || idx.trim().isEmpty()) return 0;
-            JSONArray files = new JSONArray(idx);
             java.io.File dir = core.DataPaths.file("hpp-sources");
             if (!dir.isDirectory() && !dir.mkdirs()) return 0;
-            for (int i = 0; i < files.length(); i++) {
-                String name = files.optString(i, "").trim();
-                // 文件名白名单：<id>.js（id 可含点，如 bfzy.source）
-                if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.js")) continue;
-                String txt = fetchTextAccel(b + "/" + name, 20000, proxies);
+
+            // 先试 manifest，再退回 index 列表
+            JSONArray names = new JSONArray();      // 文件名（index 形态）
+            JSONObject pmap = new JSONObject();     // 文件名 → 下载地址（manifest 形态）
+            JSONObject parsed = null;
+            try {
+                parsed = new JSONObject(idx);
+            } catch (Throwable ignored) {
+                parsed = null;
+            }
+            if (parsed != null && parsed.optJSONArray("plugins") != null) {
+                JSONArray pls = parsed.optJSONArray("plugins");
+                for (int i = 0; i < pls.length(); i++) {
+                    JSONObject p = pls.optJSONObject(i);
+                    if (p == null) continue;
+                    String id = p.optString("id", "").trim();
+                    String u = p.optString("url", "").trim();
+                    if (!id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) continue;
+                    if (u.isEmpty()) u = "plugins/" + id + ".js";
+                    // 相对路径以 manifest 地址为基准；绝对 http(s) 原样
+                    String abs = (u.startsWith("http://") || u.startsWith("https://"))
+                            ? u : resolveUrl(idxBase, u);
+                    pmap.put(id + ".js", abs);
+                }
+            } else {
+                JSONArray files = parsed != null ? null : new JSONArray(idx);
+                if (files == null && parsed != null && parsed.optJSONArray("files") != null) {
+                    files = parsed.optJSONArray("files");
+                }
+                if (files == null && parsed != null) {
+                    // 有些自建源页是 {"sources":[...]} 或纯数组
+                    // eslint 式的宽松处理：没有可识别字段就当空
+                    files = new JSONArray();
+                }
+                if (files != null) {
+                    for (int i = 0; i < files.length(); i++) names.put(files.optString(i, "").trim());
+                }
+            }
+
+            java.util.List<String[]> todo = new java.util.ArrayList<>(); // {文件名, 下载地址}
+            for (int i = 0; i < names.length(); i++) {
+                String n = names.optString(i, "").trim();
+                if (!n.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.js")) continue;
+                todo.add(new String[]{n, idxBase + n});
+            }
+            java.util.Iterator<String> it = pmap.keys();
+            while (it.hasNext()) {
+                String n = it.next();
+                todo.add(new String[]{n, pmap.optString(n, "")});
+            }
+            if (todo.isEmpty()) return 0;
+
+            for (String[] one : todo) {
+                String name = one[0];
+                String txt = fetchTextAccel(one[1], 20000, proxies);
                 if (txt == null || txt.trim().isEmpty()) continue;
                 if (!txt.contains("export const meta") || !txt.contains("export default")) {
                     core.LogBuffer.warn("import", "hpp 插件 " + name + " 跳过：缺少 export const meta / export default");
@@ -21401,11 +21474,22 @@ public class ApiServer {
             // 避免导完才发现一半站要额外插件。
             int pySites = 0;
             int jsSites = 0;
+            /*
+             * 引擎源站（park: / hgx: / hpp:）单独计数：它们不吃 py/js 运行时，
+             * 但需要导入期把脚本/插件下到 data 目录。预览里报出来，
+             * 用户才知道"这次导入会拉多少引擎源、依赖 Node 引擎"。
+             */
+            int parkSites = 0;
+            int hgxSites = 0;
+            int hppSites = 0;
             for (int i = 0; i < kept.length(); i++) {
                 JSONObject s = kept.optJSONObject(i);
                 if (s == null) continue;
                 String api = s.optString("api", "").toLowerCase();
-                if (api.endsWith(".py")) pySites++;
+                if (api.startsWith("park:")) parkSites++;
+                else if (api.startsWith("hgx:")) hgxSites++;
+                else if (api.startsWith("hpp:")) hppSites++;
+                else if (api.endsWith(".py")) pySites++;
                 else if (api.endsWith(".js") || api.contains(".js?")) jsSites++;
             }
             JSONArray packTables = new JSONArray();
@@ -21425,6 +21509,13 @@ public class ApiServer {
                     .put("configured", kept.length())
                     .put("pySites", pySites)
                     .put("jsSites", jsSites)
+                    .put("parkSites", parkSites)
+                    .put("hgxSites", hgxSites)
+                    .put("hppSites", hppSites)
+                    // 引擎源页：这次导入会不会顺带拉脚本/插件（预览里先让用户看见）
+                    .put("parkSources", absolutizeSpec(doc.optString("parkSources", "").trim(), url))
+                    .put("hgxSources", absolutizeSpec(doc.optString("hgxSources", "").trim(), url))
+                    .put("hppSources", absolutizeSpec(doc.optString("hppSources", "").trim(), url))
                     .put("importedSpider", importedSpider)
                     .put("localSpider", localSpider)
                     .put("spiderSame", !importedSpider.isEmpty() && importedSpider.equals(localSpider))
@@ -21484,6 +21575,24 @@ public class ApiServer {
         } else if (!importedSpiderJvm.isEmpty()
                 && saved.optString("spiderJvm", "").isEmpty()) {
             saved.put("spiderJvm", importedSpiderJvm);
+        }
+        /*
+         * ★ 引擎源页（parkSources / hgxSources / hppSources）必须跟着配置落盘。
+         *
+         * 2026-12-17 补漏：这几个字段只在导入那一刻被读来同步脚本，却**从来没写进
+         * config.sites.json** —— 合并第二份配置后，第一份的引擎源页就凭空消失，
+         * 下次「重新加载源 / check-update / 导出配置」都找不回它们，站点全成了
+         * "引擎在、脚本没了"的空壳。与顶层 spider 同一策略：先绝对化，再
+         * 替换模式直接覆盖（新配置是唯一真源），追加模式按包存在 _packs 里。
+         */
+        for (String srcKey : ENGINE_SOURCE_KEYS) {
+            String v = absolutizeSpec(doc.optString(srcKey, "").trim(), url);
+            if (!isMerge) {
+                if (v.isEmpty()) saved.remove(srcKey);
+                else saved.put(srcKey, v);
+            } else if (!v.isEmpty()) {
+                packSnap.put(srcKey, v);
+            }
         }
         // 记下"当前生效的配置地址"：历史列表据此标「使用中」。恢复备份会连它一起恢复。
         /*

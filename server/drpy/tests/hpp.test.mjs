@@ -117,7 +117,11 @@ const badDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hpp-bad-'))
 fs.writeFileSync(path.join(badDir, 'badmeta.js'),
   "export const meta = { id: 'badmeta', name: 'x', version: '1.0.0', protocol: 2 };\nexport default function () { return {} };\n")
 fs.writeFileSync(path.join(badDir, 'loop.js'),
-  "export const meta = { id: 'loop', name: 'x', version: '1.0.0', protocol: 1 };\nexport default function (hg) { return { home: { async getSections() { while (true) {} } } } };\n")
+  "export const meta = { id: 'loop', name: 'x', version: '1.0.0', protocol: 1 };\n" +
+  "export default function (hg) { return {\n" +
+  "  home: { async getSections() { while (true) {} } },\n" +
+  "  media: { async getDetail() { while (true) {} }, async resolvePlayback() { return { streams: [] } } },\n" +
+  "}; }\n")
 
 const { spawnSync } = require('node:child_process')
 const enginePath = path.join(here, '..', 'hpp-engine.js')
@@ -132,18 +136,38 @@ const probe = spawnSync(process.execPath, ['-e', `
 check('protocol!=1 被拒', String(probe.stdout).includes('protocol'), String(probe.stdout).trim())
 
 const tLoop = Date.now()
+/*
+ * 死循环用例走 detail 而不是 home：home 有软预算降级（慢/挂都会降成空列表 +
+ * catalog.list 兜底，这是有意为之，见 doHome 注释），拿不到"被掐断"的信号。
+ * detail 没有降级分支，超时必然上抛 —— 用它验证 vm timeout 真的生效。
+ */
 const probe2 = spawnSync(process.execPath, ['-e', `
   process.env.HPPRT_SOURCES = ${JSON.stringify(badDir)};
   process.env.HPPRT_TIMEOUT_MS = '1200';
   const e = require(${JSON.stringify(enginePath)});
   (async () => {
-    try { await e.handle('loop','home',{}); console.log('NO_ERROR') }
+    try { await e.handle('loop','detail',{ids:['1']}); console.log('NO_ERROR') }
     catch (err) { console.log(String(err.message)) }
   })();
 `], { encoding: 'utf8', timeout: 20000 })
 const loopMs = Date.now() - tLoop
 check('死循环插件被 vm timeout 掐断（不是进程挂死）',
   String(probe2.stdout).includes('超时') && loopMs < 15000, String(probe2.stdout).trim() + ' ' + loopMs + 'ms')
+
+// home 的软预算降级：死循环也不能让 home 卡死后端（要么降级要么快速失败）
+const probe2b = spawnSync(process.execPath, ['-e', `
+  process.env.HPPRT_SOURCES = ${JSON.stringify(badDir)};
+  process.env.HPPRT_TIMEOUT_MS = '1200';
+  process.env.HPPRT_HOME_BUDGET_MS = '800';
+  const e = require(${JSON.stringify(enginePath)});
+  (async () => {
+    const t = Date.now();
+    try { const r = await e.handle('loop','home',{}); console.log('OK ' + (Date.now()-t) + ' ' + JSON.stringify(r.class)) }
+    catch (err) { console.log('ERR ' + String(err.message)) }
+  })();
+`], { encoding: 'utf8', timeout: 20000 })
+check('死循环插件 home 在软预算内降级返回（不把后端拖到超时）',
+  /^OK \d+/.test(String(probe2b.stdout).trim()), String(probe2b.stdout).trim())
 
 // ---------------------------------------------------------------- 汇总
 try {

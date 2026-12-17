@@ -363,30 +363,56 @@ function makeCallCtx() {
 
 // ───────────────────────────────────────────── 五个动作
 
+/**
+ * 首页预算：后端 SCRIPT_RUNTIME_TIMEOUT_MS 是 8 秒，引擎要在它之前回话。
+ *
+ * ★ 踩过（2026-12-17 实测 huangguo）：它的 home.getSections 内部**对每个分类串行
+ *   拉一页**（9 分类 = 10 次请求），单跑就要 14.8~15.7 秒，远超 8 秒后端超时。
+ *   插件代码改不了，所以引擎给 home 一个**软预算**：预算内拿到的就返回，
+ *   拿不到就只回分类 + 空列表（而不是让整次调用超时、首页全白）。
+ *   同时 `catalog.list` 通常是一次请求，用它兜一个列表出来。
+ */
+const HOME_BUDGET_MS = Number(process.env.HPPRT_HOME_BUDGET_MS || 5500)
+
 async function doHome(pack, ctx, api, callCtx) {
   let classes = []
-  if (api.catalog && typeof api.catalog.getCategories === 'function') {
-    try {
-      const cats = await callMethod(pack, ctx, api, 'catalog.getCategories', {}, callCtx, ACTION_TIMEOUT_MS)
-      classes = flattenCats(cats)
-    } catch (_) { /* 分类失败不阻断首页列表 */ }
-  }
   let list = []
-  if (api.home && typeof api.home.getSections === 'function') {
-    try {
-      const page = await callMethod(pack, ctx, api, 'home.getSections', { limit: 20 }, callCtx, ACTION_TIMEOUT_MS)
-      list = sectionsToList(page)
-    } catch (e) {
-      if (/超时/.test(String(e && e.message))) throw e
-    }
-  } else if (api.catalog && typeof api.catalog.list === 'function' && classes.length) {
+  const started = Date.now()
+
+  /*
+   * 分类与列表并行发（串行会把两次网络往返相加）。
+   * 分类失败不阻断列表；列表超预算就放弃，交给兜底分支。
+   */
+  const hasCats = api.catalog && typeof api.catalog.getCategories === 'function'
+  const hasSections = api.home && typeof api.home.getSections === 'function'
+  const jobs = []
+  if (hasCats) {
+    jobs.push(
+      callMethod(pack, ctx, api, 'catalog.getCategories', {}, callCtx, ACTION_TIMEOUT_MS)
+        .then((cats) => { classes = flattenCats(cats) })
+        .catch(() => { /* 分类失败不阻断首页列表 */ })
+    )
+  }
+  if (hasSections) {
+    jobs.push(
+      callMethod(pack, ctx, api, 'home.getSections', { limit: 20 }, callCtx, HOME_BUDGET_MS)
+        .then((page) => { list = sectionsToList(page) })
+        .catch(() => { /* 超预算/失败都降级：下面用 catalog.list 兜 */ })
+    )
+  }
+  await Promise.all(jobs)
+
+  // getSections 没拿到东西（慢/失败/没实现）→ 用 catalog.list 单请求兜底
+  if (!list.length && api.catalog && typeof api.catalog.list === 'function') {
+    if (!classes.length) classes = [{ type_id: '', type_name: '全部' }]
+    const left = Math.max(1500, HOME_BUDGET_MS - (Date.now() - started))
     try {
       const page = await callMethod(pack, ctx, api, 'catalog.list', {
         categoryId: classes[0].type_id, limit: 20,
-      }, callCtx, ACTION_TIMEOUT_MS)
+      }, callCtx, left)
       list = pageItems(page)
     } catch (e) {
-      if (/超时/.test(String(e && e.message))) throw e
+      if (/超时/.test(String(e && e.message)) && !classes.length) throw e
     }
   }
   if (!classes.length) classes = [{ type_id: '', type_name: '全部' }]
@@ -540,7 +566,12 @@ async function handle(id, action, body) {
   const mod = evaluate(pack, ctx)
   const meta = validateMeta(pack.id, mod.meta)
   pack.meta = meta
-  const hg = createHost(meta, { stateDir: STATE_DIR })
+  /*
+   * 动作级 deadline：到了之后 hg.http.fetch 直接抛 CANCELLED（含被放弃的
+   * 异步链，见 doHome 的软预算与 hpp-host 的 setImmediate 让出）。
+   */
+  const guard = { deadlineAt: Date.now() + ACTION_TIMEOUT_MS }
+  const hg = createHost(meta, { stateDir: STATE_DIR, guard })
   const callCtx = makeCallCtx()
   const factory = mod.default
   if (typeof factory !== 'function') throw new Error('HPP 插件缺少 default 导出工厂（' + pack.id + '）')
