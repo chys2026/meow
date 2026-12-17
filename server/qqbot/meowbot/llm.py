@@ -227,6 +227,32 @@ def _candidate(provider: dict, model: dict) -> dict:
     }
 
 
+_CALL_OBSERVER = None
+
+
+def set_call_observer(fn) -> None:
+    """由 app 注入模型调用观测回调（写入 MetricsStore）；测试/独立运行可不设置。"""
+    global _CALL_OBSERVER
+    _CALL_OBSERVER = fn
+
+
+def _notify_call(
+    task: str, provider: str, model: str, ok: bool, ms: int,
+    fallback: bool = False, error: str = "",
+) -> None:
+    obs = _CALL_OBSERVER
+    if obs is None:
+        return
+    try:
+        obs(
+            task=task or "chat", provider=provider or "", model=model or "",
+            ok=bool(ok), ms=max(0, int(ms)), fallback=bool(fallback),
+            error=str(error or "")[:200],
+        )
+    except Exception as exc:
+        log.debug("模型调用观测回调失败：%s", type(exc).__name__)
+
+
 def chat(
     config,
     messages: list[dict],
@@ -245,71 +271,111 @@ def chat(
     timeout 可给单次调用设更短的上限（例如看图提检索词），不改变面板配置；
     retry=False 时放弃退避重试，适合“提检索词”这种失败了也能继续的可选步骤。
     """
+    task_name = task or "chat"
+    started = time.monotonic()
     chain = deployments(config, settings, model=model, task=task)
     if not chain:
+        _notify_call(task_name, "", "", False, 0, False, "no_deployments")
         return None
+    failed_candidates = 0
+    last_provider = ""
+    last_model = ""
+    last_error = ""
     base = {"messages": messages, "temperature": 0.3}
     if tools:
         base["tools"] = tools
     if tool_choice is not None:
         base["tool_choice"] = tool_choice
-    for dep in chain:
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + dep["api_key"],
-        }
-        # 推理模型可能把 token 全花在 reasoning 上；content 为空时翻倍重试一次。
-        for attempt in range(2):
-            payload = dict(base)
-            payload["model"] = dep["model"]
-            payload["max_tokens"] = (max_tokens or dep["max_tokens"]) * (2 if attempt else 1)
-            dep_timeout = min(int(dep["timeout"]), timeout) if timeout else dep["timeout"]
-            try:
-                data = _post_chat(
-                    dep["base_url"] + "/chat/completions",
-                    payload,
-                    headers,
-                    dep_timeout,
-                    retries=RETRY_DELAYS if retry else (),
-                )
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "ignore")[:300]
-                log.warning(
-                    "LLM HTTP %s (%s/%s)：%s", exc.code, dep["provider"], dep["model"], body
-                )
-                break  # 换下一个候选（提供商或模型）
-            except Exception as exc:
-                log.warning("LLM 调用失败 (%s/%s)：%s", dep["provider"], dep["model"], exc)
-                break
-            try:
-                message = data["choices"][0]["message"]
-            except (KeyError, IndexError, TypeError) as exc:
-                log.warning(
-                    "LLM 返回结构异常 (%s/%s)：%s", dep["provider"], dep["model"], exc
-                )
-                break
-            if not isinstance(message, dict):
-                log.warning("LLM 返回 message 非对象 (%s/%s)", dep["provider"], dep["model"])
-                break
-            if message.get("tool_calls") or (message.get("content") or "").strip():
-                message["_provider"] = dep["provider"]
-                message["_model"] = dep["model"]
-                return message
-            if attempt == 0:
-                log.warning(
-                    "模型只返回 reasoning_content（%s），%.1fs 后翻倍 max_tokens 重试",
-                    dep["model"],
-                    REASONING_BACKOFF,
-                )
-                if retry:
-                    time.sleep(REASONING_BACKOFF)
-            else:
-                log.warning(
-                    "模型仅返回 reasoning_content（%s/%s），放弃该候选，降级到下一个或走文档兜底",
-                    dep["provider"],
-                    dep["model"],
-                )
-    return None
+    try:
+        for dep in chain:
+            last_provider = dep["provider"]
+            last_model = dep["model"]
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + dep["api_key"],
+            }
+            # 推理模型可能把 token 全花在 reasoning 上；content 为空时翻倍重试一次。
+            candidate_failed = False
+            for attempt in range(2):
+                payload = dict(base)
+                payload["model"] = dep["model"]
+                payload["max_tokens"] = (max_tokens or dep["max_tokens"]) * (2 if attempt else 1)
+                dep_timeout = min(int(dep["timeout"]), timeout) if timeout else dep["timeout"]
+                try:
+                    data = _post_chat(
+                        dep["base_url"] + "/chat/completions",
+                        payload,
+                        headers,
+                        dep_timeout,
+                        retries=RETRY_DELAYS if retry else (),
+                    )
+                except urllib.error.HTTPError as exc:
+                    body = exc.read().decode("utf-8", "ignore")[:300]
+                    log.warning(
+                        "LLM HTTP %s (%s/%s)：%s", exc.code, dep["provider"], dep["model"], body
+                    )
+                    last_error = f"HTTP {exc.code}"
+                    candidate_failed = True
+                    break  # 换下一个候选（提供商或模型）
+                except Exception as exc:
+                    log.warning("LLM 调用失败 (%s/%s)：%s", dep["provider"], dep["model"], exc)
+                    last_error = type(exc).__name__
+                    candidate_failed = True
+                    break
+                try:
+                    message = data["choices"][0]["message"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    log.warning(
+                        "LLM 返回结构异常 (%s/%s)：%s", dep["provider"], dep["model"], exc
+                    )
+                    last_error = "bad_response"
+                    candidate_failed = True
+                    break
+                if not isinstance(message, dict):
+                    log.warning("LLM 返回 message 非对象 (%s/%s)", dep["provider"], dep["model"])
+                    last_error = "bad_response"
+                    candidate_failed = True
+                    break
+                if message.get("tool_calls") or (message.get("content") or "").strip():
+                    message["_provider"] = dep["provider"]
+                    message["_model"] = dep["model"]
+                    _notify_call(
+                        task_name, dep["provider"], dep["model"], True,
+                        int((time.monotonic() - started) * 1000),
+                        failed_candidates > 0, last_error,
+                    )
+                    return message
+                if attempt == 0:
+                    log.warning(
+                        "模型只返回 reasoning_content（%s），%.1fs 后翻倍 max_tokens 重试",
+                        dep["model"],
+                        REASONING_BACKOFF,
+                    )
+                    if retry:
+                        time.sleep(REASONING_BACKOFF)
+                else:
+                    log.warning(
+                        "模型仅返回 reasoning_content（%s/%s），放弃该候选，降级到下一个或走文档兜底",
+                        dep["provider"],
+                        dep["model"],
+                    )
+                    last_error = "reasoning_only"
+                    candidate_failed = True
+            if candidate_failed:
+                failed_candidates += 1
+        _notify_call(
+            task_name, last_provider, last_model, False,
+            int((time.monotonic() - started) * 1000),
+            failed_candidates > 0, last_error or "no_content",
+        )
+        return None
+    except BaseException:
+        _notify_call(
+            task_name, last_provider, last_model, False,
+            int((time.monotonic() - started) * 1000),
+            failed_candidates > 0, last_error or "exception",
+        )
+        raise
 
 
 def test_provider(base_url: str, api_key: str, model: str = "", timeout: int = 8) -> dict:
@@ -564,7 +630,7 @@ def summarize_topic(
         settings=settings,
         timeout=25,
         retry=False,
-        task="chat",
+        task="summarize",
     )
     data = _parse_json_object(msg)
     if not data:
@@ -607,7 +673,7 @@ def consolidate_session(
         settings=settings,
         timeout=35,
         retry=False,
-        task="chat",
+        task="consolidate",
     )
     data = _parse_json_object(msg)
     if not data:
@@ -655,7 +721,7 @@ def judge_memory_conflict(
         settings=settings,
         timeout=15,
         retry=False,
-        task="judge",
+        task="conflict",
     )
     data = _parse_json_object(msg)
     if not data or "relation" not in data:

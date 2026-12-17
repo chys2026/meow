@@ -26,6 +26,7 @@ from . import safety
 from .alerts import AlertService
 from .proactive import ProactiveService
 from . import operations
+from . import llm
 from . import coderelease
 from .analytics import MetricsStore, build_dashboard
 from .audit import AuditLog
@@ -449,10 +450,24 @@ class MeowClient(botpy.Client):
                 log.warning("补发仍失败 id=%s group=%s", row["id"], group)
         return delivered
 
+    def _record_maint(self, kind: str, ok: bool, started: float, detail: dict | None = None) -> None:
+        metrics = getattr(self, "metrics", None)
+        if metrics is None:
+            return
+        try:
+            metrics.record_maintenance(
+                kind, ok=ok, duration_ms=int((time.monotonic() - started) * 1000),
+                detail=detail or {},
+            )
+        except Exception:
+            pass
+
     async def _maintenance_loop(self) -> None:
         """定期维护：记忆清理/合并 + 未命中聚类成 FAQ 草稿（只生成草稿，不自动生效）。"""
         last_path = self.config.state_dir / "maintenance.json"
         while True:
+            loop_started = time.monotonic()
+            loop_detail: dict = {}
             try:
                 today = time.strftime("%Y-%m-%d")
                 last = ""
@@ -470,6 +485,7 @@ class MeowClient(botpy.Client):
                     self.misses,
                     self.feedback,
                 )
+                loop_detail["maintenance"] = result
                 if do_faq:
                     try:
                         last_path.write_text(today, encoding="utf-8")
@@ -493,6 +509,7 @@ class MeowClient(botpy.Client):
                             )
                             if cand.get("created"):
                                 log.info("记忆候选：新增 %s 条", cand["created"])
+                            loop_detail["memory_candidates"] = cand
                         except Exception:
                             log.debug("记忆候选生成失败", exc_info=True)
                 if bool(self.settings.value("faq_health_auto")) and getattr(self.status, "faq", None) is not None:
@@ -533,6 +550,7 @@ class MeowClient(botpy.Client):
                         bool(self.settings.value("memory_consolidate_auto"))
                         and getattr(self.status, "sessions", None) is not None
                     ):
+                        t0 = time.monotonic()
                         try:
                             cons = await asyncio.to_thread(
                                 operations.consolidate_sessions,
@@ -543,26 +561,39 @@ class MeowClient(botpy.Client):
                                 self.settings,
                                 limit=3,
                             )
+                            loop_detail["consolidate"] = cons
+                            self._record_maint("consolidate", True, t0, cons)
                             if any(cons.values()):
                                 log.info(
                                     "会话记忆整理：sessions=%s cases=%s candidates=%s failed=%s",
                                     cons.get("sessions"), cons.get("cases"),
                                     cons.get("candidates"), cons.get("failed"),
                                 )
-                        except Exception:
+                        except Exception as exc:
+                            self._record_maint(
+                                "consolidate", False, t0, {"error": type(exc).__name__}
+                            )
                             log.debug("会话记忆整理失败", exc_info=True)
                     if bool(self.settings.value("topic_summary_auto")):
+                        t0 = time.monotonic()
                         try:
                             tsum = await asyncio.to_thread(
                                 operations.summarize_topics,
                                 self.memory, self.config, self.settings, 3,
+                            )
+                            loop_detail["topics"] = tsum
+                            self._record_maint(
+                                "topics", bool(not tsum.get("failed")), t0, tsum
                             )
                             if tsum.get("updated") or tsum.get("failed"):
                                 log.info(
                                     "话题总结：updated=%s failed=%s",
                                     tsum.get("updated"), tsum.get("failed"),
                                 )
-                        except Exception:
+                        except Exception as exc:
+                            self._record_maint(
+                                "topics", False, t0, {"error": type(exc).__name__}
+                            )
                             log.debug("话题总结失败", exc_info=True)
                 if bool(self.settings.value("code_sync_auto")):
                     try:
@@ -580,9 +611,13 @@ class MeowClient(botpy.Client):
                                     await asyncio.to_thread(engine.store.rebuild, force=True)
                             else:
                                 log.debug("自动同步 release 代码跳过：同步目录不可写")
-                    except Exception:
+                    except Exception as exc:
                         log.warning("自动同步 release 代码失败", exc_info=True)
-            except Exception:
+                self._record_maint("hourly", True, loop_started, loop_detail)
+            except Exception as exc:
+                self._record_maint(
+                    "hourly", False, loop_started, {"error": str(exc)[:200]}
+                )
                 log.exception("定期维护失败")
             await asyncio.sleep(3600)
 
@@ -2326,6 +2361,10 @@ def main():
         topic_window=getattr(config, "topic_window", 1800),
     )
     metrics = MetricsStore(config.state_dir / "analytics.sqlite3")
+    try:
+        llm.set_call_observer(metrics.record_model_call)
+    except Exception:
+        pass
     outbox = OutboxStore(config.state_dir / "outbox.sqlite3")
     engine = Engine(
         config, store, facts, settings=settings, sessions=sessions, case_store=case_memory,

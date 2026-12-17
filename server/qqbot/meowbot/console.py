@@ -835,6 +835,22 @@ async function sysInfo(){
     const chain = (model.chain || []).map(x => `${x.provider || '-'} / ${x.model || '-'}`).join(' → ');
     const routes = Object.entries(model.routes || {}).map(([k, v]) => `${k}:${v}`).join('，');
     const ctx = d.context || {};
+    const taskStats = (d.models && d.models.tasks) || [];
+    const maintRows = d.maintenance || [];
+    const taskHtml = taskStats.length
+      ? `<table class="compact" style="margin-top:6px"><tr><th>模型任务</th><th>调用</th><th>成功率</th><th>降级</th><th>失败</th><th>平均耗时</th></tr>` +
+        taskStats.map(t => `<tr><td>${esc(t.task || '')}</td><td>${t.count || 0}</td>` +
+          `<td>${Math.round((t.ok_rate || 0) * 100)}%</td><td>${t.fallback || 0}</td><td>${t.failed || 0}</td>` +
+          `<td>${t.avg_ms || 0}ms</td></tr>`).join('') + `</table>`
+      : '<div class="muted" style="font-size:12px">近 24 小时还没有模型调用记录</div>';
+    const maintHtml = maintRows.length
+      ? `<table class="compact" style="margin-top:6px"><tr><th>后台任务</th><th>最近运行</th><th>状态</th><th>耗时</th><th>详情</th></tr>` +
+        maintRows.map(r => `<tr><td>${esc(r.kind || '')}</td>` +
+          `<td>${esc(new Date((r.ts || 0) * 1000).toLocaleString())}</td>` +
+          `<td><span class="pill ${r.ok ? 'ok' : 'err'}">${r.ok ? '成功' : '失败'}</span></td>` +
+          `<td>${r.duration_ms || 0}ms</td>` +
+          `<td class="muted" style="font-size:11px">${esc(JSON.stringify(r.detail || {}).slice(0, 160))}</td></tr>`).join('') + `</table>`
+      : '<div class="muted" style="font-size:12px">还没有后台任务运行记录</div>';
     const crBox = document.getElementById('code-release-box');
     if (crBox) {
       const ts = v => v ? new Date(v * 1000).toLocaleString() : '-';
@@ -852,6 +868,8 @@ async function sysInfo(){
       <div><span>场景路由</span><b class="mono-wrap">${esc(routes || '未设置（按链路顺序）')}</b></div>
       <div><span>上下文</span><b>保留 ${ctx.history_keep || '-'} 条 / 摘要 ${ctx.summary_msgs || 0} 条 / 预算 ${ctx.budget_chars || '-'} 字</b></div>
       <div><span>Agent</span><b>最多 ${ctx.agent_max_steps || '-'} 步 / ${ctx.agent_max_calls || '-'} 次工具 / 群上下文 ${ctx.group_limit || '-'} 条</b></div>
+      <div style="grid-column:1/-1"><span>模型调用（近24小时）</span>${taskHtml}</div>
+      <div style="grid-column:1/-1"><span>后台维护</span>${maintHtml}</div>
       <div><span>文档目录</span><b class="mono-wrap">${esc(d.docs_root || '-')}</b></div>
       <div><span>FAQ 目录</span><b class="mono-wrap">${esc(d.faq_root || '-')}（${d.faq_count || 0} 条）</b></div>
       <div><span>索引</span><b>${d.docs} 篇 / ${d.chunks} 块${index.embedded ? '，向量 ' + index.embedded : ''}</b></div>

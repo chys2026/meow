@@ -21,66 +21,18 @@ log = logging.getLogger("meowbot.memory")
 DEFAULT_TTL_DAYS = 30
 DEFAULT_TOPIC_WINDOW = 1800
 
-_STOP = {
-    "这个", "那个", "怎么", "如何", "什么", "为什么", "可以", "不能", "没有", "不是",
-    "一下", "请问", "大佬", "群友", "有没有", "还是", "就是", "然后", "但是", "现在",
-    "今天", "昨天", "问题", "帮忙", "看看", "谢谢", "直接", "可以吗", "是不是",
-}
-_WORD_RE = re.compile(r"[a-z][a-z0-9_.+-]{1,}|[0-9]+(?:\.[0-9]+)*", re.I)
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
-_RELATION_LABELS = {
-    "admin": "群主/管理员",
-    "new": "新来的群友",
-    "regular": "群里的常客",
-    "familiar": "老熟人",
-}
+from .memory_rank import (
+    RELATION_LABELS as _RELATION_LABELS,
+    jaccard as _jaccard,
+    overlap as _overlap,
+    rank_items,
+    tokens as _tokens,
+    versions as _versions,
+)
+from .memory_topics import TopicMixin
 
 
-def _tokens(text: str) -> list[str]:
-    raw = str(text or "").lower()
-    out: list[str] = []
-    for word in _WORD_RE.findall(raw):
-        if len(word) >= 2 and word not in out:
-            out.append(word)
-    for run in _CJK_RE.findall(raw):
-        if len(run) == 1:
-            continue
-        for i in range(len(run) - 1):
-            bigram = run[i : i + 2]
-            if bigram in _STOP or bigram in out:
-                continue
-            out.append(bigram)
-    return out[:24]
-
-
-def _overlap(a: list[str], b: list[str]) -> int:
-    if not a or not b:
-        return 0
-    set_b = set(b)
-    return sum(1 for item in a if item in set_b)
-
-
-def _jaccard(a: list[str], b: list[str]) -> float:
-    if not a or not b:
-        return 0.0
-    sa, sb = set(a), set(b)
-    return len(sa & sb) / max(1, len(sa | sb))
-
-
-_VERSION_RE = re.compile(r"(?<![0-9A-Za-z])v?(\d+\.\d+(?:\.\d+)?)(?![0-9A-Za-z])", re.I)
-
-
-def _versions(text: str) -> list[str]:
-    """提取文本中出现的版本号（如 1.5.13），供旧版本话题/记忆降权。"""
-    out: list[str] = []
-    for m in _VERSION_RE.finditer(str(text or "")):
-        v = m.group(1)
-        if v not in out:
-            out.append(v)
-    return out[:8]
-
-
-class GroupMemoryStore:
+class GroupMemoryStore(TopicMixin):
     def __init__(
         self,
         path: Path | str,
@@ -144,7 +96,9 @@ class GroupMemoryStore:
                 versions     TEXT NOT NULL DEFAULT '[]',
                 msg_count    INTEGER NOT NULL DEFAULT 1,
                 summary_ts   REAL NOT NULL DEFAULT 0,
-                summary_msg_count INTEGER NOT NULL DEFAULT 0
+                summary_msg_count INTEGER NOT NULL DEFAULT 0,
+                last_used_ts REAL NOT NULL DEFAULT 0,
+                hit_count    INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_topic_group ON topics(group_openid, updated_ts DESC);
 
@@ -155,7 +109,9 @@ class GroupMemoryStore:
                 source      TEXT NOT NULL DEFAULT 'admin',
                 pinned      INTEGER NOT NULL DEFAULT 0,
                 created_ts  REAL NOT NULL,
-                updated_ts  REAL NOT NULL
+                updated_ts  REAL NOT NULL,
+                last_used_ts REAL NOT NULL DEFAULT 0,
+                hit_count   INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS memory_candidates (
@@ -218,6 +174,10 @@ class GroupMemoryStore:
         ensure("topics", "msg_count", "msg_count INTEGER NOT NULL DEFAULT 1")
         ensure("topics", "summary_ts", "summary_ts REAL NOT NULL DEFAULT 0")
         ensure("topics", "summary_msg_count", "summary_msg_count INTEGER NOT NULL DEFAULT 0")
+        ensure("topics", "last_used_ts", "last_used_ts REAL NOT NULL DEFAULT 0")
+        ensure("topics", "hit_count", "hit_count INTEGER NOT NULL DEFAULT 0")
+        ensure("shared_memories", "last_used_ts", "last_used_ts REAL NOT NULL DEFAULT 0")
+        ensure("shared_memories", "hit_count", "hit_count INTEGER NOT NULL DEFAULT 0")
         ensure("memory_candidates", "conflicts", "conflicts TEXT NOT NULL DEFAULT '[]'")
         ensure("memory_candidates", "judge_status", "judge_status TEXT NOT NULL DEFAULT ''")
         ensure("memory_candidates", "judge_reason", "judge_reason TEXT NOT NULL DEFAULT ''")
@@ -828,339 +788,15 @@ class GroupMemoryStore:
 
     # -- 话题线程 -----------------------------------------------------------
 
-    def observe_topic(self, group: str, user: str, text: str) -> int:
-        clean = " ".join(str(text or "").split()).strip()
-        if not group or len(clean) < 4:
-            return 0
-        tokens = _tokens(clean)[:10]
-        if not tokens:
-            return 0
-        versions = _versions(clean)
-        now = time.time()
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT id,title,keywords,summary,participants,updated_ts,versions,msg_count,summary_ts"
-                " FROM topics WHERE group_openid=? AND status='active' AND updated_ts >= ?"
-                " ORDER BY updated_ts DESC LIMIT 30",
-                (group, now - self.topic_window),
-            ).fetchall()
-            best = None
-            best_score = 0.0
-            for row in rows:
-                try:
-                    kws = json.loads(row[2] or "[]")
-                except ValueError:
-                    kws = []
-                score = _jaccard(tokens, kws) + 0.05 * _overlap(tokens, kws)
-                if score > best_score:
-                    best, best_score = row, score
-            if best and best_score >= 0.32:
-                topic_id = int(best[0])
-                try:
-                    kws = json.loads(best[2] or "[]")
-                    people = json.loads(best[4] or "[]")
-                    seen_versions = json.loads(best[6] or "[]")
-                except ValueError:
-                    kws, people, seen_versions = [], [], []
-                merged = list(dict.fromkeys(kws + tokens))[:16]
-                merged_versions = list(dict.fromkeys(seen_versions + versions))[:12]
-                if user and user not in people:
-                    people.append(user)
-                summary_ts = float(best[8] or 0)
-                summary = str(best[3] or "")
-                if summary_ts <= 0:
-                    summary = (summary + "；" + clean[:160]).strip("；")[-600:]
-                msg_count = int(best[7] or 1) + 1
-                self._db.execute(
-                    "UPDATE topics SET keywords=?, summary=?, participants=?, updated_ts=?,"
-                    " versions=?, msg_count=? WHERE id=?",
-                    (json.dumps(merged, ensure_ascii=False), summary,
-                     json.dumps(people[-10:], ensure_ascii=False), now,
-                     json.dumps(merged_versions, ensure_ascii=False), msg_count, topic_id),
-                )
-            else:
-                title = clean[:60]
-                cur = self._db.execute(
-                    "INSERT INTO topics(group_openid,title,keywords,summary,participants,created_ts,updated_ts,"
-                    "versions,msg_count) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        group, title, json.dumps(tokens, ensure_ascii=False),
-                        clean[:300], json.dumps([user] if user else [], ensure_ascii=False),
-                        now, now, json.dumps(versions, ensure_ascii=False), 1,
-                    ),
-                )
-                topic_id = int(cur.lastrowid or 0)
-                self._db.execute(
-                    "DELETE FROM topics WHERE group_openid=? AND id NOT IN ("
-                    " SELECT id FROM topics WHERE group_openid=? ORDER BY updated_ts DESC LIMIT 60)",
-                    (group, group),
-                )
-            if topic_id:
-                self._db.execute(
-                    "INSERT INTO topic_messages(topic_id,group_openid,user_openid,text,ts)"
-                    " VALUES(?,?,?,?,?)",
-                    (topic_id, group, user or "", clean[:1000], now),
-                )
-                try:
-                    self._db.execute(
-                        "DELETE FROM topic_messages WHERE topic_id=? AND id NOT IN ("
-                        " SELECT id FROM topic_messages WHERE topic_id=? ORDER BY ts DESC LIMIT 40)",
-                        (topic_id, topic_id),
-                    )
-                except sqlite3.Error:
-                    pass
-            self._db.commit()
-            return topic_id
-
-    @staticmethod
-    def _topic_row(r) -> dict:
-        try:
-            kws = json.loads(r[2] or "[]")
-        except ValueError:
-            kws = []
-        try:
-            people = json.loads(r[4] or "[]")
-        except ValueError:
-            people = []
-        try:
-            vers = json.loads(r[7] or "[]")
-        except ValueError:
-            vers = []
-        return {
-            "id": int(r[0]),
-            "title": r[1],
-            "keywords": kws if isinstance(kws, list) else [],
-            "summary": r[3] or "",
-            "participants": people if isinstance(people, list) else [],
-            "created_ts": float(r[5]),
-            "updated_ts": float(r[6]),
-            "versions": vers if isinstance(vers, list) else [],
-            "msg_count": int(r[8] or 1),
-            "status": r[9] or "active",
-            "conclusion": r[10] or "",
-            "unresolved": r[11] or "",
-            "summary_ts": float(r[12] or 0),
-            "summary_msg_count": int(r[13] or 0),
-            "group": r[14] if len(r) > 14 else "",
-        }
-
-    TOPIC_SELECT = (
-        "SELECT id,title,keywords,summary,participants,created_ts,updated_ts,"
-        "versions,msg_count,status,conclusion,unresolved,summary_ts,summary_msg_count,group_openid FROM topics"
-    )
-
-    def active_topics(self, group: str, limit: int = 5) -> list[dict]:
-        now = time.time()
-        try:
-            with self._lock:
-                rows = self._db.execute(
-                    self.TOPIC_SELECT
-                    + " WHERE group_openid=? AND status='active' AND updated_ts >= ?"
-                    " ORDER BY updated_ts DESC LIMIT ?",
-                    (group, now - self.topic_window, max(1, min(30, limit))),
-                ).fetchall()
-        except sqlite3.Error:
-            return []
-        return [self._topic_row(r) for r in rows]
-
-    def topic_messages(self, topic_id: int, limit: int = 40) -> list[dict]:
-        try:
-            with self._lock:
-                rows = self._db.execute(
-                    "SELECT user_openid,text,ts FROM topic_messages WHERE topic_id=?"
-                    " ORDER BY ts DESC LIMIT ?",
-                    (int(topic_id), max(1, min(60, int(limit)))),
-                ).fetchall()
-        except sqlite3.Error:
-            return []
-        return [
-            {"user": r[0] or "", "text": r[1] or "", "ts": float(r[2] or 0)}
-            for r in reversed(rows)
-        ]
-
-    def topics_needing_summary(self, limit: int = 5, max_age_hours: float = 24.0) -> list[dict]:
-        now = time.time()
-        try:
-            with self._lock:
-                rows = self._db.execute(
-                    self.TOPIC_SELECT
-                    + " WHERE status='active' AND updated_ts >= ? AND msg_count >= 3"
-                    " AND msg_count > summary_msg_count ORDER BY updated_ts DESC LIMIT ?",
-                    (now - max_age_hours * 3600, max(1, min(20, int(limit)))),
-                ).fetchall()
-        except sqlite3.Error:
-            return []
-        out = []
-        for r in rows:
-            item = self._topic_row(r)
-            item["messages"] = self.topic_messages(item["id"], limit=30)
-            out.append(item)
-        return out
-
-    def update_topic_summary(
-        self, topic_id: int, *, title: str = "", summary: str = "",
-        conclusion: str = "", unresolved: str = "", keywords: list[str] | None = None,
-    ) -> bool:
-        sets = ["summary_ts=?", "summary_msg_count=msg_count", "updated_ts=?"]
-        args: list = [time.time(), time.time()]
-        if title.strip():
-            sets.append("title=?")
-            args.append(title.strip()[:120])
-        if summary.strip():
-            sets.append("summary=?")
-            args.append(summary.strip()[:600])
-        if conclusion.strip():
-            sets.append("conclusion=?")
-            args.append(conclusion.strip()[:400])
-        if unresolved.strip():
-            sets.append("unresolved=?")
-            args.append(unresolved.strip()[:400])
-        if keywords:
-            sets.append("keywords=?")
-            args.append(json.dumps(list(dict.fromkeys(keywords))[:16], ensure_ascii=False))
-        args.append(int(topic_id))
-        try:
-            with self._lock:
-                cur = self._db.execute(
-                    f"UPDATE topics SET {', '.join(sets)} WHERE id=? AND status='active'", args
-                )
-                self._db.commit()
-                return bool(cur.rowcount)
-        except sqlite3.Error:
-            return False
-
     def _rank_with_hybrid(
         self, query: str, items: list[dict], text_fn, *, pinned_fn=None,
         versions_fn=None, current_version: str = "", limit: int | None = None,
     ) -> list[tuple]:
-        """关键词 + 向量 RRF 混合排序（embedder 不可用时纯关键词，不发起网络）。"""
-        q = str(query or "").strip()
-        qtokens = _tokens(q)
-        sem_available = bool(
-            self.embedder is not None and getattr(self.embedder, "available", lambda: False)()
+        return rank_items(
+            query, items, text_fn, embedder=self.embedder,
+            pinned_fn=pinned_fn, versions_fn=versions_fn,
+            current_version=current_version, limit=limit,
         )
-        sem = [0.0 for _ in items]
-        if sem_available and q and items:
-            try:
-                qv = self.embedder.embed_query(q)
-                if qv is not None:
-                    from .embed import chunk_key
-                    texts = [text_fn(item) for item in items]
-                    keys = [
-                        chunk_key("memctx", str(item.get("id") or idx), text)
-                        for idx, (item, text) in enumerate(zip(items, texts))
-                    ]
-                    self.embedder.ensure(keys, texts)
-                    for idx, key in enumerate(keys):
-                        vec = self.embedder.vector(key)
-                        if vec:
-                            sem[idx] = max(0.0, float(self.embedder.dot(qv, vec)))
-            except Exception as exc:
-                log.debug("记忆向量排序失败，退回关键词：%s", type(exc).__name__)
-                sem = [0.0 for _ in items]
-        kw_hits = []
-        jac = []
-        updated = []
-        for item in items:
-            toks = _tokens(text_fn(item))
-            kw_hits.append(_overlap(qtokens, toks) if qtokens else 0)
-            jac.append(_jaccard(qtokens, toks) if qtokens else 0.0)
-            updated.append(float(item.get("updated_ts") or 0))
-        kw_order = sorted(
-            range(len(items)),
-            key=lambda i: (kw_hits[i], jac[i], updated[i]),
-            reverse=True,
-        )
-        kw_rank = {idx: rank for rank, idx in enumerate(kw_order)}
-        if sem_available:
-            sem_order = sorted(
-                range(len(items)), key=lambda i: (sem[i], updated[i]), reverse=True
-            )
-            sem_rank = {idx: rank for rank, idx in enumerate(sem_order)}
-        else:
-            sem_rank = {}
-        out = []
-        for idx, item in enumerate(items):
-            score = 0.65 / (30 + kw_rank.get(idx, 999))
-            if sem_available and sem[idx] > 0:
-                score += 0.35 / (30 + sem_rank.get(idx, 999))
-            pinned = bool(pinned_fn(item)) if pinned_fn else bool(item.get("pinned"))
-            if pinned:
-                score += 0.02
-            stale = False
-            vers = []
-            if versions_fn:
-                try:
-                    vers = list(versions_fn(item) or [])
-                except Exception:
-                    vers = []
-            if current_version and vers:
-                if current_version in vers:
-                    score *= 1.12
-                else:
-                    score *= 0.55
-                    stale = True
-            reasons = []
-            if pinned:
-                reasons.append("置顶")
-            if kw_hits[idx]:
-                reasons.append(f"关键词命中{kw_hits[idx]}")
-            if sem_available and sem[idx] >= 0.35:
-                reasons.append(f"语义{sem[idx]:.2f}")
-            if stale:
-                reasons.append(f"旧版本降权(当前{current_version})")
-            if not reasons:
-                reasons.append("最近活跃")
-            out.append(
-                (score, idx, item, "；".join(reasons), kw_hits[idx], round(sem[idx], 3))
-            )
-        out.sort(key=lambda x: (x[0], updated[x[1]]), reverse=True)
-        return out[:limit] if limit else out
-
-    def topic_context(
-        self, group: str, query: str, limit: int = 3, *,
-        current_version: str = "", embedder=None,
-    ) -> list[dict]:
-        topics = self.active_topics(group, limit=20)
-        if not topics:
-            return []
-        old_embedder = self.embedder
-        if embedder is not None:
-            self.embedder = embedder
-        try:
-            ranked = self._rank_with_hybrid(
-                query,
-                topics,
-                lambda t: " ".join(
-                    [
-                        str(t.get("title") or ""), str(t.get("summary") or ""),
-                        str(t.get("conclusion") or ""), str(t.get("unresolved") or ""),
-                        " ".join(t.get("keywords") or []),
-                    ]
-                ),
-                versions_fn=lambda t: t.get("versions") or [],
-                current_version=current_version,
-            )
-        finally:
-            if embedder is not None:
-                self.embedder = old_embedder
-        q_tokens = _tokens(query)
-        picked = []
-        for score, _idx, topic, reason, hits, sem in ranked:
-            if hits > 0 or sem >= 0.35 or len(topics) <= limit:
-                item = dict(topic)
-                item["_score"] = round(float(score), 4)
-                item["_reason"] = reason
-                picked.append(item)
-            if len(picked) >= limit:
-                break
-        if not picked and not q_tokens:
-            for score, _idx, topic, reason, _hits, _sem in ranked[:limit]:
-                item = dict(topic)
-                item["_score"] = round(float(score), 4)
-                item["_reason"] = reason
-                picked.append(item)
-        return picked
 
     # -- 跨群脱敏知识 ---------------------------------------------------------
 
@@ -1199,7 +835,7 @@ class GroupMemoryStore:
         try:
             with self._lock:
                 rows = self._db.execute(
-                    "SELECT id,content,kind,source,pinned,created_ts,updated_ts"
+                    "SELECT id,content,kind,source,pinned,created_ts,updated_ts,last_used_ts,hit_count"
                     " FROM shared_memories ORDER BY pinned DESC, updated_ts DESC LIMIT ?",
                     (max(1, min(500, int(limit))),),
                 ).fetchall()
@@ -1209,6 +845,7 @@ class GroupMemoryStore:
             {
                 "id": int(r[0]), "content": r[1], "kind": r[2], "source": r[3],
                 "pinned": bool(r[4]), "created_ts": float(r[5]), "updated_ts": float(r[6]),
+                "last_used_ts": float(r[7] or 0), "hit_count": int(r[8] or 0),
             }
             for r in rows
         ]
@@ -1226,9 +863,35 @@ class GroupMemoryStore:
 
     # -- 给模型的上下文 -----------------------------------------------------
 
+    def touch_used(
+        self, memory_ids=(), topic_ids=(), shared_ids=(), ts: float | None = None,
+    ) -> None:
+        """实际注入模型时累加使用次数和最近使用时间（面板注入预览不计入）。"""
+        now = time.time() if ts is None else float(ts)
+
+        def bump(table: str, ids) -> None:
+            clean = [int(x) for x in dict.fromkeys(ids) if int(x or 0) > 0]
+            if not clean:
+                return
+            placeholders = ",".join("?" for _ in clean)
+            self._db.execute(
+                f"UPDATE {table} SET hit_count=hit_count+1, last_used_ts=? WHERE id IN ({placeholders})",
+                [now] + clean,
+            )
+
+        try:
+            with self._lock:
+                bump("memories", memory_ids)
+                bump("topics", topic_ids)
+                bump("shared_memories", shared_ids)
+                self._db.commit()
+        except sqlite3.Error as exc:
+            log.debug("记忆使用计数更新失败：%s", exc)
+
     def injection_preview(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
         limit_chars: int = 1300, current_version: str = "", embedder=None,
+        track: bool = False,
     ) -> dict:
         """返回实际会注入模型的群记忆、话题、共享经验，以及来源/原因/字符数，供面板和回答详情核对。"""
         if not group:
@@ -1242,7 +905,7 @@ class GroupMemoryStore:
         try:
             return self._injection_preview(
                 group, user, question, is_admin=is_admin,
-                limit_chars=limit_chars, current_version=current_version,
+                limit_chars=limit_chars, current_version=current_version, track=track,
             )
         finally:
             if embedder is not None:
@@ -1250,7 +913,7 @@ class GroupMemoryStore:
 
     def _injection_preview(
         self, group: str, user: str, question: str, *, is_admin: bool = False,
-        limit_chars: int = 1300, current_version: str = "",
+        limit_chars: int = 1300, current_version: str = "", track: bool = False,
     ) -> dict:
         lines: list[str] = []
         items: list[dict] = []
@@ -1359,13 +1022,18 @@ class GroupMemoryStore:
         text = "\n".join(lines[:32])
         if len(text) > limit_chars:
             text = text[:limit_chars].rstrip() + "…"
+        memory_ids = [item["id"] for item in picked]
+        topic_ids = [topic["id"] for topic in topics]
+        shared_ids = [item[1]["id"] for item in picked_shared]
+        if track:
+            self.touch_used(memory_ids, topic_ids, shared_ids)
         return {
             "text": text,
             "chars": len(text),
             "approx_tokens": max(1, len(text) // 2) if text else 0,
-            "memory_ids": [item["id"] for item in picked],
-            "topic_ids": [topic["id"] for topic in topics],
-            "shared_ids": [item[1]["id"] for item in picked_shared],
+            "memory_ids": memory_ids,
+            "topic_ids": topic_ids,
+            "shared_ids": shared_ids,
             "relationship": relation,
             "items": items,
         }

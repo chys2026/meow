@@ -248,6 +248,25 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
                     )
         except Exception:
             pass
+        try:
+            calls = metrics.model_call_stats(hours=1)
+            total_calls = int(calls.get("total") or 0)
+            ok_calls = sum(int(t.get("ok") or 0) for t in calls.get("tasks") or [])
+            if total_calls >= 5 and ok_calls / max(1, total_calls) < 0.5:
+                warnings.append(
+                    f"近 1 小时模型调用成功率偏低 {ok_calls}/{total_calls}，请检查模型链路"
+                )
+            maint = metrics.maintenance_status(limit=20)
+            now = time.time()
+            for row in maint:
+                kind = str(row.get("kind") or "")
+                if kind in ("consolidate", "topics", "hourly") and not row.get("ok"):
+                    if now - float(row.get("ts") or 0) <= 24 * 3600:
+                        warnings.append(f"后台任务 {kind} 最近一次运行失败")
+                if kind == "hourly" and now - float(row.get("ts") or 0) > 2 * 3600:
+                    warnings.append("后台维护任务超过 2 小时未运行")
+        except Exception:
+            pass
     engine = getattr(status, "engine", None)
     model = {}
     if engine is not None:

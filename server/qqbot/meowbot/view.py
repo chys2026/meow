@@ -910,6 +910,14 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         if status.settings is not None else getattr(status.config, "group_context_limit", 120),
                     },
                     "model": _model_snapshot(status.config, status.settings, status.engine),
+                    "models": (
+                        status.metrics.model_call_stats(hours=24)
+                        if getattr(status, "metrics", None) is not None else {}
+                    ),
+                    "maintenance": (
+                        status.metrics.maintenance_status(limit=20)
+                        if getattr(status, "metrics", None) is not None else []
+                    ),
                     "state_dir": str(status.config.state_dir),
                     "code_release": coderelease.status(status.config),
                 }

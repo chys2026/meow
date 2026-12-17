@@ -148,10 +148,36 @@ class MetricsStore:
                 updated_ts    REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_faq_draft_status ON faq_drafts(status, updated_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS model_calls (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts        REAL NOT NULL,
+                task      TEXT NOT NULL DEFAULT '',
+                provider  TEXT NOT NULL DEFAULT '',
+                model     TEXT NOT NULL DEFAULT '',
+                ok        INTEGER NOT NULL DEFAULT 0,
+                fallback  INTEGER NOT NULL DEFAULT 0,
+                ms        INTEGER NOT NULL DEFAULT 0,
+                error     TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_calls_ts ON model_calls(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_model_calls_task ON model_calls(task, ts DESC);
+
+            CREATE TABLE IF NOT EXISTS maintenance_runs (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts          REAL NOT NULL,
+                kind        TEXT NOT NULL DEFAULT 'hourly',
+                ok          INTEGER NOT NULL DEFAULT 1,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                detail      TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_maint_ts ON maintenance_runs(ts DESC);
             """
         )
         self._migrate()
         self._db.commit()
+        self._call_writes = 0
+        self._maint_writes = 0
 
     def _migrate(self) -> None:
         """旧库轻量迁移：保留历史自评，补齐回答原文/语义复核/FAQ 样例与依据列。"""
@@ -228,6 +254,138 @@ class MetricsStore:
         except sqlite3.Error as exc:
             log.debug("eval record 失败：%s", exc)
         return result
+
+    # -- 模型调用观测 -----------------------------------------------------------
+
+    def record_model_call(
+        self, *, task: str = "chat", provider: str = "", model: str = "",
+        ok: bool = False, ms: int = 0, fallback: bool = False, error: str = "",
+    ) -> bool:
+        """记录一次 llm.chat 最终结果（成功/降级/失败 + 耗时 + 任务名）。"""
+        try:
+            with self._lock:
+                self._db.execute(
+                    "INSERT INTO model_calls(ts,task,provider,model,ok,fallback,ms,error)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        time.time(), str(task or "chat")[:32], str(provider or "")[:80],
+                        str(model or "")[:120], 1 if ok else 0, 1 if fallback else 0,
+                        max(0, int(ms or 0)) % 1000000000, str(error or "")[:200],
+                    ),
+                )
+                self._call_writes += 1
+                if self._call_writes % 64 == 0:
+                    self._db.execute(
+                        "DELETE FROM model_calls WHERE ts < ?", (time.time() - 30 * 86400,)
+                    )
+                    count = self._db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
+                    if count > 20000:
+                        self._db.execute(
+                            "DELETE FROM model_calls WHERE id IN ("
+                            " SELECT id FROM model_calls ORDER BY id ASC LIMIT ?)",
+                            (count - 20000,),
+                        )
+                self._db.commit()
+            return True
+        except sqlite3.Error as exc:
+            log.debug("model_calls 记录失败：%s", exc)
+            return False
+
+    def model_call_stats(self, hours: int = 24) -> dict:
+        """按任务聚合最近 N 小时的模型调用：次数、成功率、降级率、失败数、平均耗时。"""
+        hours = max(1, min(24 * 30, int(hours or 24)))
+        since = time.time() - hours * 3600
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT task,COUNT(*),SUM(ok),SUM(fallback),AVG(ms),MAX(ts)"
+                    " FROM model_calls WHERE ts>=? GROUP BY task ORDER BY COUNT(*) DESC",
+                    (since,),
+                ).fetchall()
+        except sqlite3.Error:
+            return {"hours": hours, "since": since, "tasks": [], "total": 0}
+        tasks = []
+        total = 0
+        for task, count, ok_count, fallback_count, avg_ms, last_ts in rows:
+            count = int(count or 0)
+            ok_count = int(ok_count or 0)
+            total += count
+            tasks.append(
+                {
+                    "task": task or "chat",
+                    "count": count,
+                    "ok": ok_count,
+                    "failed": count - ok_count,
+                    "fallback": int(fallback_count or 0),
+                    "ok_rate": round(ok_count / count, 3) if count else 0.0,
+                    "avg_ms": int(avg_ms or 0),
+                    "last_ts": float(last_ts or 0),
+                }
+            )
+        return {"hours": hours, "since": since, "tasks": tasks, "total": total}
+
+    def record_maintenance(
+        self, kind: str, ok: bool = True, duration_ms: int = 0, detail: dict | None = None,
+    ) -> bool:
+        try:
+            with self._lock:
+                self._db.execute(
+                    "INSERT INTO maintenance_runs(ts,kind,ok,duration_ms,detail) VALUES(?,?,?,?,?)",
+                    (
+                        time.time(), str(kind or "hourly")[:32], 1 if ok else 0,
+                        max(0, int(duration_ms or 0)) % 1000000000,
+                        json.dumps(detail or {}, ensure_ascii=False)[:2000],
+                    ),
+                )
+                self._maint_writes += 1
+                if self._maint_writes % 16 == 0:
+                    self._db.execute(
+                        "DELETE FROM maintenance_runs WHERE ts < ?", (time.time() - 30 * 86400,)
+                    )
+                    count = self._db.execute("SELECT COUNT(*) FROM maintenance_runs").fetchone()[0]
+                    if count > 1000:
+                        self._db.execute(
+                            "DELETE FROM maintenance_runs WHERE id IN ("
+                            " SELECT id FROM maintenance_runs ORDER BY id ASC LIMIT ?)",
+                            (count - 1000,),
+                        )
+                self._db.commit()
+            return True
+        except sqlite3.Error as exc:
+            log.debug("maintenance_runs 记录失败：%s", exc)
+            return False
+
+    def maintenance_status(self, limit: int = 20) -> list[dict]:
+        """每类后台任务返回最近一次运行状态（按最近运行时间倒序）。"""
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT ts,kind,ok,duration_ms,detail FROM maintenance_runs"
+                    " ORDER BY id DESC LIMIT 300"
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        seen = set()
+        out = []
+        for ts, kind, ok, duration_ms, detail in rows:
+            kind = kind or "hourly"
+            if kind in seen:
+                continue
+            seen.add(kind)
+            try:
+                parsed = json.loads(detail or "{}")
+            except ValueError:
+                parsed = {}
+            out.append(
+                {
+                    "ts": float(ts or 0), "kind": kind, "ok": bool(ok),
+                    "duration_ms": int(duration_ms or 0),
+                    "detail": parsed if isinstance(parsed, dict) else {},
+                }
+            )
+            if len(out) >= max(1, min(30, int(limit))):
+                break
+        return out
 
     @staticmethod
     def _eval_row(r) -> dict:

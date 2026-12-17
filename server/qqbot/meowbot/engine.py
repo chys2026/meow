@@ -127,6 +127,7 @@ class Engine:
                     preview = self.memory.injection_preview(
                         group_openid, member_openid, question, is_admin=is_admin,
                         current_version=getattr(self.config, "version", ""),
+                        track=meta is not None,
                     )
                     if meta is not None:
                         meta["memory_injection"] = {
