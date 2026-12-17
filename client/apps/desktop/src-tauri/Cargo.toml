@@ -1,6 +1,6 @@
 [package]
 name = "meow-player"
-version = "1.5.13"
+version = "1.5.14"
 description = "影视仓 Web/PC 客户端"
 authors = ["meow"]
 license-file = "../../../../LICENSE"

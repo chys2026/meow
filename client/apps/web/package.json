@@ -1,7 +1,7 @@
 {
   "name": "@meow/web",
   "private": true,
-  "version": "1.5.13",
+  "version": "1.5.14",
   "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
