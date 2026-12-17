@@ -82,6 +82,55 @@ def _plain_emoji(text: str) -> str:
         text = text.replace(emoji, repl)
     return text
 
+
+def _is_emoji_modifier(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp in (0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0xFE0E, 0xFE0F, 0x20E3)
+        or 0x1F3FB <= cp <= 0x1F3FF
+        or 0xE0020 <= cp <= 0xE007F
+    )
+
+
+def _font_safe_text(text: str, font: ImageFont.FreeTypeFont) -> str:
+    """按实际字体字形剔除缺字（彩色 emoji/特殊符号），避免渲染成方框。
+
+    不依赖固定 emoji 列表：Pillow 对字体里不存在的字符会返回与 U+10FFFF
+    相同的 .notdef 字模，逐个字符比对即可判断；中文、英文和字体支持的符号原样保留。
+    """
+    if not text or text.isascii():
+        return text
+    try:
+        missing = bytes(font.getmask("\U0010FFFF"))
+    except Exception:
+        return text
+    if not missing:
+        return text
+    out: list[str] = []
+    dropped = False
+    for ch in text:
+        if ch in "\n\r\t":
+            out.append(ch)
+            dropped = False
+            continue
+        if ch in " \u00a0":
+            if not (dropped and out and out[-1] == " "):
+                out.append(ch)
+            continue
+        if _is_emoji_modifier(ch):
+            dropped = True
+            continue
+        try:
+            mask = bytes(font.getmask(ch))
+        except Exception:
+            mask = b""
+        if not mask or mask == missing:
+            dropped = True
+            continue
+        out.append(ch)
+        dropped = False
+    return "".join(out)
+
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "C:/Windows/Fonts/msyhl.ttc",
@@ -580,13 +629,14 @@ def render_png(
     mono_path = _pick(MONO_CANDIDATES, mono_path)
 
     body = _plain_emoji(text or "").strip()
+    reg = _f(reg_path, BODY)
+    body = _font_safe_text(body, reg)
     title = ""
     if body.startswith("# "):
         first, _, rest = body.partition("\n")
         title = first[2:].strip()
         body = rest.strip()
 
-    reg = _f(reg_path, BODY)
     mono = _f(mono_path, BODY)
     heading_font = _f(reg_path, 33)
     chip_font, chip_cjk = _f(mono_path, 26), _f(reg_path, 27)

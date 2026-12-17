@@ -116,6 +116,19 @@ class RenderTest(unittest.TestCase):
         png = self._render("参考地址：\nhttps://xn--z7x900a.net/多仓\n```\n脚本路径：D:/猫窝/源\n```")
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_unsupported_emoji_removed_before_draw(self):
+        # 模型输出常见彩色 emoji（如 🥵/☀️）字体缺字会画成方框；按字体字形剔除。
+        font = render._f(FONT, 31)
+        raw = "确实热，这两天出门感觉人都要化了对吧 ☀️ 开个空调、备点冰饮续命 🥵\n\n另一段中文正常。"
+        safe = render._font_safe_text(render._plain_emoji(raw), font)
+        self.assertNotIn("☀", safe)
+        self.assertNotIn("🥵", safe)
+        self.assertIn("开个空调", safe)
+        self.assertIn("另一段中文正常", safe)
+        self.assertNotIn("  ", safe)
+        png = self._render(raw + "\n参考：\nhttps://a.test/x")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
     def test_missing_font_raises(self):
         from unittest import mock
 
