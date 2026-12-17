@@ -437,26 +437,87 @@ class Engine:
         return self._citations_pairs(pairs)
 
     @staticmethod
-    def _compact_history(history: list[dict] | None, keep: int = 12) -> list[dict]:
-        """长会话只保留最近若干条；更早的压成一段摘要，避免上下文无限膨胀。"""
+    def _compact_history(
+        history: list[dict] | None,
+        keep: int = 40,
+        summary_msgs: int = 40,
+        summary_chars: int = 240,
+    ) -> list[dict]:
+        """长会话保留最近若干条，更早的压成结构化摘要（1M 上下文下的合理预算）。"""
         msgs = list(history or ())
+        keep = max(2, int(keep or 40))
         if len(msgs) <= keep:
             return msgs
         older = msgs[:-keep]
         lines = []
-        for m in older[-12:]:
-            role = "用户" if m.get("role") == "user" else "客服"
-            text = " ".join(str(m.get("content") or "").split())
-            if text:
-                lines.append(f"{role}：{text[:120]}")
+        if summary_msgs > 0:
+            for m in older[-max(1, int(summary_msgs)):]:
+                role = "用户" if m.get("role") == "user" else "客服"
+                raw = m.get("content")
+                if isinstance(raw, list):
+                    raw = " ".join(
+                        str(x.get("text") or "") for x in raw if isinstance(x, dict)
+                    )
+                text = " ".join(str(raw or "").split())
+                if text:
+                    lines.append(f"{role}：{text[:max(80, int(summary_chars))]}")
         recent = msgs[-keep:]
         if not lines:
             return recent
-        summary = "较早对话摘要（供理解指代，不是新问题）：\n" + "\n".join(lines)
+        summary = (
+            "较早对话摘要（保留平台/版本/报错/结论，供理解指代，不是新问题）：\n"
+            + "\n".join(lines)
+        )
         return [
             {"role": "user", "content": summary},
             {"role": "assistant", "content": "了解，我会结合较早对话继续解答。"},
         ] + recent
+
+    @staticmethod
+    def _content_chars(content) -> int:
+        if isinstance(content, list):
+            total = 0
+            for item in content:
+                if isinstance(item, dict):
+                    if item.get("type") == "text":
+                        total += len(str(item.get("text") or ""))
+                    else:
+                        total += 80  # 图片/多模态占位估算
+            return total
+        return len(str(content or ""))
+
+    @classmethod
+    def _fit_messages(cls, messages: list[dict], budget_chars: int) -> list[dict]:
+        """按字符预算裁剪历史/工具结果，保留系统提示和最近上下文，避免请求无限膨胀。"""
+        budget = max(8000, int(budget_chars or 120000))
+        if not messages:
+            return messages
+        total = sum(cls._content_chars(m.get("content")) for m in messages)
+        if total <= budget:
+            return messages
+        system = messages[0]
+        rest = list(messages[1:])
+        # 系统提示本身若超预算，保留前 70%，其余预算留给最近对话。
+        sys_text = system.get("content")
+        if isinstance(sys_text, str) and len(sys_text) > int(budget * 0.7):
+            clipped = dict(system)
+            clipped["content"] = sys_text[: int(budget * 0.7)].rstrip() + "\n…（系统资料已按上下文预算截断）"
+            system = clipped
+        sys_len = cls._content_chars(system.get("content"))
+        room = max(2000, budget - sys_len)
+        kept: list[dict] = []
+        used = 0
+        for message in reversed(rest):
+            size = cls._content_chars(message.get("content"))
+            if kept and used + size > room:
+                break
+            kept.append(message)
+            used += size
+        kept.reverse()
+        # 不能以 tool 消息开头（缺少对应 assistant tool_calls）。
+        while len(kept) > 1 and kept[0].get("role") == "tool":
+            kept.pop(0)
+        return [system] + kept
 
     def _fallback(self, contexts, question: str = "", intent=None, threshold: float = 8.0) -> str:
         """模型不可用时的兜底：只给相关文档，不乱贴检索到的原文。
@@ -678,10 +739,30 @@ class Engine:
                     "按钮、报错文字和状态来判断，不要要求用户把图里的文字复述一遍；"
                     "只有确实看不清时才追问，并把看到的报错作为检索依据。"
                 )
-        agent_history = self._compact_history(history)
+        history_keep = max(4, int(self._sv(
+            "context_history_keep", group_openid,
+            getattr(self.config, "history_keep", 40),
+        ) or 40))
+        summary_msgs = max(0, int(self._sv(
+            "context_summary_msgs", group_openid,
+            getattr(self.config, "history_summary_msgs", 40),
+        ) or 0))
+        summary_chars = max(80, int(self._sv(
+            "context_summary_chars", group_openid,
+            getattr(self.config, "history_summary_chars", 240),
+        ) or 240))
+        budget_chars = max(20000, int(self._sv(
+            "context_budget_chars", group_openid,
+            getattr(self.config, "context_budget_chars", 120000),
+        ) or 120000))
+        agent_history = self._compact_history(
+            history, keep=history_keep, summary_msgs=summary_msgs,
+            summary_chars=summary_chars,
+        )
         messages = [{"role": "system", "content": system}]
         messages.extend(agent_history)
         messages.append({"role": "user", "content": llm._user_content(question, images)})
+        messages = self._fit_messages(messages, budget_chars)
 
         sources: list[tuple[str, str]] = [self._chunk_pair(c) for c in contexts]
         allowed = self._allowed_sources(contexts, sources)
@@ -693,16 +774,38 @@ class Engine:
         any_response = False
         started = time.monotonic()
         step = 0
-        max_steps = max(1, int(getattr(self.config, "agent_max_steps", 7) or 7))
+        max_steps = max(1, int(self._sv(
+            "agent_max_steps", group_openid,
+            getattr(self.config, "agent_max_steps", 12),
+        ) or 12))
         if wants_script_reply(session_q):
             # 脚本请求走轻量流程：已有平台档案/文档时一轮查资料、下一轮直接出脚本。
             max_steps = min(max_steps, 2)
-        max_calls = max(4, min(12, max_steps * 2))
+        max_calls = max(4, min(
+            int(self._sv(
+                "agent_max_calls", group_openid,
+                getattr(self.config, "agent_max_calls", 24),
+            ) or 24),
+            max_steps * 2,
+        ))
+        timeout_sec = float(self._sv(
+            "agent_timeout_sec", group_openid,
+            getattr(self.config, "agent_timeout_sec", 120),
+        ) or 120)
+        deadline = started + max(15.0, timeout_sec)
+        call_counts: dict[tuple[str, str], int] = {}
         require_first_tool = (
             (not contexts) and (not images) and (not force_code) and (not hint)
         )
 
         for step in range(max_steps):
+            if step > 0 and time.monotonic() > deadline:
+                log.info(
+                    "agent 达到单轮超时 %.0fs，提前收束 group=%s steps=%s",
+                    timeout_sec, group_openid, step,
+                )
+                break
+            messages = self._fit_messages(messages, budget_chars)
             msg = self._agent_chat(
                 messages,
                 tools=tools,
@@ -728,6 +831,31 @@ class Engine:
                 used_tools.append(name)
                 calls_total += 1
                 tool_started = time.monotonic()
+                call_key = (name, raw_args.strip())
+                call_counts[call_key] = call_counts.get(call_key, 0) + 1
+                if call_counts[call_key] > 2:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id") or f"call_{calls_total}",
+                            "content": (
+                                "系统提示：相同工具和参数本轮已调用过 2 次，结果不会变化。"
+                                "请不要重复调用，换一种办法或基于已有资料直接回答。"
+                            ),
+                        }
+                    )
+                    trace.append(
+                        {
+                            "step": step + 1,
+                            "name": name,
+                            "args": raw_args[:200],
+                            "ms": int((time.monotonic() - tool_started) * 1000),
+                            "ok": 0,
+                            "sources": [],
+                            "note": "duplicate_skipped",
+                        }
+                    )
+                    continue
 
                 if name == "ask_user":
                     if quick_answer.strip():
@@ -876,10 +1004,14 @@ class Engine:
                     ),
                 }
             )
-            msg = self._agent_chat(
-                messages, tools=None, tool_choice=None, task="image" if images else "chat"
-            )
-            reply = (msg or {}).get("content") or ""
+            if time.monotonic() <= deadline:
+                messages = self._fit_messages(messages, budget_chars)
+                msg = self._agent_chat(
+                    messages, tools=None, tool_choice=None, task="image" if images else "chat"
+                )
+                reply = (msg or {}).get("content") or ""
+            else:
+                log.info("agent 收束阶段已超时，直接走证据兜底 group=%s", group_openid)
 
         meta["llm_ms"] = int((time.monotonic() - started) * 1000)
         meta["hits"] = len(sources)
@@ -887,6 +1019,11 @@ class Engine:
         meta["tools"] = ",".join(used_tools)
         meta["tool_trace"] = trace
         meta["docs"] = len(allowed)
+        meta["context_budget_chars"] = budget_chars
+        meta["history_kept"] = len(agent_history)
+        meta["context_chars"] = sum(
+            self._content_chars(m.get("content")) for m in messages
+        )
         if not (reply or "").strip():
             self._mark_model_down()
             meta["reason"] = "model_unavailable" if not any_response else "empty_reply"
@@ -1046,7 +1183,13 @@ class Engine:
         if rewrite_on and len(question) <= 30:
             rewritten = self._rewrite_cache.get(question)
             if rewritten is None:
-                rewritten = llm.rewrite_query(self.config, question, history, settings=self.settings)
+                try:
+                    rewritten = llm.rewrite_query(
+                        self.config, question, history, settings=self.settings
+                    )
+                except Exception as exc:
+                    log.warning("查询改写异常，使用原问题：%s", type(exc).__name__)
+                    rewritten = ""
                 if rewritten:
                     if len(self._rewrite_cache) > 500:
                         self._rewrite_cache.pop(next(iter(self._rewrite_cache)))
@@ -1238,10 +1381,14 @@ class Engine:
         # 模型不可用/自动答路径：先把图里的报错/错误码提取成检索词，让检索也能命中。
         # 模型健康时直接把图片交给 Agent 自己看、自己决定查什么，不再多花一次模型调用。
         image_query = ""
-        if images and not agent_ready:
-            image_query = llm.extract_image_query(
-                self.config, question, images, settings=self.settings
-            )
+        if images and not agent_ready and (not self._model_configured() or self._model_healthy()):
+            try:
+                image_query = llm.extract_image_query(
+                    self.config, question, images, settings=self.settings
+                )
+            except Exception as exc:
+                log.warning("图片提词异常，继续按纯文字检索：%s", type(exc).__name__)
+                image_query = ""
             if image_query:
                 meta["image_query"] = image_query[:80]
                 if intent is None:
@@ -1254,7 +1401,7 @@ class Engine:
         )
         search_query = self._build_query(
             focus_question, history, key,
-            rewrite_enabled=rewrite and not image_query and not agent_ready,
+            rewrite_enabled=rewrite and not image_query and not agent_ready and self._model_healthy(),
         )
         if image_query:
             search_query = f"{search_query} {image_query}".strip()
@@ -1283,6 +1430,18 @@ class Engine:
         anchor_confident = bool(anchor_chunks) and top_score >= max(threshold * 0.25, 2.0)
         has_context = (bool(retrieved) and top_score >= threshold) or anchor_confident
         if not has_context and not images and not agent_ready:
+            if self._model_configured() and not self._model_healthy():
+                # 模型冷却中：即使没有达到检索阈值，也给出比“没找到”更有用的文档/FAQ 兜底。
+                meta["status"] = "fallback"
+                meta["reason"] = "model_down"
+                meta["total_ms"] = int((time.monotonic() - started) * 1000)
+                return Answer(
+                    self._fallback(
+                        contexts, question=question, intent=intent,
+                        threshold=float(threshold if threshold is not None else 8.0),
+                    ),
+                    meta,
+                )
             # 旧降级路径（未配置模型 / 不允许 agent）：如果挂了代码目录，
             # 先让 agent 查实现；这一步会调模型，所以先过配额，避免绕过每日上限。
             if (
@@ -1425,10 +1584,17 @@ class Engine:
                 )
             except TypeError:
                 # 兼容测试里只接受旧签名（无 extra_system）的假模型函数。
-                reply = llm.ask(
-                    self.config, question, contexts, history, images=images,
-                    settings=self.settings,
-                )
+                try:
+                    reply = llm.ask(
+                        self.config, question, contexts, history, images=images,
+                        settings=self.settings,
+                    )
+                except Exception as exc:
+                    log.warning("llm.ask 异常，按模型不可用降级：%s", type(exc).__name__)
+                    reply = None
+            except Exception as exc:
+                log.warning("llm.ask 异常，按模型不可用降级：%s", type(exc).__name__)
+                reply = None
         meta["llm_ms"] = int((time.monotonic() - llm_started) * 1000)
 
         if not reply:

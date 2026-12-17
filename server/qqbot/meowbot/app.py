@@ -715,10 +715,14 @@ class MeowClient(botpy.Client):
         """read_group_context 工具的数据源：由模型按需读取最近群消息/截图，不做关键词猜测。"""
         if getattr(self, "recent", None) is None:
             return {"text": "", "images": [], "image_notes": [], "total_images": 0}
+        window_cap = max(30, int(getattr(self.config, "group_context_window", 1440) or 1440))
+        message_cap = max(20, int(getattr(self.config, "group_context_limit", 120) or 120))
+        since_minutes = max(1, min(window_cap, int(since_minutes or 30)))
+        limit_messages = max(1, min(message_cap, int(limit_messages or 15)))
         now = time.time()
-        window = max(1, min(180, int(since_minutes or 30))) * 60
+        window = since_minutes * 60
         try:
-            timeline = self.recent.timeline(group_id, before_ts=now, limit=60)
+            timeline = self.recent.timeline(group_id, before_ts=now, limit=300)
         except Exception:
             timeline = []
         picked = [
@@ -730,7 +734,7 @@ class MeowClient(botpy.Client):
         kw = (keyword or "").strip().lower()
         if kw:
             picked = [m for m in picked if kw in (m.content or "").lower()]
-        picked = picked[-max(1, min(40, int(limit_messages or 15))):]
+        picked = picked[-limit_messages:]
         if not picked:
             scope = f"最近 {window // 60} 分钟"
             if kw:
@@ -778,7 +782,7 @@ class MeowClient(botpy.Client):
             elif not content:
                 content = "[附件]" if m.attachments else "（空消息）"
             lines.append(
-                f"- {time.strftime('%H:%M', time.localtime(m.ts))} {label(m.author)}：{content[:300]}"
+                f"- {time.strftime('%H:%M', time.localtime(m.ts))} {label(m.author)}：{content[:800]}"
             )
         note = (
             f"群里最近消息（最近 {window // 60} 分钟，按时间顺序，共 {len(picked)} 条）：\n"

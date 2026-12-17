@@ -155,6 +155,29 @@ class UnifiedAgentTest(unittest.TestCase):
         history = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
         self.assertEqual(Engine._compact_history(history, keep=6), history)
 
+    def test_compact_history_default_window_is_large_enough(self):
+        history = []
+        for i in range(60):
+            history.append({"role": "user", "content": f"问题{i}"})
+            history.append({"role": "assistant", "content": f"回答{i}"})
+        compact = Engine._compact_history(history)
+        # 默认保留最近 40 条，而不是旧的 12 条。
+        self.assertGreaterEqual(len(compact), 41)
+        self.assertEqual(compact[-1]["content"], "回答59")
+
+    def test_fit_messages_respects_budget_and_keeps_system(self):
+        messages = [{"role": "system", "content": "系统" * 200}]
+        for i in range(20):
+            messages.append({"role": "user", "content": f"用户{i}" + "x" * 1000})
+        fitted = Engine._fit_messages(messages, 12000)
+        self.assertEqual(fitted[0]["role"], "system")
+        self.assertEqual(fitted[-1]["content"], messages[-1]["content"])
+        self.assertLess(len(fitted), len(messages))
+        self.assertLessEqual(
+            sum(Engine._content_chars(m.get("content")) for m in fitted), 12000
+        )
+
+    
 
 class ModelFirstTest(unittest.TestCase):
     """模型优先：固定手册/会话档案只是给模型参考，模型失败才降级。"""

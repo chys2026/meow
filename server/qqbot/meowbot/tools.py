@@ -25,12 +25,12 @@ from .text import expand_query, tokenize
 
 log = logging.getLogger("meowbot.tools")
 
-MAX_TOOL_CHARS = 5000
-MAX_CODE_SEARCH_CHARS = 6500
-MAX_CODE_READ_CHARS = 11000
+MAX_TOOL_CHARS = 8000
+MAX_CODE_SEARCH_CHARS = 12000
+MAX_CODE_READ_CHARS = 20000
 MAX_DOC_BYTES = 12 * 1024
 MAX_DOC_READ_BYTES = 200 * 1024
-MAX_CODE_LINES = 320
+MAX_CODE_LINES = 480
 MAX_CODE_FILE_BYTES = 3 * 1024 * 1024
 SYMBOL_CACHE_TTL = 3600.0
 MAX_OUTLINE_DOCS = 80
@@ -210,12 +210,12 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "read_group_context",
-                        "description": "查看当前群最近的消息记录和群内缓存的截图（含时间、发言者和图片对应关系）。当用户说“上面/刚才/前面/这个报错/看下截图”等依赖群聊上下文，或需要确认最近谁发过什么图时调用；由你判断是否需要以及是否带图，不要凭关键词猜测。默认最近 30 分钟、最多 15 条消息、最多 8 张截图（上限 12，自动压缩）。",
+                        "description": "查看当前群最近的消息记录和群内缓存的截图（含时间、发言者和图片对应关系）。当用户说“上面/刚才/前面/这个报错/看下截图”等依赖群聊上下文，或需要确认最近谁发过什么图时调用；由你判断是否需要以及是否带图，不要凭关键词猜测。默认最近 30 分钟、最多 15 条消息、最多 8 张截图（上限 12，自动压缩）；可按需放宽到 24 小时/150 条。",
                         "parameters": {
                             "type": "object",
                             "properties": {
-                                "since_minutes": {"type": "integer", "description": "往回看多少分钟，默认 30，范围 1-180"},
-                                "limit_messages": {"type": "integer", "description": "最多返回多少条消息，默认 15，上限 40"},
+                                "since_minutes": {"type": "integer", "description": "往回看多少分钟，默认 30，范围 1-1440"},
+                                "limit_messages": {"type": "integer", "description": "最多返回多少条消息，默认 15，上限 150"},
                                 "keyword": {"type": "string", "description": "可选：只筛包含该关键词的消息"},
                                 "include_images": {"type": "boolean", "description": "是否附带群截图，默认 true"},
                                 "max_images": {"type": "integer", "description": "最多附带多少张截图，默认 8，上限 12"},
@@ -526,11 +526,11 @@ class Toolbox:
         if provider is None:
             return ToolResult("当前群未启用群上下文读取；请让用户把需要看的内容或截图直接发出来。")
         try:
-            since = max(1, min(180, int(args.get("since_minutes") or 30)))
+            since = max(1, min(1440, int(args.get("since_minutes") or 30)))
         except (TypeError, ValueError):
             since = 30
         try:
-            limit = max(1, min(40, int(args.get("limit_messages") or 15)))
+            limit = max(1, min(150, int(args.get("limit_messages") or 15)))
         except (TypeError, ValueError):
             limit = 15
         try:
@@ -563,7 +563,7 @@ class Toolbox:
             text += "\n\n已附带图片（按下面顺序，供你查看）：\n" + "\n".join(
                 f"{i + 1}. {note}" for i, note in enumerate(image_notes[: len(images)])
             )
-        return ToolResult(_clip(text, 8000), images=images, image_notes=image_notes)
+        return ToolResult(_clip(text, 12000), images=images, image_notes=image_notes)
 
     def _parse_diagnostics(self, text: str, platform: str = "") -> ToolResult:
         raw = (text or "").strip()

@@ -816,6 +816,10 @@ async function sysInfo(){
     const d = await r.json();
     const index = d.index || {};
     const cr = d.code_release || {};
+    const model = d.model || {};
+    const chain = (model.chain || []).map(x => `${x.provider || '-'} / ${x.model || '-'}`).join(' → ');
+    const routes = Object.entries(model.routes || {}).map(([k, v]) => `${k}:${v}`).join('，');
+    const ctx = d.context || {};
     const crBox = document.getElementById('code-release-box');
     if (crBox) {
       const ts = v => v ? new Date(v * 1000).toLocaleString() : '-';
@@ -829,6 +833,10 @@ async function sysInfo(){
       </div>`;
     }
     box.innerHTML = `<div class="kv stack">
+      <div><span>模型链路</span><b>${model.configured ? esc(chain || '-') : '未配置（文档/FAQ 兜底）'}${model.configured ? (model.healthy ? ' · 正常' : ` · 冷却 ${model.cooldown_sec || 0}s`) : ''}</b></div>
+      <div><span>场景路由</span><b class="mono-wrap">${esc(routes || '未设置（按链路顺序）')}</b></div>
+      <div><span>上下文</span><b>保留 ${ctx.history_keep || '-'} 条 / 摘要 ${ctx.summary_msgs || 0} 条 / 预算 ${ctx.budget_chars || '-'} 字</b></div>
+      <div><span>Agent</span><b>最多 ${ctx.agent_max_steps || '-'} 步 / ${ctx.agent_max_calls || '-'} 次工具 / 群上下文 ${ctx.group_limit || '-'} 条</b></div>
       <div><span>文档目录</span><b class="mono-wrap">${esc(d.docs_root || '-')}</b></div>
       <div><span>FAQ 目录</span><b class="mono-wrap">${esc(d.faq_root || '-')}（${d.faq_count || 0} 条）</b></div>
       <div><span>索引</span><b>${d.docs} 篇 / ${d.chunks} 块${index.embedded ? '，向量 ' + index.embedded : ''}</b></div>
@@ -1367,9 +1375,10 @@ function botPicker(value, disabled, withMembers){
 }
 
 function control(spec, value, disabled, scope){
-  const wide = ['auto_groups','notify_groups','brief_groups','alert_groups','welcome_text','llm_config'].includes(spec.key);
+  const wide = ['auto_groups','notify_groups','brief_groups','alert_groups','welcome_text','llm_config','model_routes'].includes(spec.key);
   let inner;
   if (spec.key === 'llm_config') inner = llmEditor(value, disabled);
+  else if (spec.key === 'model_routes') inner = routesEditor(value, disabled);
   else if (spec.key === 'auto_groups' || spec.key === 'notify_groups' || spec.key === 'brief_groups' || spec.key === 'alert_groups') inner = groupPicker(value, disabled);
   else if (spec.key === 'welcome_bot') inner = botPicker(value, disabled, scope === 'group');
   else if (spec.key === 'auto_quiet' || spec.key === 'notify_quiet') inner = quietPicker(value, disabled);
@@ -1456,6 +1465,10 @@ function renderForm(container, scope){
 /* ---------- 读值 ---------- */
 
 function readControl(field, spec){
+  if (field.querySelector('[data-routes]')) {
+    routesSync();
+    return Object.keys(ROUTES).length ? JSON.stringify(ROUTES) : '';
+  }
   if (field.querySelector('[data-llm]')) {
     llmSync();
     const hasModel = (LLM.providers || []).some(p => (p.models || []).some(m => m.name));
@@ -1793,6 +1806,41 @@ document.addEventListener('DOMContentLoaded', () => {
 if (document.readyState !== 'loading' && $('#global-form')) loadAll().catch(e => { $('#global-form').textContent = '加载失败：' + e.message; });
 
 /* 行内事件只能拿到全局函数，这里显式导出 */
+/* ---------- 模型场景路由（结构化编辑） ---------- */
+let ROUTES = {chat:'', image:'', judge:'', rewrite:'', gate:''};
+function routesNormalize(raw){
+  const out = {chat:'', image:'', judge:'', rewrite:'', gate:''};
+  let data = {};
+  if (raw) { try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch(e) { data = {}; } }
+  if (data && typeof data === 'object') {
+    Object.keys(data).forEach(k => { if (String(data[k] || '').trim()) out[k] = String(data[k]).trim(); });
+  }
+  return out;
+}
+function routesEditor(value, disabled){
+  ROUTES = routesNormalize(value);
+  const names = [];
+  (LLM.providers || []).forEach(p => (p.models || []).forEach(m => { if (m.name && !names.includes(m.name)) names.push(m.name); }));
+  const labels = {chat:'日常问答', image:'看图问答', gate:'自动答门卫', judge:'语义复核', rewrite:'查询改写'};
+  const opts = names.map(n => `<option value="${esc(n)}"></option>`).join('');
+  return `<div class="fbody col" data-routes>
+    <datalist id="llm-route-models">${opts}</datalist>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px">
+      ${Object.keys(labels).map(k => `<label class="muted" style="font-size:12px">${labels[k]}
+        <input class="txt" list="llm-route-models" data-route="${k}" value="${esc(ROUTES[k] || '')}" placeholder="留空=按链路顺序" ${disabled?'disabled':''} style="width:100%;margin-top:3px">
+      </label>`).join('')}
+    </div>
+    <span class="muted" style="font-size:11px">只调整该场景的首选模型；不可用时仍按上面的模型降级链路继续。</span>
+  </div>`;
+}
+function routesSync(){
+  document.querySelectorAll('[data-route]').forEach(el => {
+    const key = el.dataset.route;
+    ROUTES[key] = String(el.value || '').trim();
+  });
+  Object.keys(ROUTES).forEach(k => { if (!ROUTES[k]) delete ROUTES[k]; });
+}
+
 /* ---------- LLM 多提供商编辑 ---------- */
 let LLM = {strategy:'provider_first', providers:[]};
 
@@ -2114,14 +2162,20 @@ def _shell(status, snap: dict, tab: str, body: str) -> str:
         f' aria-label="{"启动网关" if paused else "停止网关"}"><span></span></button>'
     )
     model = snap.get("model") or {}
+    chain_n = len(model.get("chain") or []) if isinstance(model.get("chain"), list) else 0
+    chain_tip = " → ".join(
+        f"{x.get('provider') or '-'}/{x.get('model') or '-'}"
+        for x in (model.get("chain") or [])[:6]
+        if isinstance(x, dict)
+    )
     if not model:
         model_pill = '<span class="pill off">模型状态未知</span>'
     elif not model.get("configured"):
         model_pill = '<span class="pill warn">模型未配置 · 文档兜底</span>'
     elif model.get("healthy"):
-        model_pill = '<span class="pill ok">模型正常</span>'
+        model_pill = f'<span class="pill ok" title="{html.escape(chain_tip)}">模型正常{f" · 链路 {chain_n} 级" if chain_n else ""}</span>'
     else:
-        model_pill = f'<span class="pill warn">模型冷却 {int(model.get("cooldown_sec") or 0)}s · 文档兜底</span>'
+        model_pill = f'<span class="pill warn" title="{html.escape(chain_tip)}">模型冷却 {int(model.get("cooldown_sec") or 0)}s · 文档兜底</span>'
     ostats = snap.get("outbox") or {}
     opending = int(ostats.get("pending") or 0)
     odead = int(ostats.get("dead") or 0)

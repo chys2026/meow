@@ -576,6 +576,7 @@ class AutoAnswerer:
         self.sender = None
         # 由 MeowClient 注入：读取最近群消息上下文，供语义门卫判断陈述式报障
         self.context_provider = None
+        self._gate_times: dict[str, list[float]] = {}
         self._pending: dict[str, Candidate] = {}
         self._lock = threading.RLock()
 
@@ -795,6 +796,25 @@ class AutoAnswerer:
 
     def _gate_question(self, candidate: Candidate) -> dict:
         """优先让模型结合上下文判断意图；模型不可用才回退规则。"""
+        # 模型门卫限流：防止群友刷消息消耗模型额度。
+        try:
+            gate_limit = int(self.settings.value("auto_gate_per_minute", candidate.group) or 0)
+        except (TypeError, ValueError):
+            gate_limit = 6
+        if gate_limit > 0:
+            now = time.time()
+            with self._lock:
+                stamps = [t for t in self._gate_times.get(candidate.group, []) if now - t < 60]
+                if len(stamps) >= gate_limit:
+                    self._gate_times[candidate.group] = stamps
+                    return {
+                        "answer": False,
+                        "reason": "gate_rate_limited",
+                        "note": f"每群每分钟最多 {gate_limit} 次语义门卫",
+                        "model": "",
+                    }
+                stamps.append(now)
+                self._gate_times[candidate.group] = stamps
         context = ""
         provider = getattr(self, "context_provider", None)
         if callable(provider):
@@ -811,16 +831,18 @@ class AutoAnswerer:
             except Exception:
                 context = ""
         result = None
-        try:
-            result = llm.classify_auto_question(
-                self.config,
-                candidate.content,
-                context=context,
-                has_image=bool(candidate.attachments),
-                settings=self.settings,
-            )
-        except Exception as exc:
-            log.warning("自动答语义门卫失败，回退规则：%s", type(exc).__name__)
+        model_healthy = getattr(self.engine, "_model_healthy", None)
+        if not (callable(model_healthy) and not model_healthy()):
+            try:
+                result = llm.classify_auto_question(
+                    self.config,
+                    candidate.content,
+                    context=context,
+                    has_image=bool(candidate.attachments),
+                    settings=self.settings,
+                )
+            except Exception as exc:
+                log.warning("自动答语义门卫失败，回退规则：%s", type(exc).__name__)
         if isinstance(result, dict) and "answer" in result:
             note = result.get("reason") or ""
             model = result.get("model") or ""

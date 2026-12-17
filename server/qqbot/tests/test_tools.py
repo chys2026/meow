@@ -139,11 +139,11 @@ class ToolboxTest(unittest.TestCase):
     def test_read_code_header_clamps_to_new_limit(self):
         code = Path(self.tmp.name) / "code"
         (code / "big.py").write_text(
-            "".join(f"line {i}\n" for i in range(1, 401)), encoding="utf-8"
+            "".join(f"line {i}\n" for i in range(1, 601)), encoding="utf-8"
         )
         result = self.tools.run("read_code", '{"path":"big.py","start":1,"lines":999}', "admin")
-        self.assertIn("第 1-320 行 / 共 400 行", result.content)
-        self.assertIn("后面还有 80 行", result.content)
+        self.assertIn("第 1-480 行 / 共 600 行", result.content)
+        self.assertIn("后面还有 120 行", result.content)
 
 
 class AgentTest(unittest.TestCase):

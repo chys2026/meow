@@ -183,6 +183,16 @@ class Config:
     web_fetch_domains: tuple[str, ...] = ()
     code_release_dir: Path = Path("/code/meow-release")
     code_release_repo: str = "upchr/meow"
+    # --- 上下文预算 / Agent 循环（1M 模型可用大窗口，但不无脑灌满） ---
+    agent_max_calls: int = 24
+    agent_timeout_sec: int = 120
+    history_keep: int = 40
+    history_summary_msgs: int = 40
+    history_summary_chars: int = 240
+    context_budget_chars: int = 120000
+    group_context_limit: int = 120
+    group_context_window: int = 1440
+    auto_gate_per_minute: int = 6
 
     def group_allowed(self, group_openid: str) -> bool:
         return not self.group_allowlist or group_openid in self.group_allowlist
@@ -269,7 +279,7 @@ class Config:
             llm_timeout=_env_int("MEOW_LLM_TIMEOUT", 60),
             llm_max_tokens=_env_int("MEOW_LLM_MAX_TOKENS", 8000),
             agent_enabled=_env_bool("QQBOT_AGENT_ENABLED", True),
-            agent_max_steps=_env_int("QQBOT_AGENT_MAX_STEPS", 7),
+            agent_max_steps=max(2, _env_int("QQBOT_AGENT_MAX_STEPS", 12)),
             admin_openids=admin_openids,
             code_roots=code_roots,
             code_search_public=_env_bool("QQBOT_CODE_SEARCH_PUBLIC", True),
@@ -287,7 +297,7 @@ class Config:
             embed_timeout=_env_int("QQBOT_EMBED_TIMEOUT", 30),
             embed_weight=_env_float("QQBOT_EMBED_WEIGHT", 0.7),
             embed_top=_env_int("QQBOT_EMBED_TOP", 20),
-            max_images=_env_int("QQBOT_MAX_IMAGES", 6),
+            max_images=max(1, _env_int("QQBOT_MAX_IMAGES", 8)),
             attach_chars=_env_int("QQBOT_ATTACH_CHARS", 6000),
             image_reply=_env("QQBOT_IMAGE_REPLY", "always").lower(),
             image_min_chars=_env_int("QQBOT_IMAGE_MIN_CHARS", 350),
@@ -315,7 +325,7 @@ class Config:
             daily_group_limit=_env_int("QQBOT_DAILY_GROUP", 300),
             daily_user_limit=_env_int("QQBOT_DAILY_USER", 30),
             max_turns=_env_int("QQBOT_MAX_TURNS", 50),
-            session_ttl=_env_int("QQBOT_SESSION_TTL", 14400),
+            session_ttl=max(600, _env_int("QQBOT_SESSION_TTL", 86400)),
             max_chars=_env_int("QQBOT_MAX_CHARS", 1200),
             segment_len=_env_int("QQBOT_SEGMENT_LEN", 700),
             max_segments=_env_int("QQBOT_MAX_SEGMENTS", 3),
@@ -381,4 +391,13 @@ class Config:
             ),
             code_release_dir=Path(_env("QQBOT_CODE_RELEASE_DIR") or "/code/meow-release"),
             code_release_repo=_env("QQBOT_CODE_RELEASE_REPO", "upchr/meow"),
+            agent_max_calls=max(4, _env_int("QQBOT_AGENT_MAX_CALLS", 24)),
+            agent_timeout_sec=max(15, _env_int("QQBOT_AGENT_TIMEOUT", 120)),
+            history_keep=max(4, _env_int("QQBOT_HISTORY_KEEP", 40)),
+            history_summary_msgs=max(0, _env_int("QQBOT_HISTORY_SUMMARY_MSGS", 40)),
+            history_summary_chars=max(80, _env_int("QQBOT_HISTORY_SUMMARY_CHARS", 240)),
+            context_budget_chars=max(20000, _env_int("QQBOT_CONTEXT_BUDGET_CHARS", 120000)),
+            group_context_limit=max(20, _env_int("QQBOT_GROUP_CONTEXT_LIMIT", 120)),
+            group_context_window=max(30, _env_int("QQBOT_GROUP_CONTEXT_WINDOW", 1440)),
+            auto_gate_per_minute=max(0, _env_int("QQBOT_AUTO_GATE_PER_MINUTE", 6)),
         )

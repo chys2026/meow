@@ -49,6 +49,38 @@ from .console import (  # noqa: F401  (对外保留旧名字)
 log = logging.getLogger("meowbot.view")
 
 
+def _model_snapshot(config, settings, engine=None) -> dict:
+    out = {"configured": False, "healthy": False, "cooldown_sec": 0, "chain": [], "active": None,
+           "routes": _model_routes_safe(settings)}
+    try:
+        chain = [
+            {"provider": d.get("provider", ""), "model": d.get("model", "")}
+            for d in llm.deployments(config, settings)
+        ]
+        out["chain"] = chain[:8]
+        out["active"] = chain[0] if chain else None
+        out["configured"] = bool(chain)
+        if engine is not None:
+            out["healthy"] = bool(engine._model_healthy())
+            out["cooldown_sec"] = max(0, int(engine._model_down_until - time.monotonic()))
+    except Exception:
+        pass
+    return out
+
+
+def _model_routes_safe(settings) -> dict:
+    if settings is None:
+        return {}
+    try:
+        raw = str(settings.value("model_routes") or "").strip()
+        data = json.loads(raw) if raw else {}
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
 class Status:
     def __init__(self, config, docs: int, chunks: int):
         self.started = time.time()
@@ -202,10 +234,21 @@ class Status:
         if engine is not None:
             try:
                 cooldown = max(0, int((engine._model_down_until - time.monotonic())))
+                chain = []
+                try:
+                    chain = [
+                        {"provider": d.get("provider", ""), "model": d.get("model", "")}
+                        for d in llm.deployments(self.config, self.settings)
+                    ]
+                except Exception:
+                    chain = []
                 snap["model"] = {
                     "configured": bool(engine._model_configured()),
                     "healthy": bool(engine._model_healthy()),
                     "cooldown_sec": cooldown,
+                    "active": chain[0] if chain else None,
+                    "chain": chain[:8],
+                    "routes": _model_routes_safe(self.settings),
                 }
             except Exception:
                 pass
@@ -852,6 +895,21 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     if getattr(status, "faq", None)
                     else 0,
                     "sessions": (status.config.max_turns, status.config.session_ttl),
+                    "context": {
+                        "history_keep": status.settings.value("context_history_keep")
+                        if status.settings is not None else getattr(status.config, "history_keep", 40),
+                        "summary_msgs": status.settings.value("context_summary_msgs")
+                        if status.settings is not None else getattr(status.config, "history_summary_msgs", 40),
+                        "budget_chars": status.settings.value("context_budget_chars")
+                        if status.settings is not None else getattr(status.config, "context_budget_chars", 120000),
+                        "agent_max_steps": status.settings.value("agent_max_steps")
+                        if status.settings is not None else getattr(status.config, "agent_max_steps", 12),
+                        "agent_max_calls": status.settings.value("agent_max_calls")
+                        if status.settings is not None else getattr(status.config, "agent_max_calls", 24),
+                        "group_limit": status.settings.value("group_context_limit")
+                        if status.settings is not None else getattr(status.config, "group_context_limit", 120),
+                    },
+                    "model": _model_snapshot(status.config, status.settings, status.engine),
                     "state_dir": str(status.config.state_dir),
                     "code_release": coderelease.status(status.config),
                 }
