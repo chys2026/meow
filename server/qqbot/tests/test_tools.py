@@ -109,6 +109,33 @@ class ToolboxTest(unittest.TestCase):
         self.assertIn("调用/引用点", result.content)
         self.assertIn("return SourceService().fetch_config(url)", result.content)
 
+    def test_read_group_context_tool_passes_images(self):
+        self.tools.context_provider = lambda group, member, **kw: {
+            "text": "群里最近消息：\n- 09:59 群友1：肥猫读不了",
+            "images": ["data:image/jpeg;base64,AA=="],
+            "image_notes": ["09:58 群友1 的截图（消息 m_img）"],
+            "total_images": 1,
+        }
+        self.tools.begin_turn("g1", "u1", "m_cur")
+        result = self.tools.run("read_group_context", '{"max_images":8}', "u1", "g1")
+        self.assertIn("肥猫读不了", result.content)
+        self.assertIn("09:58 群友1", result.content)
+        self.assertEqual(result.images, ["data:image/jpeg;base64,AA=="])
+
+    def test_parse_diagnostics_classifies_source_import(self):
+        result = self.tools.run(
+            "parse_diagnostics",
+            '{"text":"depot entry is not a JSON config: Value <html> of type java.lang.String; [POST] /api/config/depot -> 400"}',
+            "u1",
+        )
+        self.assertIn("问题分类：源导入", result.content)
+        self.assertIn("html", result.content.lower())
+
+    def test_version_info_mentions_unreleased_fixes(self):
+        result = self.tools.run("get_version_info", '{"current":"1.5.13"}', "u1")
+        self.assertIn("尚未进入当前发布 tag", result.content)
+        self.assertIn("跨协议跳转", result.content)
+
     def test_read_code_header_clamps_to_new_limit(self):
         code = Path(self.tmp.name) / "code"
         (code / "big.py").write_text(

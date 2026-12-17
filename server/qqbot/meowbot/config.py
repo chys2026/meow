@@ -287,7 +287,7 @@ class Config:
             embed_timeout=_env_int("QQBOT_EMBED_TIMEOUT", 30),
             embed_weight=_env_float("QQBOT_EMBED_WEIGHT", 0.7),
             embed_top=_env_int("QQBOT_EMBED_TOP", 20),
-            max_images=_env_int("QQBOT_MAX_IMAGES", 3),
+            max_images=_env_int("QQBOT_MAX_IMAGES", 6),
             attach_chars=_env_int("QQBOT_ATTACH_CHARS", 6000),
             image_reply=_env("QQBOT_IMAGE_REPLY", "always").lower(),
             image_min_chars=_env_int("QQBOT_IMAGE_MIN_CHARS", 350),

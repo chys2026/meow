@@ -1148,28 +1148,43 @@ public final class Jars {
                 // 落到 JVM 路径
             }
         }
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) Outbound.open(new URL(url));
-            c.setConnectTimeout(8_000);
-            c.setReadTimeout(20_000);
-            c.setRequestProperty("User-Agent", "meow-spider-jar/1");
-            int code = c.getResponseCode();
-            if (code != 200) throw new Exception("HTTP " + code);
-            try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(part)) {
-                byte[] buf = new byte[65536];
-                int n;
-                long total = 0;
-                while ((n = in.read(buf)) != -1) {
-                    total += n;
-                    // 防呆：正常 spider jar 几十 KB~几 MB，超过 64MB 一定是下错东西了
-                    if (total > 64L * 1024 * 1024) throw new Exception("jar 超过 64MB，已放弃");
-                    out.write(buf, 0, n);
+        String cur = ConfigText.idnUrl(url);
+        boolean downloaded = false;
+        for (int hop = 0; hop <= 8; hop++) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) Outbound.open(new URL(cur));
+                c.setConnectTimeout(8_000);
+                c.setReadTimeout(20_000);
+                c.setRequestProperty("User-Agent", "meow-spider-jar/1");
+                int code = c.getResponseCode();
+                if (code == 300 || code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = c.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) throw new Exception("HTTP " + code);
+                    String next = ConfigText.idnUrl(new URL(new URL(cur), loc.trim()).toString());
+                    c.disconnect();
+                    cur = next;
+                    continue;
                 }
+                if (code != 200) throw new Exception("HTTP " + code);
+                try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(part)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    long total = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        // 防呆：正常 spider jar 几十 KB~几 MB，超过 64MB 一定是下错东西了
+                        if (total > 64L * 1024 * 1024) throw new Exception("jar 超过 64MB，已放弃");
+                        out.write(buf, 0, n);
+                    }
+                }
+                downloaded = true;
+                break;
+            } finally {
+                if (c != null) c.disconnect();
             }
-        } finally {
-            if (c != null) c.disconnect();
         }
+        if (!downloaded) throw new Exception("重定向次数过多");
         // 加速节点失败时常用 200 返回 HTML 错误页；不拦会被当 jar 缓存下来，
         // 之后 URLClassLoader 报 "zip END header not found"，排查方向全错。
         if (looksLikeHtml(part)) throw new Exception("返回的是 HTML（加速节点错误页）");

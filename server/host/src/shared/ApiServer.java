@@ -5279,7 +5279,7 @@ public class ApiServer {
         String raw = smart[0];
         String base = smart[1];
         if (raw == null || raw.trim().isEmpty()) return null;
-        JSONObject doc = parseJsonLoose(raw);
+        JSONObject doc = parseJsonLoose(raw, base);
         JSONArray urls = doc.optJSONArray("urls");
         if (urls != null && urls.length() > 0) {
             String[] first = repoOf(urls, 0, base);
@@ -5288,7 +5288,7 @@ public class ApiServer {
             String[] innerSmart = fetchConfigSmart(innerUrl, null);
             String inner = innerSmart[0];
             if (inner == null || inner.trim().isEmpty()) throw new Exception("仓地址拉取失败");
-            doc = parseJsonLoose(inner);
+            doc = parseJsonLoose(inner, innerSmart[1]);
             base = innerSmart[1];
         }
         return new JSONObject().put("doc", doc).put("url", base);
@@ -14339,7 +14339,7 @@ public class ApiServer {
     }
 
     /** 同协议 3xx 由 HttpURLConnection 自己跟；这里只兜手动跟跳转的上限。 */
-    private static final int MAX_REDIRECT_HOPS = 5;
+    private static final int MAX_REDIRECT_HOPS = 10;
 
     /**
      * 把 3xx 的 Location 解析成下一跳的绝对地址（相对路径 / 协议相对都接）。
@@ -14373,6 +14373,7 @@ public class ApiServer {
                 c.setReadTimeout(timeout);
                 c.setRequestProperty("User-Agent", ua);
                 c.setRequestProperty("Accept", "*/*");
+                c.setRequestProperty("Accept-Encoding", "gzip, deflate");
                 if (referer != null) c.setRequestProperty("Referer", referer);
                 int code;
                 try {
@@ -14397,6 +14398,7 @@ public class ApiServer {
                     fb.setReadTimeout(timeout);
                     fb.setRequestProperty("User-Agent", ua);
                     fb.setRequestProperty("Accept", "*/*");
+                    fb.setRequestProperty("Accept-Encoding", "gzip, deflate");
                     if (referer != null) fb.setRequestProperty("Referer", referer);
                     c = fb;
                     code = c.getResponseCode();
@@ -14413,7 +14415,7 @@ public class ApiServer {
                  * 整仓识别失败）。
                  * 新地址重新走 openStream：跳转后的 host 一样有 DoH / SNI / 代理。
                  */
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                if (code == 300 || code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = c.getHeaderField("Location");
                     c.disconnect();
                     String next = resolveRedirect(cur, loc);
@@ -14437,8 +14439,16 @@ public class ApiServer {
                 int n;
                 while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
                 in.close();
+                String enc = c.getContentEncoding();
                 c.disconnect();
-                return new FetchOut(new String(out.toByteArray(), StandardCharsets.UTF_8), false);
+                byte[] body = out.toByteArray();
+                try {
+                    body = decodeHttpBody(body, enc);
+                } catch (Exception decodeErr) {
+                    // 解压失败且没有编码声明时保留原文；声明了编码却解不开说明内容坏了
+                    if (enc != null && !enc.trim().isEmpty()) throw decodeErr;
+                }
+                return new FetchOut(new String(body, StandardCharsets.UTF_8), false);
             } catch (Exception e) {
                 System.out.println("[fetch] " + cur + " -> " + e.getClass().getSimpleName()
                         + ": " + e.getMessage());
@@ -14447,6 +14457,38 @@ public class ApiServer {
         }
         System.out.println("[fetch] too many redirects: " + url);
         return new FetchOut(null, false);
+    }
+
+    private static byte[] readHttpStream(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] b = new byte[8192];
+        int n;
+        while ((n = in.read(b)) != -1) bos.write(b, 0, n);
+        return bos.toByteArray();
+    }
+
+    /** 解码 HTTP Content-Encoding（gzip / deflate）；与 OkHttp/Fongmi 的透明解压对齐。 */
+    private static byte[] decodeHttpBody(byte[] data, String encoding) throws Exception {
+        if (data == null || data.length == 0 || encoding == null) return data;
+        String e = encoding.trim().toLowerCase(java.util.Locale.ROOT);
+        if (e.contains("gzip")) {
+            try (java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(
+                    new java.io.ByteArrayInputStream(data))) {
+                return readHttpStream(gz);
+            }
+        }
+        if (e.contains("deflate")) {
+            try (java.util.zip.InflaterInputStream z = new java.util.zip.InflaterInputStream(
+                    new java.io.ByteArrayInputStream(data))) {
+                return readHttpStream(z);
+            } catch (Exception zerr) {
+                try (java.util.zip.InflaterInputStream raw = new java.util.zip.InflaterInputStream(
+                        new java.io.ByteArrayInputStream(data), new java.util.zip.Inflater(true))) {
+                    return readHttpStream(raw);
+                }
+            }
+        }
+        return data;
     }
 
     // ------------------------------------------------------------ GitHub 加速（配置导入）
@@ -17035,26 +17077,68 @@ public class ApiServer {
      */
     private static String resolveUrl(String baseUrl, String uri) {
         if (uri == null || uri.isEmpty()) return baseUrl;
-        if (uri.startsWith("http://") || uri.startsWith("https://")) return uri;
+        String ref = uri.trim();
+        if (ref.startsWith("http://") || ref.startsWith("https://")) return ref;
         try {
-            // 手工切出 origin，避免 URI.create 因为清单 URL 带空格/中文而失败
             int sep = baseUrl.indexOf("://");
-            if (sep < 0) return baseUrl + uri;
-            int slash = baseUrl.indexOf('/', sep + 3);
-            String origin = slash < 0 ? baseUrl : baseUrl.substring(0, slash);
-            if (uri.startsWith("/")) return origin + uri;
-
-            // 相对路径：取 base 的目录部分（去掉 ?query 和最后一段）
-            String dir = baseUrl;
-            int q = dir.indexOf('?');
-            if (q >= 0) dir = dir.substring(0, q);
-            int lastSlash = dir.lastIndexOf('/');
-            if (lastSlash > sep + 2) dir = dir.substring(0, lastSlash + 1);
-            else dir = origin + "/";
-            return dir + uri;
+            if (sep < 0) return baseUrl + ref;
+            String scheme = baseUrl.substring(0, sep + 3);
+            int authStart = sep + 3;
+            int i = authStart;
+            while (i < baseUrl.length()) {
+                char ch = baseUrl.charAt(i);
+                if (ch == '/' || ch == '?' || ch == '#') break;
+                i++;
+            }
+            if (ref.startsWith("//")) return baseUrl.substring(0, sep + 1) + ref;
+            String authority = baseUrl.substring(authStart, i);
+            String baseRest = baseUrl.substring(i);
+            int cut = baseRest.length();
+            int q = baseRest.indexOf('?');
+            int f = baseRest.indexOf('#');
+            if (q >= 0) cut = Math.min(cut, q);
+            if (f >= 0) cut = Math.min(cut, f);
+            String basePath = baseRest.substring(0, cut);
+            String suffix = "";
+            int qr = ref.indexOf('?');
+            int fr = ref.indexOf('#');
+            int endRef = ref.length();
+            if (qr >= 0) endRef = Math.min(endRef, qr);
+            if (fr >= 0) endRef = Math.min(endRef, fr);
+            String refPath = ref.substring(0, endRef);
+            suffix = ref.substring(endRef);
+            String path;
+            if (refPath.startsWith("/")) {
+                path = refPath;
+            } else {
+                int lastSlash = basePath.lastIndexOf('/');
+                String dir = lastSlash >= 0 ? basePath.substring(0, lastSlash + 1) : "/";
+                path = dir + refPath;
+            }
+            return scheme + authority + normalizeUrlPath(path) + suffix;
         } catch (Exception e) {
-            return baseUrl + uri;
+            return baseUrl + ref;
         }
+    }
+
+    private static String normalizeUrlPath(String path) {
+        boolean leading = path.startsWith("/");
+        boolean trailing = path.endsWith("/");
+        java.util.List<String> segs = new java.util.ArrayList<>();
+        for (String seg : path.split("/")) {
+            if (seg.isEmpty() || ".".equals(seg)) continue;
+            if ("..".equals(seg)) {
+                if (!segs.isEmpty()) segs.remove(segs.size() - 1);
+                continue;
+            }
+            segs.add(seg);
+        }
+        StringBuilder sb = new StringBuilder();
+        if (leading) sb.append('/');
+        sb.append(String.join("/", segs));
+        if (trailing && sb.length() > 0 && sb.charAt(sb.length() - 1) != '/') sb.append('/');
+        if (sb.length() == 0) return "/";
+        return sb.toString();
     }
 
     /**
@@ -19516,14 +19600,16 @@ public class ApiServer {
             return;
         }
         final List<String> proxies = proxiesFromBody(in);
-        String raw = fetchTextAccel(url, IMPORT_TIMEOUT_MS, proxies);
+        String[] smart = fetchConfigSmart(url, proxies);
+        String raw = smart[0];
+        String base = smart[1];
         if (raw == null || raw.trim().isEmpty()) {
             sendJson(ex, 502, "{\"code\":-1,\"msg\":\"fetch failed: " + url + "\"}");
             return;
         }
         JSONObject doc;
         try {
-            doc = parseJsonLoose(raw);
+            doc = parseJsonLoose(raw, base);
         } catch (Exception e) {
             // 同上：JSONException 的 message 可能带整段二进制响应体
             sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
@@ -20192,7 +20278,7 @@ public class ApiServer {
                     o.put("ok", false).put("error", HTML_CONFIG_ERROR);
                     return o;
                 }
-                doc = parseJsonLoose(raw);
+                doc = parseJsonLoose(raw, smart[1]);
             }
             /*
              * 再套一层：仓里也可能又是多仓（嵌套索引）。这里只跟一层，
@@ -20217,7 +20303,7 @@ public class ApiServer {
                     o.put("ok", false).put("error", HTML_CONFIG_ERROR);
                     return o;
                 }
-                doc = parseJsonLoose(raw2);
+                doc = parseJsonLoose(raw2, smart2[1]);
                 o.put("nested", nested.length());
             }
             JSONArray sites = doc.optJSONArray("sites");
@@ -20937,7 +21023,7 @@ public class ApiServer {
 
         JSONObject doc;
         try {
-            doc = parseJsonLoose(raw);
+            doc = parseJsonLoose(raw, configBase);
         } catch (Exception e) {
             // 伪装文件（base64 / 前后夹注释）在这里就要给出可读原因，
             // 否则前端只能看到 JSONException 的 "End of input"。
@@ -20991,7 +21077,7 @@ public class ApiServer {
                 activeRepo = innerSmart[1];
             }
             try {
-                doc = parseJsonLoose(inner);
+                doc = parseJsonLoose(inner, configBase);
             } catch (Exception e) {
                 String why = looksLikeHtml(inner) ? HTML_CONFIG_ERROR : e.getMessage();
                 sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
@@ -21101,8 +21187,7 @@ public class ApiServer {
                 //   hgx: 同理（它是包 id，源包由 syncHgxSources 落到 hgx-sources）。
                 if (!api.startsWith("http") && !api.startsWith("js:") && !api.startsWith("park:")
                         && !api.startsWith("hgx:")) {
-                    String rel = api.startsWith("./") ? api.substring(2) : api;
-                    api = resolveUrl(configBase, rel);
+                    api = resolveUrl(configBase, api);
                 }
             } else if (api.startsWith("node:")) {
                 // node: 是 TV 的 node 模块语法，JVM/脚本运行时都没有对应实现
@@ -21157,7 +21242,7 @@ public class ApiServer {
             if (ext instanceof String) {
                 String e = ((String) ext).trim();
                 if (e.startsWith("./") || e.startsWith("../")) {
-                    ext = resolveUrl(configBase, e.substring(2));
+                    ext = resolveUrl(configBase, e);
                 }
             }
             if (ext != null && ext != JSONObject.NULL) out.put("ext", ext);
@@ -21169,7 +21254,7 @@ public class ApiServer {
                     if ("jar".equals(k) && v instanceof String) {
                         String j = ((String) v).trim();
                         if (j.startsWith("./") || j.startsWith("../")) {
-                            v = resolveUrl(configBase, j.substring(2));
+                            v = resolveUrl(configBase, j);
                         }
                     }
                     out.put(k, v);
@@ -21586,6 +21671,23 @@ public class ApiServer {
      * 直接 JSONObject 会抛 "End of input at character 0"，与"这不是配置文件"无法区分。
      */
     private static JSONObject parseJsonLoose(String raw) throws Exception {
+        return parseJsonLoose(raw, null);
+    }
+
+    /**
+     * 宽松解析 + 按配置文件地址归一化相对路径（对齐 Fongmi Decoder.fix）：
+     * `__JS1__`/`__JS2__` 占位、`./`、`../` 形式的 js/规则地址会被补成绝对地址；
+     * baseUrl 为空时只做解析不做归一化。
+     */
+    private static JSONObject parseJsonLoose(String raw, String baseUrl) throws Exception {
+        JSONObject doc = parseJsonLooseRaw(raw);
+        if (doc != null && baseUrl != null && !baseUrl.isEmpty()) {
+            fixConfigRelativeRefs(baseUrl, doc);
+        }
+        return doc;
+    }
+
+    private static JSONObject parseJsonLooseRaw(String raw) throws Exception {
         String s = raw.replace("\uFEFF", "").trim();
         /*
          * 图片包（#7，饭太硬 /tv 实测）：响应是「JPEG 头 + `**` + base64 JSON」。
@@ -21603,6 +21705,50 @@ public class ApiServer {
         if (direct != null) return direct;
         // 保留原始 JSONException 的 message（调用方会翻译成可读原因）
         return new JSONObject(s.replace("\uFEFF", "").trim());
+    }
+
+    /** 递归把配置里的相对路径 / __JS1__ / __JS2__ 归一化，避免导入后脚本路径找不到。 */
+    private static void fixConfigRelativeRefs(String baseUrl, Object node) throws Exception {
+        if (node == null || node == JSONObject.NULL) return;
+        if (node instanceof JSONObject) {
+            JSONObject obj = (JSONObject) node;
+            java.util.List<String> keys = new java.util.ArrayList<>();
+            java.util.Iterator<String> it = obj.keys();
+            while (it.hasNext()) keys.add(it.next());
+            for (String k : keys) {
+                Object v = obj.opt(k);
+                if (v instanceof String) {
+                    String fixed = fixConfigRefString(baseUrl, (String) v);
+                    if (!fixed.equals(v)) obj.put(k, fixed);
+                } else if (v != null && v != JSONObject.NULL) {
+                    fixConfigRelativeRefs(baseUrl, v);
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                Object v = arr.opt(i);
+                if (v instanceof String) {
+                    String fixed = fixConfigRefString(baseUrl, (String) v);
+                    if (!fixed.equals(v)) arr.put(i, fixed);
+                } else if (v != null && v != JSONObject.NULL) {
+                    fixConfigRelativeRefs(baseUrl, v);
+                }
+            }
+        }
+    }
+
+    private static String fixConfigRefString(String baseUrl, String value) {
+        if (value == null || value.isEmpty()) return value;
+        String s = value.replace("__JS1__", "./").replace("__JS2__", "../");
+        if (!s.contains("./") && !s.contains("../")) return s;
+        // 只处理像地址/路径的串，避免误伤普通文案里的 “./”
+        if (!(s.startsWith("./") || s.startsWith("../") || s.contains(".js") || s.contains(".json")
+                || s.contains(".txt") || s.contains("/"))) return s;
+        String dir = resolveUrl(baseUrl, "./");
+        String parent = resolveUrl(baseUrl, "../");
+        s = s.replace("../", parent).replace("./", dir);
+        return s;
     }
 
     /** 文本 → JSON：先按 JSON 试，失败再按 base64（MIME/URL 两种字母表）。 */

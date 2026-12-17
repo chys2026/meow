@@ -1,0 +1,20 @@
+{
+  "target": "1.5.14",
+  "fixes": [
+    {
+      "title": "配置导入支持 http→https 跨协议跳转、首页 HTML 自动重试 /tv、相对脚本路径与 __JS1__/__JS2__ 归一化，并支持 gzip/deflate 配置响应",
+      "affects": "<=1.5.13",
+      "note": "表现为读取源时提示 not a JSON config / Value <html> / /api/config/depot 400；旧版会跟随失败。"
+    },
+    {
+      "title": "Jar 下载同样跟随跨协议跳转与中文域名 IDN 归一化，避免配置能导入但 spider jar 下载失败",
+      "affects": "<=1.5.13",
+      "note": "配置里的 spider/jar 地址是 http 并 301 到 https 时，旧版会报 HTTP 301 或站点全部不可用。"
+    },
+    {
+      "title": "肥猫聚合源单仓入口改为 HTTPS 直连；肥猫多仓在修复版可正常识别",
+      "affects": "<=1.5.13",
+      "note": "旧版读取肥猫单仓可能报 HTML 不是 JSON；多仓里只有 https 的备用二能读取。"
+    }
+  ]
+}

@@ -860,6 +860,7 @@ class AutoAnswerer:
                 session_key=self._session_key(group, candidate.user),
                 remember=False,
                 min_score=min_score,
+                message_id=candidate.mid or "",
             )
         except Exception:
             log.exception("自动答生成失败 group=%s", group)

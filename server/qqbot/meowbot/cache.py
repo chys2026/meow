@@ -234,7 +234,7 @@ class RecentMessages:
                     "SELECT group_openid, message_id, author, content, attachments, ts"
                     " FROM messages WHERE group_openid=? AND ts<=?"
                     " ORDER BY ts DESC LIMIT ?",
-                    (group, before, max(1, min(30, int(limit)))),
+                    (group, before, max(1, min(60, int(limit)))),
                 ).fetchall()
         except sqlite3.Error:
             return []

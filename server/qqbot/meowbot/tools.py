@@ -56,6 +56,8 @@ SECRET_NAMES = (".env", "keystore", "secret", "token", "password", ".jks", ".pem
 class ToolResult:
     content: str
     sources: list[tuple[str, str]] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+    image_notes: list[str] = field(default_factory=list)
 
 
 def _clip(text: str, limit: int = MAX_TOOL_CHARS) -> str:
@@ -82,12 +84,20 @@ class Toolbox:
         self.settings = settings
         self._symbol_cache: tuple[float, list[dict]] | None = None
         self._symbol_warm_started = False
+        # 由 App 注入的群上下文快照提供者；由模型按需调用 read_group_context。
+        self.context_provider = None
+        self._turn = threading.local()
         # 由 Engine 注入；为 None 时对应工具给出降级提示。
         self.source = None
         self.facts = None
         self.case_store = None
         self.memory = None
         self.analytics = None
+
+    def begin_turn(self, group_openid: str, member_openid: str, message_id: str = "") -> None:
+        self._turn.group = group_openid or ""
+        self._turn.member = member_openid or ""
+        self._turn.message_id = message_id or ""
 
     def _setting(self, key: str, group_openid: str, default):
         if self.settings is None:
@@ -193,6 +203,23 @@ class Toolbox:
                             "type": "object",
                             "properties": {"url": {"type": "string", "description": "以 http:// 或 https:// 开头的源地址"}},
                             "required": ["url"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_group_context",
+                        "description": "查看当前群最近的消息记录和群内缓存的截图（含时间、发言者和图片对应关系）。当用户说“上面/刚才/前面/这个报错/看下截图”等依赖群聊上下文，或需要确认最近谁发过什么图时调用；由你判断是否需要以及是否带图，不要凭关键词猜测。默认最近 30 分钟、最多 15 条消息、最多 8 张截图（上限 12，自动压缩）。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "since_minutes": {"type": "integer", "description": "往回看多少分钟，默认 30，范围 1-180"},
+                                "limit_messages": {"type": "integer", "description": "最多返回多少条消息，默认 15，上限 40"},
+                                "keyword": {"type": "string", "description": "可选：只筛包含该关键词的消息"},
+                                "include_images": {"type": "boolean", "description": "是否附带群截图，默认 true"},
+                                "max_images": {"type": "integer", "description": "最多附带多少张截图，默认 8，上限 12"},
+                            },
                         },
                     },
                 },
@@ -393,6 +420,8 @@ class Toolbox:
             return self._outline_docs(str(args.get("query") or ""))
         if name == "inspect_source":
             return self._inspect_source(str(args.get("url") or ""), member_openid, group_openid)
+        if name == "read_group_context":
+            return self._read_group_context(args, group_openid, member_openid)
         if name == "ask_user":
             # Engine 在循环里会拦截 ask_user 并直接转为 followup；这里只兜底。
             return ToolResult(
@@ -489,14 +518,110 @@ class Toolbox:
         sources = [(c.source, c.doc_title or c.title) for c in known]
         return ToolResult(_clip("\n\n".join(blocks)), sources)
 
+    def _read_group_context(self, args: dict, group_openid: str, member_openid: str) -> ToolResult:
+        provider = getattr(self, "context_provider", None)
+        if provider is None:
+            return ToolResult("当前群未启用群上下文读取；请让用户把需要看的内容或截图直接发出来。")
+        try:
+            since = max(1, min(180, int(args.get("since_minutes") or 30)))
+        except (TypeError, ValueError):
+            since = 30
+        try:
+            limit = max(1, min(40, int(args.get("limit_messages") or 15)))
+        except (TypeError, ValueError):
+            limit = 15
+        try:
+            max_images = max(1, min(12, int(args.get("max_images") or 8)))
+        except (TypeError, ValueError):
+            max_images = 8
+        keyword = str(args.get("keyword") or "").strip()[:80]
+        include_images = args.get("include_images", True)
+        if isinstance(include_images, str):
+            include_images = include_images.strip().lower() not in ("0", "false", "no", "off")
+        exclude_mid = str(getattr(self._turn, "message_id", "") or "")
+        try:
+            snap = provider(
+                group_openid,
+                member_openid,
+                exclude_mid=exclude_mid,
+                since_minutes=since,
+                limit_messages=limit,
+                keyword=keyword,
+                include_images=bool(include_images),
+                max_images=max_images,
+            ) or {}
+        except Exception as exc:
+            log.warning("群上下文读取失败：%s", type(exc).__name__)
+            return ToolResult("读取群上下文失败，请让用户重发截图或报错原文。")
+        text = str(snap.get("text") or "").strip() or "最近没有可读取的群消息。"
+        images = list(snap.get("images") or [])
+        image_notes = [str(x) for x in (snap.get("image_notes") or [])]
+        if images:
+            text += "\n\n已附带图片（按下面顺序，供你查看）：\n" + "\n".join(
+                f"{i + 1}. {note}" for i, note in enumerate(image_notes[: len(images)])
+            )
+        return ToolResult(_clip(text, 8000), images=images, image_notes=image_notes)
+
     def _parse_diagnostics(self, text: str, platform: str = "") -> ToolResult:
         raw = (text or "").strip()
         if not raw:
             return ToolResult("text 为空；请让用户把完整报错或日志发出来。")
         sample = raw[:20000]
-        versions = list(dict.fromkeys(re.findall(r"\bv?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b", sample)))[:8]
-        ports = list(dict.fromkeys(re.findall(r"(?:localhost|127\.0\.0\.1|\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{2,5})", sample)))[:8]
+        versions = list(dict.fromkeys(
+            re.findall(r"\bv?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b", sample)
+        ))[:8]
+        ports = list(dict.fromkeys(
+            re.findall(r"(?:localhost|127\.0\.0\.1|\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{2,5})", sample)
+        ))[:8]
         codes = list(dict.fromkeys(re.findall(r"\b(?:HTTP\s*)?([1-5]\d{2})\b", sample)))[:8]
+        low = sample.lower()
+        category = ""
+        directions: list[str] = []
+        if re.search(r"not a json config|depot entry|返回的不是 json|/api/config/depot|value <html>|config\.all|导入源|读取配置|源配置|m3u|sites", low):
+            category = "源导入 / 配置抓取"
+            directions = [
+                "核对配置地址是否仍有效、是否发生 http→https 跳转或返回了网页 HTML",
+                "多仓优先试直连入口或更新到含跨协议跳转修复的版本；可再用 inspect_source 查该源",
+            ]
+        elif re.search(r"播放错误|换线错误|source ip is forbidden|exo|解码|media3|player|m3u8|403|404|timeout|超时|黑屏|转圈|卡顿", low):
+            category = "播放失败 / 换线错误"
+            directions = [
+                "看播放错误页整屏（尤其「播放错误」「换线错误」两行）并切换线路/换源对比",
+                "检查网络/代理/DoH 与源站鉴权，或到诊断中心导出链路结果",
+            ]
+        elif re.search(r"econnrefused|connection refused|后端未连接|/api/health|502|503|连不上|tcp|connect", low):
+            category = "后端 / 网络连接"
+            directions = [
+                "确认后端地址、端口与监听范围（127.0.0.1 还是 0.0.0.0），以及容器/防火墙",
+                "让用户复制 /api/health 或诊断中心体检结果",
+            ]
+        elif re.search(r"unauthorized|forbidden|401|403|token|鉴权|权限|登录失败", low):
+            category = "鉴权 / 权限"
+            directions = ["核对 token/密码/登录态是否过期，避免在群里贴完整密钥"]
+        elif re.search(r"fatal|exception|crash|闪退|崩溃|stackoverflow|anr", low):
+            category = "崩溃 / 异常"
+            directions = ["记录版本、平台和第一段异常栈；到设置 → 运行日志导日志/诊断包"]
+        elif re.search(r"弹幕|danmaku", low):
+            category = "弹幕"
+            directions = ["确认弹幕源、搜索匹配和时间轴，再看是否被屏蔽词/代理影响"]
+        elif re.search(r"doh|dns|proxy|代理|ssl|tls|handshake|证书", low):
+            category = "网络 / DNS / 代理"
+            directions = ["检查代理与安全 DNS 是否冲突，用诊断中心网络页验证"]
+        if not category:
+            category = "未细分（需结合截图/上下文）"
+        if not platform.strip():
+            for label, pat in (
+                ("Windows", r"windows|win32|\.exe|%appdata%"),
+                ("macOS", r"macos|osx|\.dmg"),
+                ("iOS", r"iphone|ipad|ios|\.ipa"),
+                ("TV / Android", r"android|exo|tv|遥控|大屏|\.apk"),
+                ("fnOS", r"fnos|飞牛|fpk"),
+                ("Docker", r"docker|compose|container|\.env"),
+                ("Web", r"browser|浏览器|webview"),
+            ):
+                if re.search(pat, low):
+                    platform = label
+                    break
         error_lines = []
         for line in sample.splitlines():
             clean = " ".join(line.split())
@@ -504,7 +629,7 @@ class Toolbox:
                 continue
             if re.search(
                 r"error|exception|failed|fatal|timeout|refused|denied|unauthorized|not found|"
-                r"报错|错误|失败|超时|拒绝|无法|打不开|连不上|缺少|异常|崩溃",
+                r"报错|错误|失败|超时|拒绝|无法|打不开|连不上|缺少|异常|崩溃|播放错误|换线错误",
                 clean,
                 re.I,
             ):
@@ -512,23 +637,30 @@ class Toolbox:
                     error_lines.append(clean[:220])
             if len(error_lines) >= 8:
                 break
+        urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'）)]+", sample)))[:4]
         lines = ["诊断信息（仅从用户贴出的文字中提取，不执行任何命令）："]
+        lines.append(f"- 问题分类：{category}")
         if platform.strip():
-            lines.append(f"- 已知平台：{platform.strip()[:40]}")
+            lines.append(f"- 平台线索：{platform.strip()[:40]}")
         if versions:
             lines.append("- 版本线索：" + "、".join(versions))
         if ports:
             lines.append("- 端口线索：" + "、".join(ports))
         if codes:
             lines.append("- 错误码线索：" + "、".join(codes))
+        if urls:
+            lines.append("- 地址线索：" + "、".join(u[:160] for u in urls))
         if error_lines:
             lines.append("- 关键报错行：")
             lines.extend(f"  {x}" for x in error_lines)
-        if len(lines) == 1:
-            lines.append("- 没有识别出明显版本/错误码/报错行，请结合用户描述人工判断。")
+        if directions:
+            lines.append("- 排查方向：")
+            lines.extend(f"  · {x}" for x in directions)
+        if len(lines) <= 2:
+            lines.append("- 没有识别出明显版本/错误码/报错行，请结合用户描述和截图判断。")
         lines.append(
-            "- 下一步建议：用 search_docs / search_known_issues 查提取出的报错关键词，"
-            "仍缺信息再用 ask_user 追问。"
+            "- 下一步：用 search_docs / search_known_issues 查提取出的报错关键词；"
+            "缺平台、版本或关键报错时一次只追问最关键的一项。"
         )
         return ToolResult(_clip("\n".join(lines)))
 
@@ -768,6 +900,14 @@ class Toolbox:
                 break
         return entries
 
+    def _unreleased_fixes(self) -> dict:
+        path = Path(__file__).with_name("unreleased_fixes.json")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
     def _get_version_info(self, current: str = "") -> ToolResult:
         facts = self.facts
         if facts is not None:
@@ -789,6 +929,31 @@ class Toolbox:
             ]
         repo = getattr(self.config, "issue_repo", "upchr/meow")
         lines.append(f"Issue：https://github.com/{repo}/issues")
+        # 版本差感知：告诉模型当前知识基线（发布 tag）和尚未随发布版发货的 main 修复
+        try:
+            rel_dir = Path(getattr(self.config, "code_release_dir", ""))
+            state_file = rel_dir / "release.json"
+            if state_file.is_file():
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                tag = str(st.get("tag") or "")
+                if tag:
+                    lines.append(f"机器人代码知识基线：{tag}（文档与源码按发布 tag 同步）")
+        except Exception:
+            pass
+        unreleased = self._unreleased_fixes()
+        fixes = unreleased.get("fixes") if isinstance(unreleased, dict) else None
+        if isinstance(fixes, list) and fixes:
+            target = str(unreleased.get("target") or "下一版")
+            lines.append(f"\n尚未进入当前发布 tag 的 main 修复（计划随 v{target} 发布；如用户在旧版遇到相似问题，优先提示升级）：")
+            for item in fixes[:8]:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip()
+                if not title:
+                    continue
+                affects = str(item.get("affects") or "").strip()
+                suffix = f"（影响 {affects}）" if affects else ""
+                lines.append(f"- {title}{suffix}")
         entries = self._changelog_entries(10)
         if entries:
             current_clean = str(current or "").strip().lstrip("vV")

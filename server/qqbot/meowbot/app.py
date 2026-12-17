@@ -126,27 +126,6 @@ _GENERIC_RE = re.compile(
 
 def _is_generic(text: str) -> bool:
     return bool(_GENERIC_RE.match("".join((text or "").split())))
-_GENERIC_FOLLOWUP_RE = re.compile(
-    r"^(这是(什么|啥)(原因|情况|问题)?|什么(原因|情况|问题)|怎么回事|怎么弄|怎么办|"
-    r"然后呢|那呢|这个呢|啥意思|为什么啊?|怎么解决|如何解决|可以加一个吗)[?？!！。.]*$"
-)
-
-
-_RECENT_CONTEXT_RE = re.compile(
-    r"(?:上面|楼上|以上|前面|刚才|刚刚|上一条|先前|之前)(?:的|那)?(?:问题|报错|情况|内容|消息|记录|截图|图|那个|这个|这些|几条|两条|三条)|"
-    r"(?:看|看下|看一下|看看|分析|处理|接着)(?:上面|楼上|以上|前面)"
-)
-
-
-def _needs_prev_context(text: str) -> bool:
-    """追问/指代上文：把最近群消息（含图片）补进本轮上下文。"""
-    raw = "".join((text or "").split())
-    return bool(raw) and (
-        bool(_GENERIC_FOLLOWUP_RE.match(raw))
-        or bool(_RECENT_CONTEXT_RE.search(raw))
-    )
-
-
 _NEW_QUESTION_RE = re.compile(
     r"(怎么|如何|为什么|为啥|能不能|可不可以|是否|有没有|在哪|哪个|报错|失败|打不开|播不了)"
 )
@@ -345,6 +324,11 @@ class MeowClient(botpy.Client):
         )
         self._unseen_groups: set[str] = set()
         self._logged_groups: set[str] = set()
+        try:
+            if getattr(self.engine, "toolbox", None) is not None:
+                self.engine.toolbox.context_provider = self.context_snapshot
+        except Exception:
+            pass
 
     def _note_members(self, data: dict, group: str) -> None:
         """把发言者/被 @ 的人记进本地名册；openid 是 QQ 群唯一能拿到的身份。
@@ -715,31 +699,47 @@ class MeowClient(botpy.Client):
     async def _send_active(self, group_openid: str, content: str):
         await self.api.post_group_message(group_openid=group_openid, msg_type=0, content=content)
 
-    def _recent_group_context(
+    def context_snapshot(
         self,
         group_id: str,
         member_id: str,
-        message_id: str,
         *,
-        window: float = 1500,
-        max_messages: int = 12,
-        max_images: int = 4,
-    ) -> tuple[str, list[str]]:
-        """用户说“看上面问题/刚才那个”时，把最近群消息和群图一起补给模型。"""
+        exclude_mid: str = "",
+        since_minutes: int = 30,
+        limit_messages: int = 15,
+        keyword: str = "",
+        include_images: bool = True,
+        max_images: int = 8,
+    ) -> dict:
+        """read_group_context 工具的数据源：由模型按需读取最近群消息/截图，不做关键词猜测。"""
         if getattr(self, "recent", None) is None:
-            return "", []
+            return {"text": "", "images": [], "image_notes": [], "total_images": 0}
         now = time.time()
+        window = max(1, min(180, int(since_minutes or 30))) * 60
         try:
-            timeline = self.recent.timeline(group_id, before_ts=now, limit=30)
+            timeline = self.recent.timeline(group_id, before_ts=now, limit=60)
         except Exception:
             timeline = []
         picked = [
             m for m in timeline
-            if m.mid != message_id and ((m.content or "").strip() or m.attachments)
+            if m.mid != exclude_mid
+            and now - m.ts <= window
+            and ((m.content or "").strip() or m.attachments)
         ]
-        picked = [m for m in picked if now - m.ts <= window][-max_messages:]
+        kw = (keyword or "").strip().lower()
+        if kw:
+            picked = [m for m in picked if kw in (m.content or "").lower()]
+        picked = picked[-max(1, min(40, int(limit_messages or 15))):]
         if not picked:
-            return "", []
+            scope = f"最近 {window // 60} 分钟"
+            if kw:
+                scope += f"包含「{keyword}」的"
+            return {
+                "text": f"{scope}没有找到群消息记录。",
+                "images": [],
+                "image_notes": [],
+                "total_images": 0,
+            }
         labels: dict[str, str] = {}
 
         def label(author: str) -> str:
@@ -764,7 +764,9 @@ class MeowClient(botpy.Client):
             return alias
 
         lines: list[str] = []
+        message_by_id: dict[str, CachedMessage] = {}
         for m in picked:
+            message_by_id[m.mid] = m
             content = re.sub(r"<@[^>]+>", "@群友", (m.content or "").strip())
             n_img = sum(
                 1 for a in (m.attachments or ())
@@ -775,24 +777,53 @@ class MeowClient(botpy.Client):
             elif not content:
                 content = "[附件]" if m.attachments else "（空消息）"
             lines.append(
-                f"- {time.strftime('%H:%M', time.localtime(m.ts))} {label(m.author)}：{content[:240]}"
+                f"- {time.strftime('%H:%M', time.localtime(m.ts))} {label(m.author)}：{content[:300]}"
             )
-        note = "群里最近消息（用户可能在问这些，按时间顺序）：\n" + "\n".join(lines)
+        note = (
+            f"群里最近消息（最近 {window // 60} 分钟，按时间顺序，共 {len(picked)} 条）：\n"
+            + "\n".join(lines)
+        )
         images: list[str] = []
-        if getattr(self, "images", None) is not None:
+        image_notes: list[str] = []
+        total_images = 0
+        if include_images and getattr(self, "images", None) is not None:
             try:
-                ids = {m.mid for m in picked}
-                cached = self.images.recent(group_id, since=now - window, limit=50)
-                selected = [item for item in reversed(cached) if item["message_id"] in ids][-max_images:]
+                ids = set(message_by_id.keys())
+                cached = self.images.recent(group_id, since=now - window, limit=160)
+                selected = [item for item in reversed(cached) if item["message_id"] in ids]
+                total_images = len(selected)
                 if selected:
+                    limit = max(1, min(12, int(max_images or 8)))
+                    shown = selected[-limit:]
+                    attachments = [item["attachment"] for item in shown]
                     images = media.fetch_image_data_urls(
-                        [item["attachment"] for item in selected], max_images=max_images
+                        attachments,
+                        max_images=limit,
+                        compress=True,
+                        max_side=1600,
                     )
-                    if images:
-                        note += f"\n（已结合群里最近 {len(images)} 张图片）"
+                    for idx, item in enumerate(shown[: len(images)]):
+                        m = message_by_id.get(item["message_id"])
+                        author = label(m.author) if m else "群友"
+                        clock = time.strftime("%H:%M", time.localtime(item.get("ts") or (m.ts if m else now)))
+                        image_notes.append(
+                            f"{clock} {author} 的截图（消息 {item['message_id'][-6:]}）"
+                        )
+                    if total_images > len(images):
+                        note += (
+                            f"\n（这段时间共有 {total_images} 张图，本次附上最近 {len(images)} 张，"
+                            "可缩小 since_minutes 或加 keyword 精确筛选）"
+                        )
+                    elif images:
+                        note += f"\n（已附带最近 {len(images)} 张截图）"
             except Exception as exc:
-                log.debug("最近图片上下文失败：%s", type(exc).__name__)
-        return note, images
+                log.debug("群截图上下文失败：%s", type(exc).__name__)
+        return {
+            "text": note,
+            "images": images,
+            "image_notes": image_notes,
+            "total_images": total_images,
+        }
 
     def _miss_context(self, group: str, member: str, question: str, answer) -> dict:
         """未命中草稿的现场数据：最近消息、群底图片、机器人回答。"""
@@ -983,6 +1014,7 @@ class MeowClient(botpy.Client):
         question: str,
         images: list[str],
         current_question: str = "",
+        message_id: str = "",
     ):
         """模型/工具慢时先回一句“稍等”，完成后从下一个 msg_seq 补最终答案。"""
         loop = asyncio.get_running_loop()
@@ -995,11 +1027,16 @@ class MeowClient(botpy.Client):
                 lambda: self.engine.answer(
                     group_id, member_id, question, images,
                     current_question=current_question,
+                    message_id=message_id,
                 ),
             )
         else:
             fut = loop.run_in_executor(
-                None, self.engine.answer, group_id, member_id, question, images
+                None,
+                lambda: self.engine.answer(
+                    group_id, member_id, question, images,
+                    message_id=message_id,
+                ),
             )
         ack_enabled = bool(self._setting("ack_enabled", group_id, True))
         try:
@@ -1895,52 +1932,8 @@ class MeowClient(botpy.Client):
                     log.info("引用消息图片 group=%s count=%s", group_id, len(quoted_bundle.images))
             images = bundle.images
             context_note = ""
-            recent_needed = _needs_prev_context(user_question) and not quoted
-            recent_images: list[str] = []
-            if recent_needed:
-                recent_note, recent_images = self._recent_group_context(
-                    group_id, member_id, message_id
-                )
-                if recent_note:
-                    context_note += recent_note + "\n"
-                    log.info(
-                        "泛问补充群上下文 group=%s images=%s",
-                        group_id, len(recent_images),
-                    )
-                if recent_images:
-                    images = (images + recent_images)[:4]
-            if (
-                not images
-                and not recent_needed
-                and getattr(self, "images", None) is not None
-                and not (quoted and quoted.has_image)
-            ):
-                cached, ambiguous = self.images.context_images(
-                    group_id, current_author=member_id
-                )
-                if ambiguous:
-                    context_note = (
-                        "（群内最近有多张图片，机器人无法确定你指的是哪张；"
-                        "如果是在问其中一张，请引用那张图或重发。）"
-                    )
-                elif cached:
-                    images = [item["attachment"] for item in cached][: self.config.max_images]
-                    context_note = "（已结合群里最近一张图片）"
-            if recent_needed and not recent_images and not context_note and self.recent is not None:
-                prev = self.recent.previous(
-                    group_id, member_id, window=180, exclude_mid=message_id
-                )
-                label = "同一用户上一条"
-                if prev is None:
-                    prev = self.recent.previous_any(
-                        group_id, window=180, exclude_mid=message_id
-                    )
-                    label = "群里上一条"
-                if prev and prev.content.strip():
-                    context_note += (
-                        f"上文（{label}）：{prev.content.strip()[:300]}\n"
-                    )
-                    log.info("泛问补上文 group=%s mid=%s", group_id, prev.mid)
+            # 不根据关键词自动注入群消息/截图：由模型在需要时调用 read_group_context 工具，
+            # 自己判断要不要看最近消息、要不要带图、带几张（默认 8，上限 12）。
             if bundle.texts or bundle.notes:
                 question = f"{question}\n\n{bundle.prompt_block()}".strip()
             if context_note:
@@ -1955,7 +1948,8 @@ class MeowClient(botpy.Client):
                 return
 
             answer, answer_start_seq = await self._answer_with_ack(
-                message, group_id, member_id, question, images, user_question
+                message, group_id, member_id, question, images, user_question,
+                message_id=message_id,
             )
             status = answer.meta.get("status") or ""
             followup = answer.meta.get("followup")

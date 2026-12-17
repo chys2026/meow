@@ -10,7 +10,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from meowbot.app import MeowClient, SeenSet  # noqa: E402
-from meowbot.app import _needs_prev_context  # noqa: E402
 from meowbot.cache import RecentMessages  # noqa: E402
 from meowbot.images import ImageStore  # noqa: E402
 from meowbot.diagnosis import DiagnosisStore  # noqa: E402
@@ -32,6 +31,7 @@ class FakeEngine:
     def answer(self, group, user, question, images, **kwargs):
         self.last_question = question
         self.last_images = list(images)
+        self.last_kwargs = kwargs
         return Answer("测试回答", {"status": "llm", "hits": 1, "top": "guide/faq.md", "total_ms": 10})
 
 
@@ -136,25 +136,7 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("用户补充：tv", client.engine.last_question)
         self.assertIsNone(client.diagnosis.get("g1", "u1"))
 
-    def test_needs_prev_context_for_above_question(self):
-        self.assertTrue(_needs_prev_context("看一下上面问题"))
-        self.assertTrue(_needs_prev_context("楼上那个报错怎么回事"))
-        self.assertFalse(_needs_prev_context("怎么安装应用"))
-
-    async def test_above_question_pulls_recent_messages_and_images(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        png = root / "err.png"
-        png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
-        images = ImageStore(root / "images.sqlite3", root / "files")
-        images.capture(
-            "g1", "m_img", "u2",
-            [{
-                "content_type": "image/png", "url": "", "local_path": str(png),
-                "size": png.stat().st_size, "filename": "err.png",
-            }],
-        )
+    async def test_above_question_is_left_to_model_tool(self):
         client = MeowClient.__new__(MeowClient)
         client.config = FakeConfig()
         client.engine = FakeEngine()
@@ -164,12 +146,9 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
         client.misses = None
         client.interactions = None
         client.recent = RecentMessages()
-        client.images = images
-        client.members = None
         client.seen = SeenSet()
         client._unseen_groups = set()
         client._logged_groups = set()
-        client.recent.put("g1", "m_img", "u2", "", [{"content_type": "image/png"}])
         client.recent.put("g1", "m_txt", "u2", "不管是你的源站还是肥猫，都不能读取配置地址了")
         sent = []
 
@@ -187,12 +166,41 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
             "author": {"member_openid": "u1"}, "attachments": [], "message_reference": {},
         }
         await client.on_group_at_message_create(message, raw)
-        self.assertEqual(sent, ["测试回答"])
-        self.assertIn("群里最近消息", client.engine.last_question)
-        self.assertIn("肥猫", client.engine.last_question)
-        self.assertIn("[图片×1]", client.engine.last_question)
-        self.assertEqual(len(client.engine.last_images), 1)
-        self.assertTrue(client.engine.last_images[0].startswith("data:image/png;base64,"))
+        # 不再按关键词自动灌上下文；模型应自己调用 read_group_context。
+        self.assertEqual(client.engine.last_question, "看一下上面问题")
+        self.assertEqual(client.engine.last_images, [])
+
+    def test_context_snapshot_returns_messages_and_up_to_requested_images(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        images = ImageStore(root / "images.sqlite3", root / "files")
+        self.addCleanup(images.close)
+        client = MeowClient.__new__(MeowClient)
+        client.config = FakeConfig()
+        client.recent = RecentMessages()
+        client.images = images
+        client.members = None
+        for i in range(5):
+            png = root / f"err{i}.png"
+            png.write_bytes(b"\x89PNG\r\n\x1a\nfake" + bytes([i]))
+            images.capture(
+                "g1", f"m_img{i}", "u2",
+                [{
+                    "content_type": "image/png", "url": "", "local_path": str(png),
+                    "size": png.stat().st_size, "filename": f"err{i}.png",
+                }],
+            )
+            client.recent.put("g1", f"m_img{i}", "u2", "", [{"content_type": "image/png"}])
+        client.recent.put("g1", "m_txt", "u2", "不管是你的源站还是肥猫，都不能读取配置地址了")
+        snap = client.context_snapshot(
+            "g1", "u1", exclude_mid="m_cur", since_minutes=30,
+            limit_messages=15, include_images=True, max_images=8,
+        )
+        self.assertIn("肥猫", snap["text"])
+        self.assertIn("[图片×1]", snap["text"])
+        self.assertEqual(len(snap["images"]), 5)
+        self.assertIn("截图", snap["image_notes"][0])
 
 
 if __name__ == "__main__":
