@@ -180,6 +180,13 @@ class Config:
     ack_delay_sec: float = 15.0
     web_fetch_timeout: int = 12
     web_fetch_max_bytes: int = 1024 * 1024
+    # 内部 SearXNG（留空则不暴露 web_search 工具）
+    search_base_url: str = ""
+    search_timeout: int = 10
+    # k3s 隔离沙箱探针（留空则不暴露 sandbox_probe 工具）
+    sandbox_probe_url: str = ""
+    sandbox_probe_token: str = ""
+    sandbox_probe_timeout: int = 85
     code_release_dir: Path = Path("/code/meow-release")
     code_release_repo: str = "upchr/meow"
     # --- 上下文预算 / Agent 循环（1M 模型可用大窗口，但不无脑灌满） ---
@@ -383,6 +390,11 @@ class Config:
             ack_delay_sec=max(0.0, _env_float("QQBOT_ACK_DELAY", 15.0)),
             web_fetch_timeout=max(3, _env_int("QQBOT_WEB_FETCH_TIMEOUT", 12)),
             web_fetch_max_bytes=max(4096, _env_int("QQBOT_WEB_FETCH_MAX_BYTES", 1024 * 1024)),
+            search_base_url=_env("MEOW_SEARCH_URL").strip(),
+            search_timeout=max(3, _env_int("MEOW_SEARCH_TIMEOUT", 10)),
+            sandbox_probe_url=_env("MEOW_SANDBOX_PROBE_URL").strip(),
+            sandbox_probe_token=_env("MEOW_SANDBOX_PROBE_TOKEN").strip(),
+            sandbox_probe_timeout=max(15, _env_int("MEOW_SANDBOX_PROBE_TIMEOUT", 85)),
             code_release_dir=Path(_env("QQBOT_CODE_RELEASE_DIR") or "/code/meow-release"),
             code_release_repo=_env("QQBOT_CODE_RELEASE_REPO", "upchr/meow"),
             agent_max_calls=max(4, _env_int("QQBOT_AGENT_MAX_CALLS", 24)),

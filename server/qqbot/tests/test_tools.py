@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import sys
 import tempfile
 import unittest
@@ -60,6 +61,52 @@ class ToolboxTest(unittest.TestCase):
         self.assertIn("扫描媒体文件", result.content)
         bad = self.tools.run("read_doc", '{"path":"../secret.md"}', "u")
         self.assertIn("无效", bad.content)
+
+    def test_web_search_and_sandbox_probe_tools(self):
+        config = dataclasses.replace(
+            Config.from_env(require_credentials=False),
+            search_base_url="http://search.local",
+            sandbox_probe_url="http://probe.local",
+            sandbox_probe_token="tok",
+        )
+        tools = Toolbox(config, self.store)
+        names = {t["function"]["name"] for t in tools.schemas(False)}
+        self.assertIn("web_search", names)
+        self.assertIn("sandbox_probe", names)
+
+        class Resp:
+            def __init__(self, payload):
+                self.payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, *_a):
+                return self.payload
+
+        search_payload = {
+            "results": [
+                {"title": "Meow 文档", "url": "https://upchr.github.io/meow/", "content": "猫窝官方文档"},
+            ]
+        }
+        with patch("meowbot.tools.urllib.request.urlopen", return_value=Resp(search_payload)):
+            res = tools._web_search("猫窝 文档")
+        self.assertIn("Meow 文档", res.content)
+        self.assertEqual(res.sources[0][0], "https://upchr.github.io/meow/")
+
+        probe_payload = {
+            "ok": True,
+            "mode": "diagnose",
+            "summary": "沙箱验证（diagnose）：通过\n- [PASS] diagnose.parse_diagnostics",
+        }
+        with patch("meowbot.tools.urllib.request.urlopen", return_value=Resp(probe_payload)) as mocked:
+            res2 = tools._sandbox_probe({"mode": "diagnose", "text": "导入源失败"})
+        self.assertIn("通过", res2.content)
+        req = mocked.call_args[0][0]
+        self.assertEqual(req.headers.get("Authorization"), "Bearer tok")
 
     def test_web_fetch_cache_and_fresh_bypass(self):
         calls = {"n": 0}
