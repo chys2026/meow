@@ -81,12 +81,7 @@ class Toolbox:
         self.store = store
         self.settings = settings
         self._symbol_cache: tuple[float, list[dict]] | None = None
-        # 启动后后台预热符号索引，避免第一条查代码问题冷启动等 5~10 秒
-        if getattr(config, "code_roots", None):
-            try:
-                threading.Thread(target=self._warm_symbols, daemon=True).start()
-            except Exception:
-                pass
+        self._symbol_warm_started = False
         # 由 Engine 注入；为 None 时对应工具给出降级提示。
         self.source = None
         self.facts = None
@@ -936,6 +931,16 @@ class Toolbox:
             except (OSError, ValueError):
                 continue
         return raw
+
+    def prewarm_symbols(self) -> None:
+        """服务启动后后台预热符号索引，避免第一条查代码问题冷启动。"""
+        if self._symbol_warm_started or not getattr(self.config, "code_roots", None):
+            return
+        self._symbol_warm_started = True
+        try:
+            threading.Thread(target=self._warm_symbols, daemon=True).start()
+        except Exception:
+            pass
 
     def _warm_symbols(self) -> None:
         try:

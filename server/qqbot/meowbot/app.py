@@ -2227,6 +2227,10 @@ def main():
         config, store, facts, settings=settings, sessions=sessions, case_store=case_memory,
         memory=group_memory, analytics=metrics,
     )
+    try:
+        engine.toolbox.prewarm_symbols()
+    except Exception:
+        pass
     limiter = Limiters(
         group_rate=config.group_rate,
         group_burst=config.group_burst,
