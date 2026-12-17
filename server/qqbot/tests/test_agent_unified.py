@@ -241,6 +241,17 @@ class ModelFirstTest(unittest.TestCase):
         self.assertIn("浏览器开 30010", answer.text)
         self.assertIn("https://upchr.github.io/meow/guide/quick-start.html", answer.text)
 
+    def test_script_request_keeps_long_answer_untruncated(self):
+        body = "先说明：这只清理 Windows 的猫窝。\n" + ("$line = Test-Path $env:APPDATA\n" * 60) + "END_MARKER"
+        with patch(
+            "meowbot.engine.llm.chat",
+            return_value={"content": body + "\n依据：guide/upgrade.md"},
+        ):
+            answer = self.engine.answer("g", "u", "写我一键卸载清除脚本")
+        self.assertEqual(answer.meta["status"], "agent")
+        self.assertIn("END_MARKER", answer.text)
+        self.assertNotIn("…", answer.text.split("END_MARKER")[0][-20:])
+
     def test_quote_prefix_does_not_hijack_comparison_question(self):
         captured = {}
 

@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from . import intents, llm, safety, sourcecheck
 from .facts import Facts
-from .humanize import polish_reply
+from .humanize import polish_reply, wants_script_reply
 from .persona import load_persona, scene_hint
 from .quota import Quota
 from .retrieve import DocStore
@@ -1160,6 +1160,12 @@ class Engine:
             if min_score is not None
             else self._sv("min_score", group_openid, self.config.min_score)
         )
+        base_max_chars = int(self._sv("max_chars", group_openid, self.config.max_chars))
+        max_chars = (
+            max(base_max_chars, 2800)
+            if wants_script_reply(focus_question)
+            else base_max_chars
+        )
 
         def _direct_intent_answer(hit, meta_extra: dict | None = None):
             text = intents.render(hit, self.config)
@@ -1192,7 +1198,6 @@ class Engine:
             cached = self._cache_get(focus_question, threshold)
             if cached:
                 reply, citations, snippets, cached_meta = cached
-                max_chars = int(self._sv("max_chars", group_openid, self.config.max_chars))
                 if len(reply) > max_chars:
                     reply = reply[:max_chars].rstrip() + "…"
                 if remember:
@@ -1277,7 +1282,7 @@ class Engine:
                         )
                 code_answer = self._answer_agent(
                     group_openid, member_openid, question, images, history, key, meta,
-                    int(self._sv("max_chars", group_openid, self.config.max_chars)),
+                    max_chars,
                     force_code=True, remember=remember, session_question=focus_question,
                 )
                 if code_answer:
@@ -1315,7 +1320,6 @@ class Engine:
                     meta,
                 )
 
-        max_chars = int(self._sv("max_chars", group_openid, self.config.max_chars))
         llm_started = time.monotonic()
 
         # 模型可用时的统一 Agent 入口：模型是大脑，所有问题（包括简单 FAQ/固定事实/

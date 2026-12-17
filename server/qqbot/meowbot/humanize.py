@@ -71,6 +71,19 @@ def human_delay_seconds(max_seconds: float, rng: random.Random | None = None) ->
     return round(gen.uniform(min(0.2, cap), cap), 2)
 
 
+_SCRIPT_REQUEST_RE = re.compile(
+    r"(?:写|给|生成|来|提供).{0,8}(?:脚本|命令|代码|powershell|bat|cmd)|"
+    r"一键.{0,6}(?:卸载|清理|清除|安装|部署|启动)|"
+    r"\.(?:ps1|bat|cmd)(?:\b|$)|批处理|卸载.{0,4}脚本|清除.{0,4}脚本",
+    re.I,
+)
+
+
+def wants_script_reply(text: str) -> bool:
+    """要求写脚本/命令的提问用可复制的纯文本回，不要渲染成卡片图。"""
+    return bool(_SCRIPT_REQUEST_RE.search(text or ""))
+
+
 def should_send_ack(elapsed_seconds: float, threshold: float) -> bool:
     if threshold <= 0:
         return False

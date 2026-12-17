@@ -153,17 +153,9 @@ def _pending_is_new_question(text: str) -> bool:
     return bool(_NEW_QUESTION_RE.search(t))
 
 
-_SCRIPT_REQUEST_RE = re.compile(
-    r"(?:写|给|生成|来|提供).{0,8}(?:脚本|命令|代码|powershell|bat|cmd)|"
-    r"一键.{0,6}(?:卸载|清理|清除|安装|部署|启动)|"
-    r"\.(?:ps1|bat|cmd)(?:\b|$)|批处理|卸载.{0,4}脚本|清除.{0,4}脚本",
-    re.I,
-)
-
-
 def _wants_script_reply(text: str) -> bool:
     """要求写脚本/命令的提问用可复制的纯文本回，不要渲染成卡片图。"""
-    return bool(_SCRIPT_REQUEST_RE.search(text or ""))
+    return humanize.wants_script_reply(text)
 
 
 def _looks_like_followup(answer: str) -> bool:
@@ -1112,6 +1104,10 @@ class MeowClient(botpy.Client):
             body = f"{text}\n\n（引用本条回复发「赞」或「踩」可评价）"
         segment_len = int(self._setting("segment_len", group, self.config.segment_len))
         max_segments = int(self._setting("max_segments", group, self.config.max_segments))
+        script_reply = _wants_script_reply(question)
+        if script_reply:
+            # 脚本/命令是给人复制的，允许多发一段，避免末尾被截断。
+            max_segments = max(max_segments, 4)
         segments = split_reply(body, segment_len, max_segments)
         sent_any = False
         for idx, segment in enumerate(segments):
@@ -1122,7 +1118,8 @@ class MeowClient(botpy.Client):
                     message,
                     segment,
                     seq,
-                    with_mention=(idx == 0 and status != "welcome"),
+                    with_mention=(idx == 0 and status != "welcome") and not script_reply,
+                    plain=script_reply,
                 )
                 sent_id, ref_idx = self._sent_info(sent)
                 if sent_id:
@@ -1195,10 +1192,11 @@ class MeowClient(botpy.Client):
         content: str,
         seq: int,
         with_mention: bool = True,
+        plain: bool = False,
     ):
         """发文本；有提问者 openid 时优先用 markdown 渲染 @，失败自动回退纯文本。"""
         member = self._member_id(message)
-        tag = richmedia.mention_tag(member) if (with_mention and member) else ""
+        tag = richmedia.mention_tag(member) if (with_mention and member and not plain) else ""
         if tag and getattr(self, "_mention_markdown_ok", True):
             try:
                 sent = await richmedia.send_markdown(
