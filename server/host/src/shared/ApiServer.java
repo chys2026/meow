@@ -1885,6 +1885,16 @@ public class ApiServer {
                 return;
             }
             /*
+             * `/api/_shell/*` 是 fnOS meowd 自己的壳端点，不是 spider 站点。
+             * 非 fpk 后端没有这个壳；前端检测 fpk 时会探一次 `/api/_shell/info`，
+             * 不显式挡掉就会落到 `/api/{site}/{action}`，把 `_shell` 当成源调用
+             * （写 trace、标 unsupported；旧版还会被 GuardBreaker 误熔断）。
+             */
+            if (path.startsWith("/api/_shell/")) {
+                sendJson(ex, 404, "{\"ok\":false,\"msg\":\"shell endpoint not available\"}");
+                return;
+            }
+            /*
              * 运行时状态（设置页「运行时」分区）：地址 / 是否活着 / 支不支持 .py。
              * 与 /api/health 分开 —— health 必须毫秒级，这里会做一次最长 800ms 的探测。
              * 必须显式注册：否则会被下面的站点分派当成 site="runtime"。
@@ -3919,28 +3929,38 @@ public class ApiServer {
      */
     private static String call(String site, String action, String body) throws Exception {
         /*
-         * 熔断：这个源上一次把进程干掉了（见 core/GuardBreaker）。
-         * 直接在 JVM 外面拒掉，不再赌一次 —— 否则 iOS 上就是再闪退一次。
-         * 抛 IOException 而不是返回空结构：前端要看到"为什么没内容"。
+         * 加密 Guard 源崩溃熔断：只有 Guard 源参与判定和计数。
+         *
+         * 普通 jar / drpy / 原生源（肥猫 AppDrama2、豆瓣、_shell）调用失败不该
+         * 被「当前设备已崩溃 N 次」挡掉；见 core.Jars.isGuardSite 的说明。
          */
-        if (core.GuardBreaker.blocked(site)) {
+        boolean guardSite = core.Jars.isGuardSite(site);
+        if (guardSite && core.GuardBreaker.blocked(site)) {
             throw new java.io.IOException("该源在当前设备已崩溃 " + core.GuardBreaker.count(site)
-                    + " 次，已自动禁用（POST /api/debug/guard-breaker {\"site\":\"" + site
-                    + "\",\"clear\":true} 可恢复）");
+                    + " 次，已自动禁用；恢复：设置 → 诊断中心 → 体检 → 熔断 → 点「解禁」"
+                    + "（POST /api/debug/guard-breaker {\"site\":\"" + site
+                    + "\",\"clear\":true}）");
         }
         core.SiteCtx.set(site, packOf(site));
         /*
          * 面包屑（2026-12-14「一搜索就闪退」）：进程被原生信号/系统收走时
          * jvm.log 只会截断，这里是唯一能证明「最后跑到哪个站点哪一步」的证据。
          * 默认只在进入/异常两处写盘，{@code -Dmeow.trace=2} 时连正常返回也写。
+         *
+         * ★ Guard 源额外写一对 gcall / gcall-ok / gcall-throw 专供 GuardBreaker：
+         *   成功返回必须无条件写 gcall-ok（不能受 verbose 限制）。否则默认
+         *   trace=1 下正常关闭会留下未配对 call，下次启动被当成崩溃（2026-12-17）。
          */
         core.SearchTrace.mark("call " + site + "." + action);
+        if (guardSite) core.SearchTrace.mark("gcall " + site + "." + action);
         try {
             String out = callInner(site, action, body);
             if (core.SearchTrace.verbose()) core.SearchTrace.mark("call-ok " + site + "." + action);
+            if (guardSite) core.SearchTrace.mark("gcall-ok " + site + "." + action);
             return out;
         } catch (Throwable t) {
             core.SearchTrace.mark("call-throw " + site + "." + action + " " + t);
+            if (guardSite) core.SearchTrace.mark("gcall-throw " + site + "." + action + " " + t);
             if (t instanceof Exception) throw (Exception) t;
             throw (Error) t;
         } finally {
@@ -8952,7 +8972,7 @@ public class ApiServer {
                  * 聚合搜索每轮提交 12 路并发，再碰它一次就是再闪退一次，
                  * 所以从提交列表里直接摘掉，并在本轮日志里留一行痕迹。
                  */
-                if (core.GuardBreaker.blocked(s)) {
+                if (core.Jars.isGuardSite(s) && core.GuardBreaker.blocked(s)) {
                     guardSkipped++;
                     continue;
                 }

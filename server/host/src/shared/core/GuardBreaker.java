@@ -15,14 +15,16 @@ import org.json.JSONObject;
  * 载荷里的坑修不完（这轮修掉 HTML 建节点那族，仍有残余点位），所以需要一层
  * "崩了也只崩一个源"的兜底。
  *
- * <p>归因办法：{@link SearchTrace} 在每次调用前已经 fsync 了
- * {@code call <site>.<action>} 面包屑，正常返回再写 {@code call-ok}。
- * 进程被信号收走时最后一条没有配对的 {@code call} 就是嫌疑点。
- * 启动时读一次尾巴 → 记一笔 → 该源标 blocked，之后聚合搜索直接跳过它，
- * 单独点它的首页/详情会拿到一句人话错误，而不是再赌一次命。
+ * <p>归因办法：Guard 源调用前/成功后写 {@code gcall}/{@code gcall-ok}（成功无条件写，
+ * 不受 verbose 限制）；进程被信号收走时最后一条未配对的 {@code gcall} 就是嫌疑点。
+ * 普通源只写排障用的 {@code call}/{@code call-ok}，不参与熔断（2026-12-17：
+ * 默认 trace=1 不写 call-ok，曾把肥猫/豆瓣/_shell 的正常关闭误判成崩溃）。
+ * 启动时读一次尾巴 → 记一笔；连续两次独立启动都留下未配对 gcall 才标 blocked，
+ * 之后聚合搜索直接跳过它，单独点它的首页/详情会拿到一句人话错误。
  *
- * <p>恢复：{@code POST /api/debug/guard-breaker {"site":"X","clear":true}}，
- * 或 {"all":true} 全清。计数保留，方便"再崩一次就再禁"。
+ * <p>恢复：设置 → 诊断中心 → 体检 → 熔断，或
+ * {@code POST /api/debug/guard-breaker {"site":"X","clear":true}} / {"all":true}；
+ * 解禁同时清零计数与试用标记，避免解禁后一次重启立刻又被封。
  */
 public final class GuardBreaker {
 
@@ -68,6 +70,23 @@ public final class GuardBreaker {
           store0.put("sites", new JSONObject());
           save(store0);
         }
+        /*
+         * 旧版本（1.5.12/1.5.13 早期修复前）把任何源都写进了同一个表：
+         * 肥猫 AppDrama2、豆瓣、_shell 都在里面。新逻辑只认 Guard 源，
+         * 启动时把非 Guard 条目清掉，避免旧 blocked 记录继续挡人。
+         */
+        JSONObject oldSites = store0.optJSONObject("sites");
+        if (oldSites != null) {
+          boolean removed = false;
+          for (java.util.Iterator<String> it = oldSites.keys(); it.hasNext(); ) {
+            String k = it.next();
+            if (!core.Jars.isGuardSite(k)) {
+              it.remove();
+              removed = true;
+            }
+          }
+          if (removed) save(store0);
+        }
         String tail = readTail();
         if (tail.isEmpty()) return null;
         String pending = pendingOp(tail);
@@ -106,8 +125,9 @@ public final class GuardBreaker {
         save(store);
         LogBuffer.warn("guard", "上次进程在「" + site + " · " + action + "」中异常退出（第 "
                 + count + " 次）" + (block ? "，已自动禁用该源" : "，暂不禁用（连续两次才禁用）")
-                + "；恢复/解禁：POST /api/debug/guard-breaker {\"site\":\""
-                + site + "\",\"clear\":true}");
+                + "；恢复：设置 → 诊断中心 → 体检 → 熔断 → 解禁"
+                + "（POST /api/debug/guard-breaker {\"site\":\"" + site
+                + "\",\"clear\":true}）");
         System.err.println("[guard] crash-attributed " + site + " (x" + count
                 + (block ? "), blocked" : "), recorded only"));
         JSONObject r = new JSONObject();
@@ -238,6 +258,7 @@ public final class GuardBreaker {
          */
         e.put("blocked", false);
         e.put("count", 0);
+        e.put("trial", false);
         save(store);
         LogBuffer.info("guard", "已解禁源 " + site + "（计数已清零）");
         return true;
@@ -257,14 +278,21 @@ public final class GuardBreaker {
         if (sites != null) {
           for (java.util.Iterator<String> it = sites.keys(); it.hasNext(); ) {
             JSONObject e = sites.optJSONObject(it.next());
-            if (e != null && e.optBoolean("blocked", false)) {
+            if (e == null) continue;
+            boolean touched = e.optBoolean("blocked", false) || e.optInt("count", 0) > 0
+                    || e.optBoolean("trial", false);
+            if (touched) {
+              // 与单源 clear() 统一：全部解禁也把计数与 trial 清零，
+              // 否则解禁后一次重启又会立刻 count=3 重新封（2026-12-17 复现）。
               e.put("blocked", false);
+              e.put("count", 0);
+              e.put("trial", false);
               n++;
             }
           }
         }
         save(store);
-        if (n > 0) LogBuffer.info("guard", "已解禁全部熔断源（" + n + " 个）");
+        if (n > 0) LogBuffer.info("guard", "已全部解禁（" + n + " 条记录，计数已清零）");
         return n;
       } catch (Throwable t) {
         return 0;
@@ -336,11 +364,15 @@ public final class GuardBreaker {
   }
 
   /**
-   * 找最后一条"没有配对"的 {@code call site.action}。
+   * 找最后一条"没有配对"的 Guard 调用 {@code gcall site.action}。
    *
    * <p>只看最后一条 {@code boot} 之后的行：boot 线是我自己写的分隔符，
    * 用来保证同一处崩溃不会被下一次启动重复计数。
    * 行格式由 {@link SearchTrace#mark} 决定：{@code <时间> <线程> <内容>}。
+   *
+   * <p>★ 只解析 {@code gcall}（Guard 源专属）：普通源的 {@code call/call-ok/call-throw}
+   * 只是排障面包屑，不参与熔断；而且默认 trace=1 不写 call-ok，若把普通 call 当
+   * 崩溃证据，正常关闭 App 后重启两次就会误禁肥猫等普通源（2026-12-17 复现）。
    */
   private static String pendingOp(String tail) {
     String[] lines = tail.split("\n");
@@ -354,11 +386,14 @@ public final class GuardBreaker {
       if (l.isEmpty()) continue;
       int sp = l.indexOf(' ', l.indexOf(' ') + 1);
       String what = sp < 0 ? l : l.substring(sp + 1);
-      if (what.startsWith("call ")) {
-        pending = what.substring(5).trim();
-      } else if (what.startsWith("call-ok ") || what.startsWith("call-throw ")) {
-        String op = what.startsWith("call-ok ") ? what.substring(8) : what.substring(11);
+      if (what.startsWith("gcall ")) {
+        pending = what.substring(6).trim();
+      } else if (what.startsWith("gcall-ok ") || what.startsWith("gcall-throw ")) {
+        String op = what.startsWith("gcall-ok ") ? what.substring(9) : what.substring(12);
         op = op.trim();
+        // gcall-throw 行尾还带异常 toString（含空格）：只取站点.动作 这一段
+        int gap = op.indexOf(' ');
+        if (gap > 0) op = op.substring(0, gap);
         if (pending != null && pending.equals(op)) pending = null;
       }
     }

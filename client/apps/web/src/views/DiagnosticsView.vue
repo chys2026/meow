@@ -10,7 +10,7 @@
  * 不在这里做任何写操作（重置健康/清缓存仍在设置页，需用户确认）。
  */
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { apiBase, getLastConfigImport } from '@/api'
 import { listTraces, type TraceRecord } from '@/trace'
 import { meowDoctor, type DoctorCheck } from '@/ai/traceTools'
@@ -18,6 +18,7 @@ import { readClientLogs, readEvents } from '@/api/logs'
 import { iosCopyText, iosSaveUrl } from '@/api/nativeBridge'
 
 const router = useRouter()
+const route = useRoute()
 
 /** 诊断包导出的可见反馈：WKWebView 里点下载没反应时，用户至少知道发生了什么 */
 const bundleMsg = ref('')
@@ -672,6 +673,13 @@ async function loadNet(): Promise<void> {
 }
 
 onMounted(() => {
+  // 播放失败页的「去诊断中心解禁」会带 ?tab=doctor 直达体检页签
+  if (String(route.query.tab || '') === 'doctor') {
+    tab.value = 'doctor'
+    void runDoctor()
+    void loadGuard()
+    return
+  }
   void loadTraces()
   void loadMetrics()
 })
@@ -744,7 +752,10 @@ async function checkAll(): Promise<void> {
     const bads = checks.value.filter((c) => !c.ok)
     const fails = traces.value.filter((t) => !t.ok)
     const noNet = netProbes.value.filter((p) => p.trusted === 'none')
-    if (noNet.length) {
+    const blocked = guardState.value?.blocked || 0
+    if (blocked > 0) {
+      summary.value = `有 ${blocked} 个加密源处于熔断状态（调用中崩溃被暂停）；到「体检」页签底部「熔断」区点「解禁」可恢复。`
+    } else if (noNet.length) {
       summary.value = `网络有问题：${noNet.length} 个网站解析不出来，先检查 Wi-Fi / 流量，再看「网络」页签。`
     } else if (bads.length) {
       summary.value = `体检有 ${bads.length} 项异常（${bads.slice(0, 2).map((c) => c.title).join('、')}），按「体检」页签的红字逐项处理。`
@@ -1049,6 +1060,9 @@ async function copyDoctor(): Promise<void> {
           >
             全部解禁
           </button>
+          <span class="text-[11px] text-ink-3">
+            只针对加密 Guard 源（调用中崩溃 2 次才暂停）；解禁会清零次数
+          </span>
           <span v-if="guardMsg" class="text-[11px] text-ok">{{ guardMsg }}</span>
           <span class="text-[11px] text-ink-3">
             {{ guardState.blocked }} 个已禁用 / 共 {{ guardState.sites.length }} 条记录

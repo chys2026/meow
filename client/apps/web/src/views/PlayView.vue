@@ -1622,6 +1622,14 @@ function openPlaybackGuide() {
   void router.push({ name: 'settings', query: { help: '1', topic: 'playback' } })
 }
 
+/** 错误页文案是不是 Guard 源被熔断——给「去诊断中心解禁」直达按钮用 */
+const guardBlockedError = computed(() =>
+  /已自动禁用|已崩溃 \d+ 次/.test(`${error.value} ${playError.value}`),
+)
+function openGuardDiagnostics() {
+  void router.push({ name: 'diagnostics', query: { tab: 'doctor' } })
+}
+
 /** 播放器报错 */
 /** 当前环境能用原生播放器（仅 TV 壳） */
 const canUseNative = computed(() => {
@@ -4903,6 +4911,13 @@ onBeforeUnmount(() => {
             @click="switchToNextLine"
           >
             切换到「{{ nextLineCandidate.name }}」
+          </button>
+          <button
+            v-if="guardBlockedError"
+            class="rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent hover:bg-accent-dim"
+            @click="openGuardDiagnostics"
+          >
+            去诊断中心解禁
           </button>
           <button
             class="rounded-md bg-white/10 px-4 py-2 text-sm transition hover:bg-white/16"

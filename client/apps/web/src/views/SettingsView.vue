@@ -176,7 +176,7 @@ import {
 // 片库的配置与增删改已挪到「片库」页本身（设置页只管应用行为，
 // 不管内容来源）；这里只剩离线缓存的列表与删除。
 import { controlCache, invalidateTranscodeProbe, listCache } from '@/api/library'
-import { fetchHealthState, probeSites, resetHealth, setSitesDisabled } from '@/api/health'
+import { clearGuardBreaker, fetchHealthState, fetchGuardBreaker, probeSites, resetHealth, setSitesDisabled } from '@/api/health'
 import type { Site } from '@/api/types'
 import { listFavorites } from '@/stores/favorites'
 import {
@@ -2087,13 +2087,13 @@ const sourceHealthMsg = ref('')
 async function resetSourceHealth() {
   if (
     !(await confirmDialog(
-      '重置所有源的健康记录？\n\n会清掉"跳过/降档/降级"标记，下次搜索全部源重新参与（更慢但更全）。',
+      '重置所有源的健康记录？\n\n会清掉"跳过/降档/降级"标记，并解除全部加密 Guard 源的熔断（计数清零），下次搜索全部源重新参与（更慢但更全）。',
     ))
   )
     return
   try {
     await resetHealth()
-    sourceHealthMsg.value = '已重置源健康，下次搜索全部源重新参与'
+    sourceHealthMsg.value = '已重置源健康与熔断记录，下次搜索全部源重新参与'
     await Promise.all([store.refreshSites(), loadHealthDetail()])
   } catch (e: any) {
     sourceHealthMsg.value = `重置失败：${e?.message || e}`
@@ -2696,6 +2696,35 @@ const probing = ref(false)
  * 站点表才是"有哪些源"的真源，state 只记"调过的源"。
  */
 const healthDetailMap = ref<Record<string, { streak: number; lastOkAt: number; lastFailAt: number }>>({})
+/**
+ * GuardBreaker 熔断状态（/api/debug/guard-breaker）：只有加密 Guard 源会被熔断，
+ * 和上面的 HealthRoutes 是两套独立状态，必须单独拉取合并展示。
+ */
+const guardBreakerMap = ref<Record<string, { count: number; lastAction: string; blocked: boolean; trial: boolean }>>({})
+const guardBusy = ref('')
+
+function guardOf(s: Site) {
+  return guardBreakerMap.value[s.key] || null
+}
+
+/** 解禁单个 Guard 源（后端同时把 count 清零）。 */
+async function clearGuardForSite(s: Site) {
+  guardBusy.value = s.key
+  healthMsg.value = ''
+  try {
+    const ok = await clearGuardBreaker(s.key)
+    healthMsgOk.value = ok
+    healthMsg.value = ok
+      ? `已解禁 ${s.name || s.key}（崩溃计数已清零）`
+      : '解禁失败：没有这条熔断记录'
+    await Promise.all([store.refreshSites(), loadHealthDetail()])
+  } catch (e: any) {
+    healthMsgOk.value = false
+    healthMsg.value = `解禁失败：${e?.message || String(e)}`
+  } finally {
+    guardBusy.value = ''
+  }
+}
 
 /** 时间戳转"几分钟前"，0 显示成"—" */
 function ago(at: number): string {
@@ -2721,6 +2750,16 @@ async function loadHealthDetail() {
   } catch {
     /* state 拿不到不影响列表：/api/sites 那份已经够渲染 */
   }
+  try {
+    const g = await fetchGuardBreaker()
+    const gm: Record<string, { count: number; lastAction: string; blocked: boolean; trial: boolean }> = {}
+    for (const r of g.sites || []) {
+      gm[r.site] = { count: r.count, lastAction: r.lastAction, blocked: r.blocked, trial: r.trial }
+    }
+    guardBreakerMap.value = gm
+  } catch {
+    guardBreakerMap.value = {}
+  }
 }
 
 /**
@@ -2733,6 +2772,9 @@ async function loadHealthDetail() {
  * 用户看到 "229/270 降级" 会以为全线崩溃，实际一个都没坏。
  */
 function healthLabel(s: Site): string {
+  const g = guardOf(s)
+  if (g?.blocked) return '已熔断'
+  if (g?.trial) return '熔断试用中'
   const h = s.health
   if (!h) return '未探测'
   if (h.disabled) return '已停用'
@@ -2754,6 +2796,9 @@ function healthLabel(s: Site): string {
 }
 
 function healthClass(s: Site): string {
+  const g = guardOf(s)
+  if (g?.blocked) return 'bg-hot/15 text-hot'
+  if (g?.trial) return 'bg-warn/15 text-warn'
   const h = s.health
   if (!h || (h.ok === 0 && h.fail === 0 && !h.disabled)) return 'bg-card text-ink-3'
   if (h.disabled) return 'bg-hot/15 text-hot'
@@ -2769,9 +2814,14 @@ function healthClass(s: Site): string {
 
 /** 每站一行的补充信息：优先显示最近错误，没有错误就显示成败次数 */
 function healthDetail(s: Site): string {
+  const g = guardOf(s)
   const h = s.health
+  const counts = h ? `成功 ${h.ok} / 失败 ${h.fail}` : '还没有调用过'
+  if (g && (g.blocked || g.trial)) {
+    const base = `调用崩溃 ${g.count} 次 · ${g.lastAction || '?'}`
+    return h ? `${base} · ${counts}` : base
+  }
   if (!h) return '还没有调用过'
-  const counts = `成功 ${h.ok} / 失败 ${h.fail}`
   if (h.lastError) return `${counts} · ${h.lastError}`
   return counts
 }
@@ -12032,6 +12082,15 @@ onBeforeUnmount(() => {
               @click="toggleSiteDisabled(s)"
             >
               {{ healthBusy === s.key ? '…' : s.health?.disabled ? '恢复' : '停用' }}
+            </button>
+            <button
+              v-if="guardOf(s)?.blocked || guardOf(s)?.trial"
+              class="shrink-0 rounded px-2 py-0.5 text-[11px] text-accent transition hover:bg-accent/15 disabled:opacity-40"
+              :disabled="guardBusy === s.key"
+              title="解除加密 Guard 源崩溃熔断（POST /api/debug/guard-breaker，计数清零）"
+              @click="clearGuardForSite(s)"
+            >
+              {{ guardBusy === s.key ? '…' : '解禁' }}
             </button>
             <button
               class="shrink-0 rounded px-2 py-0.5 text-[11px] text-ink-3 transition hover:bg-hot/15 hover:text-hot disabled:opacity-40"

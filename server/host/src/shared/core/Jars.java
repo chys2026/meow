@@ -400,6 +400,7 @@ public final class Jars {
              * 导入后首页请求超时，服务端日志只有 [req] 没有下文）。
              */
             GENERATION.incrementAndGet();
+            GUARD_SITE_CACHE.clear();
             synchronized (Jars.class) {
                 STATUS.clear();
             }
@@ -735,6 +736,7 @@ public final class Jars {
      */
     public static void invalidateClassCache() {
         GENERATION.incrementAndGet();
+        GUARD_SITE_CACHE.clear();
     }
 
     /**
@@ -931,6 +933,37 @@ public final class Jars {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    /** site → 是否加密 Guard 源。类加载/站点表变化时失效（reload / invalidateClassCache）。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> GUARD_SITE_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * 这个站点是不是加密 Guard 源（支持 {@code #n} 多实例）。
+     *
+     * <p>GuardBreaker 的崩溃熔断只允许作用于 Guard 源：普通 jar / drpy / 原生源
+     * 崩了不该被「当前设备已崩溃 N 次」挡掉（2026-12-17 实测肥猫 AppDrama2、
+     * 豆瓣、_shell 都被误禁）。判据与 forwardGuard 同源：类由 Guard 解出的
+     * payload loader 加载才算。
+     */
+    public static boolean isGuardSite(String site) {
+        if (site == null || site.isEmpty()) return false;
+        Boolean hit = GUARD_SITE_CACHE.get(site);
+        if (hit != null) return hit;
+        boolean yes = false;
+        try {
+            String base = site;
+            int hash = base.indexOf('#');
+            if (hash > 0) base = base.substring(0, hash);
+            if (!base.isEmpty()) {
+                Class<?> c = loadForSite(base, "com.github.catvod.spider." + base);
+                yes = c != null && isGuardPayloadClass(c);
+            }
+        } catch (Throwable ignored) {
+        }
+        GUARD_SITE_CACHE.put(site, yes);
+        return yes;
     }
 
     // ---------------------------------------------------------------- 内部

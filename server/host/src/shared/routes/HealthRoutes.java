@@ -922,7 +922,14 @@ public final class HealthRoutes {
             }
         } catch (Throwable ignored) {
         }
-        core.LogBuffer.info("health", "手动重置源健康记录 " + n + " 条");
+        // 重置源健康同时解除 GuardBreaker 熔断（含计数），否则用户在
+        // 「站点明细」点重置后仍被「已自动禁用」挡住（2026-12-17）。
+        int cleared = 0;
+        try {
+            cleared = core.GuardBreaker.clearAll();
+        } catch (Throwable ignored) {
+        }
+        core.LogBuffer.info("health", "手动重置源健康记录 " + n + " 条，解除熔断 " + cleared + " 条");
     }
 
     public static synchronized void saveQuietly() {

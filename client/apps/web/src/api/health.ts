@@ -115,3 +115,38 @@ export async function setSitesDisabled(
 export async function resetHealth(): Promise<{ ok: boolean }> {
   return request('/api/health/reset', { method: 'POST' })
 }
+
+
+/** GuardBreaker 崩溃熔断：单个源的状态（`/api/debug/guard-breaker`）。 */
+export interface GuardBreakerSite {
+  site: string
+  count: number
+  lastAction: string
+  at: number
+  ageMs: number
+  blocked: boolean
+  recoverable: boolean
+  trial: boolean
+}
+
+export interface GuardBreakerState {
+  sites: GuardBreakerSite[]
+  blocked: number
+  retryAfterMs: number
+  lastCrash: GuardBreakerSite | null
+}
+
+/** 读取熔断快照（只读）。 */
+export async function fetchGuardBreaker(): Promise<GuardBreakerState> {
+  const j = await request<{ state?: GuardBreakerState }>('/api/debug/guard-breaker')
+  return j.state || { sites: [], blocked: 0, retryAfterMs: 0, lastCrash: null }
+}
+
+/** 解禁单个源（后端同时清零崩溃计数）。 */
+export async function clearGuardBreaker(site: string): Promise<boolean> {
+  const j = await request<{ cleared?: boolean }>('/api/debug/guard-breaker', {
+    method: 'POST',
+    body: { site, clear: true },
+  })
+  return !!j.cleared
+}
