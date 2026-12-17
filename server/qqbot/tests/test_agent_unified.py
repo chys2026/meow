@@ -332,11 +332,11 @@ class ModelFirstTest(unittest.TestCase):
         )
         with patch("meowbot.engine.llm.chat", side_effect=fake_chat), \
              patch.object(self.engine.toolbox, "run", return_value=web_fetch_result):
-            answer = self.engine.answer("g", "u", "应用作者是谁，开源项目还有哪些")
+            answer = self.engine.answer("g", "u", "怎么安装应用")
 
         self.assertEqual(answer.meta.get("faq_guard"), "skipped_external")
         self.assertIn("meow-sources-hub", answer.text)
-        self.assertNotIn("GPL-3.0-only", answer.text)
+        self.assertNotIn("按你的设备选一条路装", answer.text)
         self.assertIn("https://github.com/upchr?tab=repositories", answer.text)
         self.assertNotIn("example.com", answer.text)
 

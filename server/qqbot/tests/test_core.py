@@ -223,6 +223,11 @@ class FactsTest(unittest.TestCase):
         self.assertIsNone(facts.answer("怎么离线下载"))
         self.assertIsNone(facts.answer("下载整季怎么用"))
         self.assertIsNone(facts.answer("缓存下载在哪里看"))
+        # 问“作者开源了什么项目”不是问许可证；下载失败是排障
+        self.assertIsNone(facts.answer("作者都开源了什么项目"))
+        self.assertIsNone(facts.answer("应用作者是谁，开源项目还有哪些"))
+        self.assertIsNone(facts.answer("下载失败怎么办"))
+        self.assertIn("GPL-3.0", facts.answer("猫窝是开源的吗"))
 
     def test_doc_url(self):
         config = Config.from_env(require_credentials=False)
