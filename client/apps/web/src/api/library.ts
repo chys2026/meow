@@ -3,7 +3,7 @@ import { apiBase, isDesktop, request } from './index'
 /**
  * 本地 / NAS 片库的前端接口。
  *
- * 后端把 WebDAV 目录映射成「目录 → 文件」两级结构，不伪装成 spider 的五方法：
+ * 后端把 WebDAV / SMB / 本地 / Alist 目录映射成「目录 → 文件」两级结构，不伪装成 spider 的五方法：
  * 片库没有在线源那种 vod_id / play_from 语义，硬套会让播放页充满特判。
  * 浏览沿用同一套 UI，但数据从 `/api/library` 取。
  */
@@ -21,11 +21,15 @@ export interface LibraryEntry {
 export interface LibraryInfo {
   id: string
   name: string
-  /** webdav | smb | local（alist 尚未实现） */
+  /** webdav | smb | local | alist（alist = Alist / OpenList，走 JSON 接口） */
   type: string
   base: string
   user: string
   hasPass: boolean
+  /** Alist/OpenList 是否已保存令牌（真值不回显） */
+  hasToken?: boolean
+  /** 仅在保存/测试/浏览的表单里提交；后端不回显 */
+  token?: string
   root: string
   /** SMB 域账号的域；其它类型为空串 */
   domain?: string
@@ -99,7 +103,7 @@ export async function testLibrary(
 }
 
 /**
- * 保存前浏览候选片库（#5）：SMB/WebDAV 填完地址先列目录再选 root。
+ * 保存前浏览候选片库（#5）：SMB/WebDAV/Alist 填完地址先列目录再选 root。
  * 失败返回 `{ok:false,msg}`（后端已翻译成中文成因），不抛异常。
  */
 export async function browseLibrary(

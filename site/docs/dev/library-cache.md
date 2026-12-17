@@ -5,7 +5,7 @@
 
 | 域 | 代码入口 | 说明 |
 |---|---|---|
-| 片库核心 | `server/host/src/shared/core/Library.java` | WebDAV / SMB / 本地目录三种类型的列举、探测与路径校验 |
+| 片库核心 | `server/host/src/shared/core/Library.java` | WebDAV / SMB / 本地目录 / Alist(OpenList) 四种类型的列举、探测与路径校验 |
 | 片库路由 | `server/host/src/shared/routes/LibraryRoutes.java` | `/api/webdav`、`/api/library`、`/api/library/stream` |
 | 缓存核心 | `server/host/src/shared/core/VideoCache.java` | 分片落盘、清单本地化、配额淘汰、批次、弹幕缓存 |
 | 缓存路由 | `server/host/src/shared/routes/CacheRoutes.java` | `/api/cache/*`、导出与合并 |
@@ -21,9 +21,11 @@
 
 ## 零、结论先行
 
-1. **片库支持三种类型**：`webdav`、`smb`、`local`（`Library.java:178-185`，前端类型表见
-   `components/library/LibraryAddDialog.vue` 的 `TYPES`）。弹框另列了一个**置灰的「Alist网页」选项**作提示：
-   没有独立的 AList 协议实现，AList 自带 WebDAV，按 `webdav` 填 `http://主机:5244/dav` 即可。
+1. **片库支持四种类型**：`webdav`、`smb`、`local`、`alist`（前端类型表见
+   `components/library/LibraryAddDialog.vue` 的 `TYPES`）。`alist` 是 **Alist / OpenList**
+   （同一套 v3 API）：走 `/api/fs/list`、`/api/fs/get` 与 `/d/<path>?sign=`，不依赖它们可选开启的
+   WebDAV；账号密码登录换 token（原样放 `Authorization` 头，进程内缓存 12h）或直接填后台令牌，
+   公开目录可空着走游客。
 2. **片库不注册进 `SITES`**，因此不参与搜索/直播的全量扇出，也不进健康降级；
    代价是详情与播放走片库自己的端点，不复用 `/api/{site}/detail`（`ApiServer.java:1455-1468`）。
 3. **元数据只有在线刮削一条路**：仓库没有 `.nfo` 解析器，也没有同目录图片约定
@@ -35,17 +37,18 @@
 
 ---
 
-## 一、片库：三种协议，一个片库层
+## 一、片库：四种接入方式，一个片库层
 
-### 1.1 三种类型的分工
+### 1.1 四种类型的分工
 
 | 类型 | `base` 写法 | `root` 含义 | 实现 |
 |---|---|---|---|
 | `webdav` | `http(s)://主机:端口/路径/` | 库根下的子目录 | `listWebdav`（`Library.java:187`） |
 | `smb` | `smb://主机/共享名` | 共享内子目录 | `listSmb`（`Library.java:378`） |
 | `local` | 后端所在机器的绝对路径 | 该路径下的子目录 | `listLocal`（`Library.java:232`） |
+| `alist` | `http(s)://主机:5244` | Alist 里的根目录（如 `/阿里云盘/电影`） | `listAlist`（`Library.java`） |
 
-三条分支对外返回同一形状：`{ok, dirs:[...], files:[...]}`，条目字段是
+四条分支对外返回同一形状：`{ok, dirs:[...], files:[...]}`，条目字段是
 `name / path / dir / size / type / mtime`。`path` 一律是**相对库根**的路径，
 前端不需要区分协议（`Library.java:310-317` 的 `relLocal` 注释明确要求与 WebDAV 保持一致）。
 
@@ -60,6 +63,9 @@
   缺失或为空串时沿用旧值（`Library.java:84-110`）。踩过的表现：删掉 A 库时把 B、C 一起提交，
   没带 `pass`，其余库全部 401。
 - 对外输出一律抹掉密码（`Library.java:120-138`），设置页/片库页看不到明文。
+- **令牌同密码语义**：`token` 缺失或为空串沿用旧值，`publicConfig` 只回 `hasToken` 不回真值；
+  编辑态表单里密码/令牌留空时，`fillSecrets()` 按 `id` 回填已保存的密钥，
+  让「测试连接 / 浏览目录」与保存后的行为一致（否则编辑页测连必然假装 401）。
 
 ### 1.3 WebDAV：PROPFIND + 手写切片
 
@@ -109,6 +115,20 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
 > **"这个根从哪来"另有一份设计**：fnOS 授权目录（`TRIM_DATA_ACCESSIBLE_PATHS`）、
 > 四端目录树选择、根去重规则见 [本地目录片库与目录树](./library-local-browse.md)（设计稿）。
 
+### 1.5.1 Alist / OpenList：JSON 接口
+
+- 列目录 `POST /api/fs/list {path, password, page, per_page: 500}`，按 `has_more`/`total`
+  翻页（最多 40 页）；条目取 `name/size/is_dir/modified`，输出的 `path` 仍**相对库根**。
+- 鉴权：显式 `token`（后台「设置 → 其他」里的令牌）优先；否则 `user/pass` 走
+  `POST /api/auth/login` 换 token，进程内缓存 12h（AList 对登录失败按 IP 限流，不能每次列目录都登录）；
+  401 时强制重登一次，显式令牌不重试。游客可空 token，`Guest user is disabled` 会翻成
+  「请填账号密码或后台令牌」。
+- 路径：`alistFullPath()` 拼 `root + rel` 并拒绝 `..` 段（防越出库根）。
+- 播放：`alistFileUrl()` 现取 `POST /api/fs/get → data.sign`，拼 `/d/<path>?sign=`（sign 有时效，
+  不能长期缓存）；路由 `sendAlistLibraryFile()` 交给 `pipeUpstreamHttp()`，与 WebDAV 共用
+  Range 透传代理——不让浏览器直连 Alist（CORS + sign 过期 + 内网 HTTP 混合内容）。
+- 探测与转码与 SMB 同路：走内部回环 `/api/library/stream`（Range 正常转发）。
+
 ### 1.6 路由与 Range
 
 | 路由 | 方法 | 行为 |
@@ -116,7 +136,7 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
 | `/api/webdav` | POST | 通用 WebDAV 转发（同步/备份用），回 `{ok,status,body}` |
 | `/api/library` | GET | 不带 `lib`：配置 + 每个库的顶层目录；带 `lib&path`：列目录 |
 | `/api/library` | GET | `?action=strm&lib&path`：读 `.strm` 里的首个 http(s) 地址 |
-| `/api/library` | POST | 保存整表；`?action=test` 测试连接（成功带顶层目录）；`?action=browse` 保存前浏览候选 SMB/WebDAV 目录 |
+| `/api/library` | POST | 保存整表；`?action=test` 测试连接（成功带顶层目录）；`?action=browse` 保存前浏览候选 SMB/WebDAV/Alist 目录 |
 | `/api/library/stream` | GET | 片库文件流，`lib&path`，Range 透传；`.strm` 302 到 `/api/proxy/stream` |
 
 - 三个片库路由在 `ApiServer.java:1455-1468` 显式注册，且 `path.startsWith("/api/library/")`
@@ -125,13 +145,13 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
   不拖垮整页（`LibraryRoutes.java:189-217`）。库多时这就是 N 次网络往返。
 - `/api/library?scrape=1` 只是把 `scrape: true` 塞回响应（`LibraryRoutes.java:222-226`），
   **不返回元数据**；真正的刮削由前端另调 `/api/scrape`。
-- Range 三套实现，语义一致但来源不同：WebDAV 原样转发 `Range` 并透传 `Content-Range`
-  （`LibraryRoutes.java:301-329`）；本地目录自己解析单段范围（支持 `bytes=a-b` 与 `bytes=-N`，
+- Range 四套实现，语义一致但来源不同：WebDAV 与 Alist 共用 `pipeUpstreamHttp()` 原样转发 `Range`
+  并透传 `Content-Range`（`LibraryRoutes.java`）；本地目录自己解析单段范围（支持 `bytes=a-b` 与 `bytes=-N`，
   越界回 416，`LibraryRoutes.java:386-418`）；SMB 用 `File.read(buffer, offset)` 随机读
   （`LibraryRoutes.java:470-515`）。
 - **WebDAV 分支在拼 URL 前必须挡 `..`**：OkHttp 的 `HttpUrl` 会做 dot-segment 归一化，
   `path=../../secret.mp4` 会被拼成库根之外的地址（`LibraryRoutes.java:248-264`，
-  安全审计 H13 的实测结论）。本地/SMB 各自有前缀校验，只有 WebDAV 是字符串拼接。
+  安全审计 H13 的实测结论）。本地/SMB 各自有前缀校验，Alist 由 `alistFullPath()` 显式拒绝 `..` 段。
 - 本地/SMB 的流都带 `Accept-Ranges: bytes`；`Content-Type` 按扩展名映射，
   mkv 是 `video/x-matroska`、ts 是 `video/mp2t`（`Library.java:351-364`）。
 - **`.strm`（#6）**：文件内容是一行 http(s) 直链，不是媒体字节。`action=strm`
@@ -139,8 +159,8 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
   转码走 `tryTranscode` 而非片库 `tryLibraryTranscode`，`fetchProbeRoute` 跳过 ——
   ffprobe 读文本没有编码）。直接请求 `/api/library/stream?...strm` 会 302 到代理，
   老客户端也能播。`api/library.ts` 的 `VIDEO_EXT` 把 `strm` 纳入视频条目。
-- **保存前浏览（#5）**：`action=browse` 接受未保存的 `{lib}` + `path`，SMB/WebDAV
-  复用同一套 `listSmb`/`listWebdav`。失败统一走 `Library.explain()` 翻成
+- **保存前浏览（#5）**：`action=browse` 接受未保存的 `{lib}` + `path`，SMB/WebDAV/Alist
+  复用同一套 `listSmb`/`listWebdav`/`listAlist`。失败统一走 `Library.explain()` 翻成
   "找不到主机 / 端口不通 / 账号密码不对 / 共享名不存在 / 超时"，
   不把 jcifs/OkHttp 的英文栈甩给用户。
 - `/api/webdav` 的响应体超过 **20 万字符**截断（`LibraryRoutes.java:143`），给"备份文件列表"定的，片库不经过它。

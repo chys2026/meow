@@ -99,11 +99,13 @@ public final class Library {
         // 踩过：删掉 A 库时把 B、C 一起提交，没带 pass 导致其余库全部失去密码，
         // 表现为「删了一个库，别的库开始 401」。
         java.util.Map<String, String> oldPass = new java.util.HashMap<>();
+        java.util.Map<String, String> oldToken = new java.util.HashMap<>();
         JSONArray prev = loadConfig().optJSONArray("libs");
         for (int i = 0; prev != null && i < prev.length(); i++) {
             JSONObject x = prev.optJSONObject(i);
             if (x == null) continue;
             oldPass.put(x.optString("id", ""), x.optString("pass", ""));
+            oldToken.put(x.optString("id", ""), x.optString("token", ""));
         }
         // 只保留认识的字段，避免前端把无关东西写进磁盘
         JSONArray clean = new JSONArray();
@@ -125,6 +127,10 @@ public final class Library {
             String pass = x.optString("pass", "");
             if (pass.isEmpty()) pass = oldPass.getOrDefault(id, "");
             if (!pass.isEmpty()) o.put("pass", pass);
+            // Alist/OpenList 令牌同密码语义：留空 = 不改，避免编辑其它字段时被清掉
+            String tok = x.optString("token", "");
+            if (tok.isEmpty()) tok = oldToken.getOrDefault(id, "");
+            if (!tok.isEmpty()) o.put("token", tok);
             o.put("root", normalizeRoot(x.optString("root", "")));
             if (x.has("domain")) o.put("domain", x.optString("domain", ""));
             else o.put("domain", "");
@@ -220,11 +226,39 @@ public final class Library {
             o.put("base", x.optString("base", ""));
             o.put("user", x.optString("user", ""));
             o.put("hasPass", !x.optString("pass", "").isEmpty());
+            o.put("hasToken", !x.optString("token", "").isEmpty());
             o.put("root", x.optString("root", ""));
             o.put("domain", x.optString("domain", ""));
             out.put(o);
         }
         return out;
+    }
+
+    /**
+     * 给「未落盘的候选片库」补齐已保存的密码/令牌（编辑时前端不回显密钥）。
+     *
+     * <p>只当 id 命中已保存条目、且对应字段为空才补；未知 id 原样返回。
+     * 用于编辑页的「测试连接 / 浏览目录」：表单里密码或令牌是空的（= 不改），
+     * 直接拿去测会假装 401，补上后端存的密钥才和保存后的行为一致。
+     */
+    public static JSONObject fillSecrets(JSONObject lib) {
+        if (lib == null) return null;
+        String id = lib.optString("id", "");
+        if (id.isEmpty()) return lib;
+        try {
+            JSONObject saved = findLib(id);
+            if (saved == null) return lib;
+            JSONObject out = new JSONObject(lib.toString());
+            if (out.optString("pass", "").isEmpty() && !saved.optString("pass", "").isEmpty()) {
+                out.put("pass", saved.optString("pass", ""));
+            }
+            if (out.optString("token", "").isEmpty() && !saved.optString("token", "").isEmpty()) {
+                out.put("token", saved.optString("token", ""));
+            }
+            return out;
+        } catch (Exception e) {
+            return lib;
+        }
     }
 
     private static String safeId(String s) {
@@ -280,6 +314,7 @@ public final class Library {
      */
     public static JSONObject browse(JSONObject lib, String rel) throws Exception {
         if (lib == null) throw new IllegalArgumentException("lib required");
+        lib = fillSecrets(lib);
         String type = lib.optString("type", "webdav");
         if ("local".equals(type)) return listLocal(lib, rel);
         if ("smb".equals(type)) {
@@ -290,6 +325,7 @@ public final class Library {
              */
             return smbHasShare(lib) ? listSmb(lib, rel) : listSmbShares(lib);
         }
+        if ("alist".equals(type)) return listAlist(lib, rel);
         return listWebdav(lib, rel);
     }
 
@@ -317,6 +353,24 @@ public final class Library {
         }
         if (low.contains("timed out") || low.contains("timeout") || low.contains("sockettimeout")) {
             return "连接超时：网络不通或被防火墙拦住";
+        }
+        if (low.contains("alist")) {
+            if (low.contains("guest user is disabled")) {
+                return "Alist/OpenList 没开游客访问：请填账号密码或后台令牌";
+            }
+            if (low.contains("password") || low.contains("login") || low.contains("401")
+                    || low.contains("token")) {
+                return "Alist/OpenList 账号、密码或令牌不对";
+            }
+            if (low.contains("no permission") || low.contains("403") || low.contains("forbidden")) {
+                return "Alist/OpenList 没有该目录的权限";
+            }
+            if (low.contains("404") || low.contains("not found") || low.contains("不存在")) {
+                return "Alist/OpenList 目录不存在：检查根路径";
+            }
+            if (low.contains("connection refused") || low.contains("connectexception")) {
+                return "端口不通：Alist/OpenList 默认端口 5244";
+            }
         }
         if (low.contains("logon_failure") || low.contains("logon failure")
                 || low.contains("smbauth") || low.contains("401") || low.contains("unauthorized")) {
@@ -532,6 +586,8 @@ public final class Library {
                 } catch (Exception ignored) {
                 }
             }
+        } else if ("alist".equals(type)) {
+            data = alistReadBytes(lib, rel, maxBytes);
         } else {
             String url = joinUrl(lib.optString("base", ""),
                     lib.optString("root", "") + "/" + rel);
@@ -1013,6 +1069,246 @@ public final class Library {
                 .replace("&amp;", "&");
     }
 
+    // ------------------------------------------------------------ Alist / OpenList
+
+    /**
+     * Alist / OpenList 片库（两者 API 同源，v3 接口兼容）。
+     *
+     * <p><b>为什么另做一层而不是只让用户填 WebDAV</b>：① 不少实例没开 WebDAV，
+     * 或只对特定目录开；② 走 JSON 接口可以直接用后台「令牌」（原样放 Authorization
+     * 头，不带 Bearer）或用户名/密码登录，目录里能看到 Alist 已挂载的网盘存储
+     * （/存储名/...），与官方 App 的浏览体验一致。
+     *
+     * <p>接口（AList v3 / OpenList 实测）：
+     * <ul>
+     *   <li>POST /api/auth/login {username,password} → data.token</li>
+     *   <li>POST /api/fs/list {path,password,page,per_page} → data.content[]（has_more/total 分页）</li>
+     *   <li>POST /api/fs/get {path,password} → data.sign</li>
+     *   <li>GET /d/&lt;path&gt;?sign=... → 302 到网盘或自己吐流（Range 由 HTTP 层处理）</li>
+     * </ul>
+     * 公开目录可以完全不带 token（游客）；游客被关时才需要账号或令牌。
+     */
+    private static final long ALIST_TOKEN_TTL_MS = 12 * 60 * 60 * 1000L;
+    /**
+     * base|user|pass → {token, expireAt}。登录一次复用：AList 对登录失败有按 IP 限流，
+     * 每次列目录都去登录既慢又容易把自己锁在 429 上。
+     */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String[]> ALIST_TOKENS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String alistBase(JSONObject lib) {
+        String b = lib.optString("base", "").trim();
+        while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        if (!b.isEmpty() && !b.matches("(?i)^https?://.*")) b = "http://" + b;
+        return b;
+    }
+
+    private static String alistTokenKey(JSONObject lib) {
+        return alistBase(lib) + "|" + lib.optString("user", "") + "|" + lib.optString("pass", "");
+    }
+
+    /** 取可用 token：显式令牌 > 缓存的登录 token > 账号密码现登录；游客返回空串。 */
+    private static String alistToken(JSONObject lib, boolean force) throws Exception {
+        String explicit = lib.optString("token", "").trim();
+        if (!explicit.isEmpty()) return explicit;
+        String user = lib.optString("user", "");
+        if (user.isEmpty()) return "";
+        String key = alistTokenKey(lib);
+        long now = System.currentTimeMillis();
+        String[] cached = ALIST_TOKENS.get(key);
+        if (!force && cached != null && cached.length >= 2 && cached[0] != null
+                && !cached[0].isEmpty() && Long.parseLong(cached[1]) > now) {
+            return cached[0];
+        }
+        JSONObject body = new JSONObject()
+                .put("username", user)
+                .put("password", lib.optString("pass", ""));
+        // 登录失败不重试（allowRetry=false）：错误密码重试只会更快撞限流
+        JSONObject resp = alistRequest(lib, "/api/auth/login", body, "", false);
+        JSONObject data = resp.optJSONObject("data");
+        String token = data == null ? "" : data.optString("token", "");
+        if (token.isEmpty()) throw new IOException("AList 登录失败：响应里没有 token");
+        ALIST_TOKENS.put(key, new String[]{token, String.valueOf(now + ALIST_TOKEN_TTL_MS)});
+        return token;
+    }
+
+    /**
+     * POST 一个 Alist JSON 接口，返回完整响应对象（code/message/data）。
+     *
+     * <p>AList 的业务错误常带 HTTP 200 + JSON code≠200，所以两边都要看。
+     * 账号密码登录模式下遇到 401（token 过期/密码改了）会强制重登并重试一次；
+     * 显式令牌不重试——重试也是同一个错，直接在错误里说清楚。
+     */
+    private static JSONObject alistRequest(JSONObject lib, String api, JSONObject body,
+                                           String token, boolean allowRetry) throws Exception {
+        String url = alistBase(lib) + api;
+        okhttp3.Request.Builder rb = new okhttp3.Request.Builder()
+                .url(url)
+                .post(okhttp3.RequestBody.create(
+                        okhttp3.MediaType.parse("application/json; charset=utf-8"),
+                        body == null ? "{}" : body.toString()));
+        if (token != null && !token.isEmpty()) rb.header("Authorization", token);
+        int http;
+        String text;
+        try (okhttp3.Response resp = CLIENT.newBuilder()
+                .readTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+                .build().newCall(rb.build()).execute()) {
+            http = resp.code();
+            okhttp3.ResponseBody b = resp.body();
+            text = b == null ? "" : b.string();
+        }
+        JSONObject json;
+        try {
+            json = new JSONObject(text);
+        } catch (Exception ignored) {
+            json = null;
+        }
+        int code = json == null ? -1 : json.optInt("code", -1);
+        if (http >= 200 && http < 300 && json != null && code == 200) return json;
+        String msg = json == null ? text : json.optString("message", text);
+        String lowMsg = String.valueOf(msg).toLowerCase();
+        boolean authFail = http == 401 || code == 401
+                || lowMsg.contains("login please") || lowMsg.contains("token is expired")
+                || lowMsg.contains("invalid token");
+        if (authFail && allowRetry && lib.optString("token", "").trim().isEmpty()
+                && !lib.optString("user", "").isEmpty()) {
+            String fresh = alistToken(lib, true);
+            return alistRequest(lib, api, body, fresh, false);
+        }
+        throw new IOException("AList " + api + " 失败(" + http + "/" + code + "): " + msg);
+    }
+
+    /** 带鉴权调一个 Alist 接口（首次取 token；401 由 alistRequest 重登一次）。 */
+    private static JSONObject alistCall(JSONObject lib, String api, JSONObject body) throws Exception {
+        return alistRequest(lib, api, body, alistToken(lib, false), true);
+    }
+
+    /** 库内相对路径 → Alist 里的绝对路径（root + rel），拒绝 `..` 段（防越出库根）。 */
+    private static String alistFullPath(JSONObject lib, String rel) {
+        String r = rel == null ? "" : rel.replace('\\', '/').trim();
+        while (r.startsWith("/")) r = r.substring(1);
+        while (r.endsWith("/")) r = r.substring(0, r.length() - 1);
+        for (String seg : r.split("/")) {
+            if ("..".equals(seg)) throw new IllegalArgumentException("路径不能包含 ..");
+        }
+        String root = normalizeRoot(lib.optString("root", ""));
+        if (r.isEmpty()) return root.isEmpty() ? "/" : root;
+        return root + "/" + r;
+    }
+
+    private static JSONObject listAlist(JSONObject lib, String rel) throws Exception {
+        String full = alistFullPath(lib, rel);
+        String r = rel == null ? "" : rel.replace('\\', '/');
+        while (r.startsWith("/")) r = r.substring(1);
+        while (r.endsWith("/")) r = r.substring(0, r.length() - 1);
+        JSONArray dirs = new JSONArray();
+        JSONArray files = new JSONArray();
+
+        // 服务器单页上限 500（AList MaxPerPage）；has_more/total 决定是否翻页
+        List<JSONObject> all = new ArrayList<>();
+        int page = 1;
+        final int pageSize = 500;
+        for (int guard = 0; guard < 40; guard++) {
+            JSONObject resp = alistCall(lib, "/api/fs/list", new JSONObject()
+                    .put("path", full)
+                    .put("password", "")
+                    .put("page", page)
+                    .put("per_page", pageSize)
+                    .put("refresh", false));
+            JSONObject data = resp.optJSONObject("data");
+            JSONArray content = data == null ? null : data.optJSONArray("content");
+            int got = content == null ? 0 : content.length();
+            for (int i = 0; i < got; i++) {
+                JSONObject e = content.optJSONObject(i);
+                if (e != null) all.add(e);
+            }
+            long total = data == null ? 0 : data.optLong("total", 0);
+            boolean hasMore = data != null && data.has("has_more")
+                    ? data.optBoolean("has_more", false)
+                    : (total > 0 && all.size() < total);
+            if (got == 0) break;
+            if (total > 0 && all.size() >= total) break;
+            if (!hasMore) break;
+            page++;
+        }
+
+        for (JSONObject e : all) {
+            String name = e.optString("name", "");
+            if (name.isEmpty()) continue;
+            boolean isDir = e.optBoolean("is_dir", false);
+            JSONObject o = new JSONObject();
+            o.put("name", name);
+            o.put("path", r.isEmpty() ? name : r + "/" + name);
+            o.put("dir", isDir);
+            if (!isDir) {
+                o.put("size", e.optLong("size", 0));
+                o.put("type", guessContentType(name));
+            }
+            o.put("mtime", e.optString("modified", ""));
+            if (isDir) dirs.put(o);
+            else files.put(o);
+        }
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("dirs", dirs);
+        out.put("files", files);
+        return out;
+    }
+
+    /**
+     * 片库文件在 Alist 上的原始下载地址（/d/&lt;path&gt;?sign=...）。
+     *
+     * <p>sign 每次现取（/api/fs/get 返回）：配置了 sign_all 或目录有密码时缺 sign
+     * 会 401，且 sign 带时效，不能长期缓存。路由层拿这个地址做 HTTP 流代理，
+     * 浏览器不需要知道 token/sign（Range 也由路由层原样转发）。
+     */
+    public static String alistFileUrl(JSONObject lib, String rel) throws Exception {
+        String full = alistFullPath(lib, rel);
+        JSONObject resp = alistCall(lib, "/api/fs/get", new JSONObject()
+                .put("path", full)
+                .put("password", ""));
+        JSONObject data = resp.optJSONObject("data");
+        if (data == null) throw new IOException("AList 文件不存在：" + full);
+        if (data.optBoolean("is_dir", false)) throw new IllegalArgumentException("不是文件：" + rel);
+        String sign = data.optString("sign", "");
+        String url = joinUrl(alistBase(lib) + "/d/", full);
+        if (!sign.isEmpty()) {
+            try {
+                url += (url.contains("?") ? "&" : "?") + "sign="
+                        + URLEncoder.encode(sign, "UTF-8");
+            } catch (Exception ignored) {
+            }
+        }
+        return url;
+    }
+
+    /** 读 Alist 上的小文本（.strm / .m3u）：走上游 /d/ 流，最多 maxBytes。 */
+    private static byte[] alistReadBytes(JSONObject lib, String rel, int maxBytes) throws Exception {
+        String url = alistFileUrl(lib, rel);
+        okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url).get();
+        String token = alistToken(lib, false);
+        if (!token.isEmpty()) rb.header("Authorization", token);
+        try (okhttp3.Response resp = CLIENT.newBuilder()
+                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .build().newCall(rb.build()).execute()) {
+            if (!resp.isSuccessful()) {
+                throw new IOException("AList /d 失败(HTTP " + resp.code() + ")");
+            }
+            okhttp3.ResponseBody b = resp.body();
+            if (b == null) return new byte[0];
+            if (b.contentLength() > maxBytes) throw new IllegalArgumentException("文件过大（不是直链文件）");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            InputStream in = b.byteStream();
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > maxBytes) throw new IllegalArgumentException("文件过大（不是直链文件）");
+            }
+            return bos.toByteArray();
+        }
+    }
+
     // ------------------------------------------------------------ URL 工具
 
     public static String joinUrl(String base, String rel) {
@@ -1043,6 +1339,8 @@ public final class Library {
      * 测试连接拖慢甚至超时，浏览目录由独立的 `action=browse` 负责。
      */
     public static JSONObject test(JSONObject lib) throws Exception {
+        if (lib == null) throw new IllegalArgumentException("lib required");
+        lib = fillSecrets(lib);
         String type = lib.optString("type", "webdav");
         JSONObject out = new JSONObject();
         if ("webdav".equals(type) || "http".equals(type) || type.isEmpty()) {
