@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import intents, media
+from . import intents, llm, media
 
 log = logging.getLogger("meowbot.autoanswer")
 
@@ -574,6 +574,8 @@ class AutoAnswerer:
         self.images_store = images_store
         # 由 MeowClient 注入：async (raw, text, question, status) -> delivery
         self.sender = None
+        # 由 MeowClient 注入：读取最近群消息上下文，供语义门卫判断陈述式报障
+        self.context_provider = None
         self._pending: dict[str, Candidate] = {}
         self._lock = threading.RLock()
 
@@ -605,7 +607,7 @@ class AutoAnswerer:
             if isinstance(item, dict) and item.get("is_you") and author == candidate.user:
                 self._cancel(group, "bot_mentioned")
                 return
-        if len(text) >= 15 and not is_question(text, allow_generic=True)[0]:
+        if len(text) >= 15:
             self._cancel(group, "someone_replied")
 
     @staticmethod
@@ -741,35 +743,12 @@ class AutoAnswerer:
                 return
             self._cancel(group, "new_question")
 
-        ok, why = is_question(text, allow_generic=admin_mentioned)
-        if not ok and why == "no_topic" and self.images_store is not None:
-            cached_img, _ambiguous = self.images_store.context_images(
-                group, current_author=author
+        # 不做关键词硬判“像不像问题”：仅保留纯符号/空的兜底；
+        # 真正的意图判断在延迟结束后由模型结合群聊上下文完成（见 _gate_question）。
+        if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
+            self.decisions.record(
+                group=group, user=author, question=text, action="filtered", reason="no_text"
             )
-            if cached_img:
-                # “是这个原因吗？”本身没有产品词，但紧跟着截图，图就是上下文。
-                ok, why = True, "image_context"
-        proactive = False
-        if not ok and why in ("no_topic", "no_question"):
-            # 主动接话：命中兴趣词 + 概率开启时才插嘴，默认 0（不打扰）。
-            try:
-                prob = float(self.settings.value("auto_proactive_prob", group) or 0)
-            except (TypeError, ValueError):
-                prob = 0.0
-            keywords = [
-                k.strip()
-                for k in str(self.settings.value("auto_proactive_keywords", group) or "")
-                .replace("，", ",").split(",")
-                if k.strip()
-            ]
-            if prob > 0 and keywords and any(k.lower() in text.lower() for k in keywords):
-                if random.random() < min(1.0, prob):
-                    ok, why, proactive = True, "proactive", True
-        if not ok:
-            if why in ("no_topic", "no_question"):
-                self.decisions.record(
-                    group=group, user=author, question=text, action="filtered", reason=why
-                )
             return
 
         norm = _norm(text)
@@ -809,19 +788,62 @@ class AutoAnswerer:
         with self._lock:
             self._pending[group] = candidate
         candidate.task = loop.create_task(self._run(candidate))
-        self.decisions.record(
-            group=group,
-            user=author,
-            question=text,
-            action="candidate",
-            reason="admin_mentioned" if admin_mentioned else ("proactive" if proactive else "question"),
-            delay=candidate.delay,
-            admin=admin_mentioned,
-        )
-        log.info(
-            "自动答候选 group=%s user=%s admin=%s delay=%ss len=%s",
-            group, author[-6:], admin_mentioned, candidate.delay, len(text),
-        )
+        # candidate 决策在延迟结束、语义门卫确认是问题后再落库，
+        # 避免聊天消息被统计成“自动答候选”。
+
+    # -- 语义门卫 -----------------------------------------------------------
+
+    def _gate_question(self, candidate: Candidate) -> dict:
+        """优先让模型结合上下文判断意图；模型不可用才回退规则。"""
+        context = ""
+        provider = getattr(self, "context_provider", None)
+        if callable(provider):
+            try:
+                snap = provider(
+                    candidate.group,
+                    candidate.user,
+                    exclude_mid=candidate.mid,
+                    since_minutes=10,
+                    limit_messages=12,
+                    include_images=False,
+                )
+                context = str((snap or {}).get("text") or "")
+            except Exception:
+                context = ""
+        result = None
+        try:
+            result = llm.classify_auto_question(
+                self.config,
+                candidate.content,
+                context=context,
+                has_image=bool(candidate.attachments),
+                settings=self.settings,
+            )
+        except Exception as exc:
+            log.warning("自动答语义门卫失败，回退规则：%s", type(exc).__name__)
+        if isinstance(result, dict) and "answer" in result:
+            note = result.get("reason") or ""
+            model = result.get("model") or ""
+            if not result.get("answer"):
+                return {
+                    "answer": False,
+                    "reason": "semantic_non_question",
+                    "note": note,
+                    "model": model,
+                }
+            return {
+                "answer": True,
+                "reason": "semantic_question",
+                "note": note,
+                "model": model,
+            }
+        ok, why = is_question(candidate.content, allow_generic=candidate.admin)
+        return {
+            "answer": bool(ok),
+            "reason": f"heuristic_{why}",
+            "note": "模型不可用，规则兜底",
+            "model": "",
+        }
 
     # -- 执行 ---------------------------------------------------------------
 
@@ -844,6 +866,37 @@ class AutoAnswerer:
         if in_quiet(str(self.settings.value("auto_quiet", group) or "")):
             self._skip(candidate, "quiet_hours")
             return
+        gate = await asyncio.to_thread(self._gate_question, candidate)
+        if not gate.get("answer"):
+            self.decisions.record(
+                group=group,
+                user=candidate.user,
+                question=candidate.content,
+                action="filtered",
+                reason=str(gate.get("reason") or "semantic_non_question"),
+                delay=candidate.delay,
+                admin=candidate.admin,
+                note=(str(gate.get("note") or ""))[:600],
+                top=str(gate.get("model") or ""),
+            )
+            log.info(
+                "自动答门卫过滤 group=%s reason=%s note=%s",
+                group,
+                gate.get("reason"),
+                (gate.get("note") or "")[:60],
+            )
+            return
+        self.decisions.record(
+            group=group,
+            user=candidate.user,
+            question=candidate.content,
+            action="candidate",
+            reason=str(gate.get("reason") or "semantic_question"),
+            delay=candidate.delay,
+            admin=candidate.admin,
+            note=(str(gate.get("note") or ""))[:600],
+            top=str(gate.get("model") or ""),
+        )
         if mode == "on":
             reason = self._cap_reason(group, candidate.user)
             if reason:

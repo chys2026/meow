@@ -99,15 +99,16 @@ def _user_content(question: str, images: list[str] | None):
 
 
 def _env_deployment(config) -> dict | None:
-    if not config.llm_api_key:
+    api_key = getattr(config, "llm_api_key", "")
+    if not api_key:
         return None
     return {
         "provider": "env",
-        "base_url": config.llm_base_url,
-        "api_key": config.llm_api_key,
-        "model": config.llm_model,
-        "max_tokens": config.llm_max_tokens,
-        "timeout": config.llm_timeout,
+        "base_url": getattr(config, "llm_base_url", ""),
+        "api_key": api_key,
+        "model": getattr(config, "llm_model", ""),
+        "max_tokens": getattr(config, "llm_max_tokens", 2048),
+        "timeout": getattr(config, "llm_timeout", 60),
     }
 
 
@@ -336,6 +337,78 @@ def test_provider(base_url: str, api_key: str, model: str = "", timeout: int = 8
         return {"ok": True, "models": []}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
+
+
+AUTO_GATE_PROMPT = """你在判断一条群聊消息是否值得 MeowBot 主动答疑（非 @ 场景）。
+不要按固定关键词或标点判断；要像群友一样结合最近聊天理解真实意图。
+answer=true 的情况：
+- 用户在问猫窝/MeowTV/源/插件/播放/安装/配置/网络/片库等产品问题；
+- 用户在陈述故障、异常、缺失、对比结果（“只有备用2能读取”“更新后源没了”“电脑端不行”）；
+- 用户在补充上下文、追问他人的故障，或明显期待群里给出排查建议；
+- 即使没有问号、口语化、有错别字、只说半句，只要结合上下文是在求助产品问题。
+answer=false 的情况：
+- 纯寒暄、感谢、附和、玩笑、表情、无意义刷屏；
+- 明确已经解决/只是分享经验，没有新的求助或待处理问题；
+- 讨论与 Meow/猫窝完全无关的话题、交易、闲聊；
+- 对某个群友的指令/喊话（不是向群里求助）。
+不确定时看最近聊天里是否正在处理 Meow 相关问题；仍无法判断则偏保守 answer=false。
+只输出一行 JSON，不要 Markdown、不要解释：
+{"answer": true/false, "confidence": 0.0, "reason": "不超过20字"}"""
+
+
+def classify_auto_question(
+    config,
+    question: str,
+    context: str = "",
+    *,
+    has_image: bool = False,
+    settings=None,
+) -> dict | None:
+    """非 @ 自动答的语义门卫：由模型结合上下文判断是不是值得答的问题。
+
+    模型不可用/输出无法解析时返回 None，调用方回退到规则判定（不让自动答停摆）。
+    """
+    if not deployments(config, settings):
+        return None
+    user = (
+        f"【最近群聊】\n{str(context or '（无）')[:1800]}\n\n"
+        f"【当前消息】\n{str(question or '')[:600]}\n"
+        f"【是否带图】{ '是（可能是报错截图）' if has_image else '否' }"
+    )
+    msg = chat(
+        config,
+        [
+            {"role": "system", "content": AUTO_GATE_PROMPT},
+            {"role": "user", "content": user},
+        ],
+        max_tokens=120,
+        settings=settings,
+        timeout=12,
+        retry=False,
+        task="gate",
+    )
+    raw = ((msg or {}).get("content") or "").strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`").strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or "answer" not in data:
+        return None
+    try:
+        confidence = float(data.get("confidence", 0.5))
+    except (TypeError, ValueError):
+        confidence = 0.5
+    return {
+        "answer": bool(data.get("answer")),
+        "confidence": max(0.0, min(1.0, confidence)),
+        "reason": str(data.get("reason") or "")[:120],
+        "model": str(msg.get("_model") or ""),
+    }
 
 
 REWRITE_PROMPT = """把用户问题改写成适合文档检索的关键词句：

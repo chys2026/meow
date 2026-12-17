@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .repo_guard import guard_github_request
+
 log = logging.getLogger("meowbot.unanswered")
 
 SUPPORT_HINTS = (
@@ -366,6 +368,7 @@ class MissStore:
         payload = json.dumps(
             {"title": title, "body": body, "labels": [self.label]}, ensure_ascii=False
         ).encode("utf-8")
+        guard_github_request("POST", f"/repos/{self.repo}/issues")
         req = urllib.request.Request(
             f"https://api.github.com/repos/{self.repo}/issues",
             data=payload,

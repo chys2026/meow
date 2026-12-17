@@ -1,0 +1,175 @@
+# QQBot 沙箱验证：只做验证、记录结果、回收临时远程分支。
+#
+# 硬约束：
+#   - 本 workflow 不提交代码、不合并、不改 main；
+#   - verify job 只读仓库（contents: read），结果写 step summary / issue 评论；
+#   - 失败且没有 issue_number 时自动建一条 qqbot-sandbox issue 记录；
+#   - cleanup job 是唯一有 contents: write 的任务，只允许删除 sandbox/* 临时远程分支；
+#   - 修复代码由人工审查后另行合并，本 workflow 不替人做决定。
+#
+# 触发：
+#   - workflow_dispatch：手动/agent 触发，可指定 mode、issue_number、temp_branch；
+#   - issues: labeled（sandbox-verify）：给 issue 打标签后跑标准全量沙箱，结果回写该 issue。
+name: QQBot 沙箱验证
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "验证类型：all / tests / diagnose / source / search / play"
+        required: false
+        default: "all"
+        type: choice
+        options: ["all", "tests", "diagnose", "source", "search", "play"]
+      issue_number:
+        description: "结果回写到哪个 issue（留空则失败时自动建 issue）"
+        required: false
+        default: ""
+      temp_branch:
+        description: "待验证的临时分支（必须以 sandbox/ 开头；完成后自动删除远程分支）"
+        required: false
+        default: ""
+      source_url:
+        description: "source 模式要检查的源配置地址（留空使用本地夹具）"
+        required: false
+        default: ""
+      keyword:
+        description: "search 模式搜索关键词"
+        required: false
+        default: "测试"
+      text:
+        description: "diagnose 模式用于诊断的报错/日志文本"
+        required: false
+        default: ""
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'sandbox-verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.temp_branch != '' && startsWith(inputs.temp_branch, 'sandbox/') && inputs.temp_branch || github.event.repository.default_branch }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: server/qqbot/requirements.txt
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ripgrep fonts-wqy-microhei
+          pip install -r server/qqbot/requirements.txt
+
+      - name: 编译后端（沙箱验证）
+        working-directory: server/host
+        run: |
+          mkdir -p classes
+          javac -encoding UTF-8 -cp 'libs/*' -d classes $(find src -name '*.java')
+
+      - name: 运行沙箱验证
+        id: sandbox
+        continue-on-error: true
+        env:
+          SANDBOX_MODE: ${{ inputs.mode || '' }}
+          SANDBOX_URL: ${{ inputs.source_url || '' }}
+          SANDBOX_KEYWORD: ${{ inputs.keyword || '' }}
+          SANDBOX_TEXT: ${{ inputs.text || '' }}
+        run: |
+          set -o pipefail
+          python server/qqbot/sandbox_verify.py \
+            --mode "${SANDBOX_MODE:-all}" \
+            --url "$SANDBOX_URL" \
+            --keyword "${SANDBOX_KEYWORD:-测试}" \
+            --text "$SANDBOX_TEXT" \
+            --json-out sandbox-result.json \
+            --summary-out sandbox-summary.md
+
+      - name: 记录结果 / 回写 issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue_number }}
+          SANDBOX_MODE: ${{ inputs.mode || 'all' }}
+        run: |
+          set -e
+          if [ -f sandbox-summary.md ]; then
+            cat sandbox-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "沙箱结果文件缺失（验证脚本可能未启动）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$ISSUE_NUMBER" ] && [ -f sandbox-summary.md ]; then
+            gh issue comment "$ISSUE_NUMBER" --body-file sandbox-summary.md
+          elif [ "${{ steps.sandbox.outcome }}" != "success" ]; then
+            gh label create qqbot-sandbox --color B60205 --description "QQBot 沙箱验证失败/记录" --force >/dev/null 2>&1 || true
+            echo "## QQBot 沙箱验证结果" > sandbox-issue.md
+            echo "" >> sandbox-issue.md
+            [ -f sandbox-summary.md ] && cat sandbox-summary.md >> sandbox-issue.md || true
+            echo "" >> sandbox-issue.md
+            echo "运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >> sandbox-issue.md
+            gh issue create \
+              --title "QQBot 沙箱验证失败（${SANDBOX_MODE}）" \
+              --body-file sandbox-issue.md \
+              --label qqbot-sandbox || \
+            gh issue create --title "QQBot 沙箱验证失败（${SANDBOX_MODE}）" --body-file sandbox-issue.md
+          fi
+
+      - name: 上传沙箱结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqbot-sandbox-result
+          path: |
+            sandbox-result.json
+            sandbox-summary.md
+          if-no-files-found: ignore
+
+      - name: 传递验证结果
+        if: steps.sandbox.outcome != 'success'
+        run: |
+          echo "沙箱验证失败，详见 sandbox-summary / issue 记录" >&2
+          exit 1
+
+  cleanup:
+    needs: verify
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.temp_branch != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 回收临时远程分支
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEMP_BRANCH: ${{ inputs.temp_branch }}
+        run: |
+          set -euo pipefail
+          case "$TEMP_BRANCH" in
+            sandbox/*) ;;
+            *)
+              echo "拒绝回收非 sandbox/* 分支：$TEMP_BRANCH" >&2
+              exit 1
+              ;;
+          esac
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${TEMP_BRANCH}" >/dev/null 2>&1; then
+            echo "远程临时分支已不存在：$TEMP_BRANCH"
+            exit 0
+          fi
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${TEMP_BRANCH}"
+          echo "已回收远程临时分支：$TEMP_BRANCH"

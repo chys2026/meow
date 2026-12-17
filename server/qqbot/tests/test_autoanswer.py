@@ -376,6 +376,41 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         blocked = [x for x in self.decisions.recent(10) if x["action"] == "blocked"]
         self.assertEqual(blocked[0]["reason"], "daily_group")
 
+    async def test_semantic_gate_accepts_statement_question(self):
+        auto = self.make()
+        result = {"answer": True, "confidence": 0.9, "reason": "源读取故障", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "只有肥猫备用2能读取"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_semantic_gate_filters_chat_without_keyword_rules(self):
+        auto = self.make()
+        result = {"answer": False, "confidence": 0.95, "reason": "闲聊", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "今天天气还不错"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.sent, [])
+        filtered = [x for x in self.decisions.recent(10) if x["action"] == "filtered"]
+        self.assertTrue(any(x["reason"] == "semantic_non_question" for x in filtered))
+
+    async def test_semantic_gate_passes_context_to_model(self):
+        auto = self.make()
+        calls = []
+
+        def provider(group, user, **kwargs):
+            return {"text": "群友：源站不能读取"}
+
+        auto.context_provider = provider
+        with mock.patch(
+            "meowbot.autoanswer.llm.classify_auto_question",
+            return_value={"answer": True, "confidence": 0.9, "reason": "报障", "model": "m"},
+        ) as mocked:
+            auto.consider("g1", msg("m1", "只有肥猫备用2能读取"))
+            await asyncio.sleep(0.05)
+        kwargs = mocked.call_args.kwargs
+        self.assertIn("源站不能读取", kwargs.get("context") or "")
+
     async def test_plain_chat_not_considered(self):
         auto = self.make()
         auto.consider("g1", msg("m1", "点开看看"))

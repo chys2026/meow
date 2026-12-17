@@ -307,6 +307,7 @@ class MeowClient(botpy.Client):
         self.metrics = metrics
         if self.auto is not None:
             self.auto.sender = self._send_auto
+            self.auto.context_provider = self.context_snapshot
         self._notify_task = None
         self._brief_task = None
         self._maint_task = None

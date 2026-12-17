@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
+from .repo_guard import assert_read_only_tools
 from .retrieve import DocStore
 from .text import expand_query, tokenize
 
@@ -387,6 +388,9 @@ class Toolbox:
                     },
                 }
             )
+        assert_read_only_tools(
+            str((item.get("function") or {}).get("name") or "") for item in tools
+        )
         return tools
 
     def run(self, name: str, arguments: str, member_openid: str, group_openid: str = "") -> ToolResult:
