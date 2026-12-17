@@ -164,6 +164,12 @@ def build_specs(config) -> dict[str, Spec]:
              help="排障更冷静清楚、着急时先给最短步骤、闲聊轻松自然"),
 
         Spec("group_memory_enabled", "启用群聊长期记忆", "bool", True, "memory"),
+        Spec("user_memory_enabled", "允许群友记住个人偏好", "bool", True, "memory",
+             help="普通群友可通过 remember_me 写自己的 user_note，仅本人可见，不影响群记忆"),
+        Spec("user_memory_max_items", "每人个人记忆上限", "int", 20, "memory",
+             minimum=1, maximum=100, help="按当前群内该用户自己的 user_note 计数"),
+        Spec("user_memory_daily_writes", "每人每日个人记忆写入上限", "int", 10, "memory",
+             minimum=1, maximum=50),
         Spec("case_ttl_days", "用户档案保留天数", "int",
              getattr(config, "case_ttl_days", 30), "memory", minimum=1, maximum=365),
         Spec("group_memory_ttl_days", "群记忆保留天数", "int",

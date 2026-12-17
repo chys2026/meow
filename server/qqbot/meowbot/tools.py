@@ -31,6 +31,9 @@ MAX_CODE_READ_CHARS = 20000
 MAX_DOC_BYTES = 12 * 1024
 MAX_DOC_READ_BYTES = 200 * 1024
 MAX_CODE_LINES = 480
+USER_MEMORY_MAX_CHARS = 240
+USER_MEMORY_MAX_ITEMS = 20
+USER_MEMORY_DAILY_WRITES = 10
 MAX_CODE_FILE_BYTES = 3 * 1024 * 1024
 SYMBOL_CACHE_TTL = 3600.0
 MAX_OUTLINE_DOCS = 80
@@ -93,6 +96,8 @@ class Toolbox:
         self.case_store = None
         self.memory = None
         self.analytics = None
+        self._user_mem_writes: dict[tuple[str, str], list[float]] = {}
+        self._user_mem_lock = threading.Lock()
 
     def begin_turn(self, group_openid: str, member_openid: str, message_id: str = "") -> None:
         self._turn.group = group_openid or ""
@@ -322,14 +327,29 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "remember_group",
-                        "description": "把本群长期有用的信息记到群记忆（如群规、常用源约定、已确认的结论、群友明确要求记住的偏好）。只记稳定信息，不要记一次性的报错或闲聊。",
+                        "description": "管理员/群主把本群长期有用的信息记到群记忆（如群规、常用源约定、已确认的结论）。只记稳定信息，不要记一次性的报错或闲聊；普通群友的个人偏好不要调用这个工具，应使用 remember_me。",
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "content": {"type": "string", "description": "要记住的短句，尽量自包含"},
-                                "kind": {"type": "string", "enum": ["fact", "faq", "note", "user_note"], "description": "类型；user_note=只针对当前提问者"},
+                                "kind": {"type": "string", "enum": ["fact", "faq", "note"], "description": "类型：fact 群知识 / faq 问答 / note 备注"},
                                 "key": {"type": "string", "description": "可选：主题键，方便以后更新同一条"},
                                 "pinned": {"type": "boolean", "description": "可选：是否置顶长期保留"},
+                            },
+                            "required": ["content"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "remember_me",
+                        "description": "记住当前提问者自己的长期偏好、设备、版本或习惯（例如“我一直用 TV 1.5.13”“我这边是 iOS”）。只对本人可见，不会写进群共享记忆；当用户明确说“记住我……”或对自己长期有用的信息时调用，不要记一次性报错或闲聊。",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string", "description": "要记住的短句，尽量自包含（不超过 240 字）"},
+                                "key": {"type": "string", "description": "可选：固定主题键，如 platform/version/device，方便以后更新同一条偏好"},
                             },
                             "required": ["content"],
                         },
@@ -444,6 +464,8 @@ class Toolbox:
             return self._web_fetch(str(args.get("url") or ""), group_openid)
         if name == "remember_group":
             return self._remember_group(args, member_openid, group_openid)
+        if name == "remember_me":
+            return self._remember_me(args, member_openid, group_openid)
         if name == "draft_faq":
             return self._draft_faq(
                 str(args.get("question") or ""), str(args.get("answer") or ""),
@@ -1052,6 +1074,10 @@ class Toolbox:
             return ToolResult("群记忆未启用。")
         if not group_openid:
             return ToolResult("只能在群聊里记群记忆。")
+        kind = str(args.get("kind") or "fact")
+        if kind == "user_note":
+            # 兼容旧调用：个人备注走独立通道，永远只绑定当前提问者本人。
+            return self._remember_me(args, member_openid, group_openid)
         # 群记忆会注入后续每轮系统提示：只允许管理员/群主写入，防止普通群友投毒。
         privileged = self.is_admin(member_openid)
         if not privileged and self.settings is not None:
@@ -1060,24 +1086,87 @@ class Toolbox:
             except Exception:
                 privileged = False
         if not privileged:
-            return ToolResult("群记忆写入仅管理员/群主可用；可以请管理员确认后再记。")
+            return ToolResult(
+                "群记忆写入仅管理员/群主可用；你个人的偏好可以用 remember_me 记住（仅本人可见）。"
+            )
+        if kind not in ("fact", "faq", "note"):
+            kind = "fact"
         content = str(args.get("content") or "").strip()
         if len(content) < 4:
             return ToolResult("内容太短，不需要记。")
-        kind = str(args.get("kind") or "fact")
-        if kind not in ("fact", "faq", "note", "user_note"):
-            kind = "fact"
-        user = member_openid if kind == "user_note" else ""
         mem_id = self.memory.add_memory(
             group_openid,
             content,
-            user=user,
+            user="",
             kind=kind,
             key=str(args.get("key") or ""),
             source="model",
             pinned=bool(args.get("pinned")),
         )
         return ToolResult("已记住。" if mem_id else "没记成。")
+
+    def _remember_me(self, args: dict, member_openid: str, group_openid: str) -> ToolResult:
+        """当前用户自己的低风险个人记忆通道：只写本人 scope，不写群共享记忆。"""
+        if self.memory is None:
+            return ToolResult("个人记忆未启用。")
+        if not group_openid or not member_openid:
+            return ToolResult("只能在群聊里记住你的个人偏好。")
+        enabled = True
+        max_items = USER_MEMORY_MAX_ITEMS
+        daily_writes = USER_MEMORY_DAILY_WRITES
+        if self.settings is not None:
+            try:
+                enabled = bool(self.settings.value("user_memory_enabled", group_openid))
+                max_items = max(1, int(self.settings.value("user_memory_max_items", group_openid) or max_items))
+                daily_writes = max(1, int(self.settings.value("user_memory_daily_writes", group_openid) or daily_writes))
+            except Exception:
+                pass
+        if not enabled:
+            return ToolResult("当前群未开启个人记忆。")
+        content = " ".join(str(args.get("content") or "").split()).strip()
+        if len(content) < 4:
+            return ToolResult("内容太短，不需要记。")
+        content = content[:USER_MEMORY_MAX_CHARS].rstrip()
+        key = " ".join(str(args.get("key") or "").split()).strip()[:60]
+        try:
+            existing = self.memory.list_memories(group_openid, user=member_openid, limit=200)
+        except Exception:
+            existing = []
+        notes = [m for m in existing if m.get("kind") == "user_note"]
+        same = any(
+            (key and str(m.get("key") or "") == key)
+            or str(m.get("content") or "").strip() == content
+            for m in notes
+        )
+        if not same and len(notes) >= max_items:
+            return ToolResult(
+                f"你的个人记忆已达上限（{max_items} 条）；可以更新已有主题，或请管理员在面板清理。"
+            )
+        now = time.time()
+        with self._user_mem_lock:
+            scope = (group_openid, member_openid)
+            stamps = [t for t in self._user_mem_writes.get(scope, []) if now - t < 86400]
+            if len(stamps) >= daily_writes:
+                self._user_mem_writes[scope] = stamps
+                return ToolResult(f"今天记住的内容有点多（每日最多 {daily_writes} 条），明天再试。")
+            stamps.append(now)
+            self._user_mem_writes[scope] = stamps
+        try:
+            mem_id = self.memory.add_memory(
+                group_openid,
+                content,
+                user=member_openid,
+                kind="user_note",
+                key=key,
+                source="model_user",
+                pinned=False,
+            )
+        except Exception as exc:
+            log.warning("个人记忆写入失败：%s", type(exc).__name__)
+            return ToolResult("个人记忆写入失败，本轮先按当前对话理解。")
+        if not mem_id:
+            return ToolResult("没记成。")
+        return ToolResult("已记住（仅你本人可见，后续你提问时会参考，不会写进群共享记忆）。")
 
     def _draft_faq(
         self, question: str, answer: str, member_openid: str, group_openid: str
