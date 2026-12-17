@@ -116,6 +116,20 @@ class RenderTest(unittest.TestCase):
         png = self._render("参考地址：\nhttps://xn--z7x900a.net/多仓\n```\n脚本路径：D:/猫窝/源\n```")
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_common_emoji_mapped_to_supported_text(self):
+        font = render._f(FONT, 31)
+        safe = render._font_safe_text(
+            render._plain_emoji("✅ 安装成功 ❌ 失败 ⚠️ 注意 👍 好用"), font
+        )
+        self.assertIn("√", safe)
+        self.assertIn("×", safe)
+        self.assertIn("注意", safe)
+        self.assertIn("赞", safe)
+        self.assertNotIn("✅", safe)
+        self.assertNotIn("❌", safe)
+        self.assertNotIn("⚠", safe)
+        self.assertNotIn("👍", safe)
+
     def test_unsupported_emoji_removed_before_draw(self):
         # 模型输出常见彩色 emoji（如 🥵/☀️）字体缺字会画成方框；按字体字形剔除。
         font = render._f(FONT, 31)
