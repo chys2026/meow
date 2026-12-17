@@ -47,6 +47,41 @@ class ExtractScriptTest(unittest.TestCase):
         self.assertTrue(doc["filename"].endswith(".ps1"))
         self.assertIn("Remove-Item", doc["code"])
 
+    def test_marker_script_markers_skip_prose(self):
+        text = (
+            "只适用于 Windows。\n"
+            "脚本文件名：uninstall-meow.ps1\n"
+            "<<<SCRIPT\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "1. 找卸载项并执行\n"
+            "Get-Process -Name meow-player -ErrorAction SilentlyContinue\n"
+            "Write-Host 'Done'\n"
+            "SCRIPT>>>\n"
+            "右键管理员运行即可。\n"
+            "\n参考：\n1. 升级\nhttps://upchr.github.io/meow/guide/upgrade.html"
+        )
+        doc = extract_script(text)
+        self.assertIsNotNone(doc)
+        self.assertEqual(doc["filename"], "uninstall-meow.ps1")
+        self.assertNotIn("找卸载项", doc["code"])
+        self.assertNotIn("右键管理员", doc["code"])
+        self.assertTrue(doc["code"].rstrip().endswith("Done'"))
+        self.assertNotIn("右键管理员", doc["summary"])
+
+    def test_marker_without_end_markers_cleans_prose(self):
+        text = (
+            "先备份。\n"
+            "脚本文件名：a.ps1\n"
+            "1. 查找卸载项\n"
+            "$p = Join-Path $env:APPDATA 'com.meow.player'\n"
+            "Remove-Item -Recurse -Force $p\n"
+            "\n右键管理员运行即可。"
+        )
+        doc = extract_script(text)
+        self.assertIsNotNone(doc)
+        self.assertTrue(doc["code"].startswith("$p ="))
+        self.assertNotIn("右键管理员", doc["code"])
+
     def test_normal_answer_returns_none(self):
         self.assertIsNone(extract_script("卸载本身不会删数据，要清干净得手动删目录。"))
 

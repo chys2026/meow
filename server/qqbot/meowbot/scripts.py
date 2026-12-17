@@ -10,9 +10,11 @@ from __future__ import annotations
 import re
 
 _FILENAME_LINE_RE = re.compile(
-    r"(?m)^\s*(?:脚本文件名|文件名)\s*[:：]\s*(`?)([A-Za-z0-9_.\-\u4e00-\u9fff]+\.(?:ps1|bat|cmd))\1\s*$",
+    r"(?m)^[ \t]*(?:脚本文件名|文件名)[ \t]*[:：][ \t]*(`?)([A-Za-z0-9_.\-\u4e00-\u9fff]+\.(?:ps1|bat|cmd))\1[ \t]*$",
     re.I,
 )
+_BEGIN_RE = re.compile(r"(?m)^[ \t]*<<<[ \t]*SCRIPT[ \t]*$", re.I)
+_END_RE = re.compile(r"(?m)^[ \t]*SCRIPT[ \t]*>>>[ \t]*$", re.I)
 _ANY_FILENAME_RE = re.compile(r"([A-Za-z0-9_.\-\u4e00-\u9fff]+\.(?:ps1|bat|cmd))", re.I)
 _FENCE_RE = re.compile(r"```[ \t]*(?:powershell|ps1|bat|cmd|bash|sh)?[ \t]*\n(.*?)\n```", re.S | re.I)
 _PS_START_RE = re.compile(
@@ -30,6 +32,46 @@ _SCRIPTISH_RE = re.compile(
     r"New-Item|Test-Path|Read-Host|If\s*\(|reg\s+|rmdir\s+/s|del\s+/[fq])",
     re.I,
 )
+_PROSE_HEADING_RE = re.compile(r"^\s*\d+[.、]\s*")
+
+
+def _looks_code_line(line: str) -> bool:
+    t = (line or "").strip()
+    if not t:
+        return True
+    if t.startswith(("$", "#", "}", "{", ")", "]", "\"", "'", "|", "&")):
+        return True
+    if _PS_START_RE.search(t) or _BAT_START_RE.search(t):
+        return True
+    if re.match(r"^(?:if|elseif|else|foreach|for|while|do|try|catch|finally|switch|break|continue|return|exit)\b", t, re.I):
+        return True
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z][A-Za-z0-9]*\b", t))
+
+
+def _clean_region(text: str) -> str:
+    """把标记后区域整理成纯脚本：去掉模型夹带的编号说明与尾部 prose。"""
+    lines = [ln for ln in text.replace("\r\n", "\n").splitlines() if not _PROSE_HEADING_RE.match(ln)]
+    start = None
+    for i, ln in enumerate(lines):
+        if _looks_code_line(ln) and ln.strip() and not ln.strip().startswith(("参考：",)):
+            start = i
+            break
+    if start is None:
+        return ""
+    lines = lines[start:]
+    # 遇到空行后跟着不像脚本的说明文字就截断
+    for i in range(1, len(lines)):
+        if lines[i].strip():
+            continue
+        nxt = i + 1
+        while nxt < len(lines) and not lines[nxt].strip():
+            nxt += 1
+        if nxt >= len(lines):
+            break
+        if not _looks_code_line(lines[nxt]):
+            lines = lines[:i]
+            break
+    return "\n".join(lines).strip()
 
 
 def _trim_refs(text: str) -> str:
@@ -73,13 +115,15 @@ def extract_script(text: str) -> dict | None:
     if m:
         name = m.group(2)
         summary = body[: m.start()].strip()
-        code = body[m.end() :].strip()
-        # 去掉一些模型习惯的引导语/代码围栏
-        fence = re.search(r"```.*", code, re.S)
-        if fence and fence.start() < 120:
-            fm = _FENCE_RE.search(code)
-            if fm:
-                code = fm.group(1)
+        region = body[m.end() :]
+        bm = _BEGIN_RE.search(region)
+        em = _END_RE.search(region)
+        if bm and em and em.start() > bm.end():
+            code = _clean_region(region[bm.end() : em.start()])
+        elif bm:
+            code = _clean_region(region[bm.end() :])
+        else:
+            code = _clean_region(region)
         return _ext(name, code, summary)
 
     fm = _FENCE_RE.search(body)
@@ -105,4 +149,8 @@ def extract_script(text: str) -> dict | None:
     if len(summary) > 600:
         summary = summary[:600].rstrip() + "…"
     name_m = _ANY_FILENAME_RE.search("\n".join(summary_lines))
-    return _ext(name_m.group(1) if name_m else "", "\n".join(lines[start:]), summary)
+    return _ext(
+        name_m.group(1) if name_m else "",
+        _clean_region("\n".join(lines[start:])),
+        summary,
+    )
