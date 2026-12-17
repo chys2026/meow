@@ -62,6 +62,25 @@ INTENTS: tuple[Intent, ...] = (
         direct=True,
     ),
     Intent(
+        name="install_plugin",
+        pattern=_p(
+            r"(?:插件|本机插件|运行时模块).{0,10}(?:怎么装|怎么安装|如何安装|安装|下载|在哪|入口)|"
+            r"(?:怎么|如何|在哪).{0,8}(?:装|安装|下载).{0,8}(?:插件|运行时)",
+            guard=True, compare=True,
+        ),
+        answer=(
+            "插件不是单独安装一个应用：先把猫窝装好，再到应用内安装：\n"
+            "· PC / macOS：设置 →「本机插件」→ 影视后端 / drpy / 弹幕 / ffmpeg / Python 按需点「下载」；插件源留空就是官方源。\n"
+            "· TV / 手机：设置 →「运行时模块」按需装 Node / Python / 弹幕运行时。\n"
+            "· 离线安装：下载对应 zip →「导入本地包」。\n"
+            "首次打开显示「后端未连接」是正常的，装影视后端后自动恢复。\n"
+            "步骤见：{doc:guide/pc.md}\n"
+            "插件说明：{doc:ecosystem/plugins.md}"
+        ),
+        docs=("ecosystem/plugins.md", "guide/pc.md"),
+        direct=True,
+    ),
+    Intent(
         name="install_ios",
         pattern=_p(r"(ios|iphone|ipad|苹果手机|苹果平板).{0,12}(怎么装|怎么安装|如何安装|安装|下载)"
            , guard=True, compare=True),
@@ -137,6 +156,24 @@ INTENTS: tuple[Intent, ...] = (
         direct=True,
     ),
     Intent(
+        name="backend_config",
+        pattern=_p(
+            r"(?:本地|本机|外部|远程)?后端.{0,10}(?:怎么配置|怎么配|怎么连接|怎么填|地址在哪|在哪填|在哪设置|怎么设置)|"
+            r"(?:配置|连接|填写).{0,8}后端(?:地址)?"
+            , guard=True),
+        answer=(
+            "桌面端（PC / macOS）二选一：\n"
+            "· 连外部后端：设置 →「连接」→ 后端地址填 http://<NAS/主机IP>:30011（同网段可点扫描发现，有令牌一起填）。\n"
+            "· 用本机后端：设置 →「本机插件」→ 下载「影视后端」并启动，插件源留空即可。\n"
+            "TV / 手机 / iOS：在设置或首配页填同一个后端地址（如 http://192.168.x.x:30011）。\n"
+            "注意：后端默认可能只监听 127.0.0.1；手机/电视连不上时看局域网访问说明。\n"
+            "详见：{doc:guide/pc.md}\n"
+            "局域网与令牌：{doc:guide/web-docker.md}"
+        ),
+        docs=("guide/pc.md", "guide/web-docker.md"),
+        direct=True,
+    ),
+    Intent(
         name="install_generic",
         pattern=_p(r"怎么安装|如何安装|安装教程|安装应用|怎么装|咋装|怎么装猫窝|怎么装应用|怎么装这个|"
             r"装哪个版本|装哪个包|装什么版本|安装步骤|怎么下载安装", guard=True, compare=True),
@@ -154,9 +191,27 @@ INTENTS: tuple[Intent, ...] = (
         direct=True,
     ),
     Intent(
+        name="source_runtime",
+        pattern=_p(
+            r"(?:js|\.js|drpy|park|py|python|\.py)\s*源|"
+            r"(?:js|py|python|drpy)\s*运行时|(?:js|py|python)\s*源.{0,6}(?:怎么用|怎么跑|用什么|要装)"
+        ),
+        answer=(
+            "猫窝的源按类型走不同运行时：\n"
+            "· .js / drpy 源：需要 drpy 运行时（PC 本机插件装 drpy 和 Node；TV 运行时模块装 Node；Docker 起 drpy 容器）。\n"
+            "· .py 源：需要 pyrt / Python 运行时（PC 插件装 Python 运行时；TV 装对应运行时模块；Docker 起 pyrt 容器）。\n"
+            "· csp_ 源走 dex/jar 爬虫包；CMS 直连站直接走后端。\n"
+            "导入入口一样：设置 →「搜索与源」填 config.all.json 地址读取导入；缺对应运行时站点会显示不可用。\n"
+            "源包说明：{doc:guide/source-pack.md}\n"
+            "格式与运行时：{doc:ecosystem/source-format.md}"
+        ),
+        docs=("guide/source-pack.md", "ecosystem/source-format.md"),
+        direct=True,
+    ),
+    Intent(
         name="import_source",
         pattern=_p(r"怎么导入源|如何导入源|怎么导入.{0,4}源包|怎么导入配置|导入源包|怎么加源|"
-            r"怎么添加源|怎么换源|怎么配置源|源包怎么导入|源怎么用"
+            r"怎么添加源|怎么换源|怎么切换源|怎么切源|怎么换仓|怎么切仓|怎么配置源|源包怎么导入|源怎么用"
            , guard=True),
         answer=(
             "所有端入口相同：设置 →「搜索与源」→ 填配置地址 → 点「读取」→ "
@@ -288,6 +343,44 @@ INTENTS: tuple[Intent, ...] = (
             "TV 配置与扫码：{doc:guide/tv.md}"
         ),
         docs=("guide/tv.md", "guide/playback.md", "guide/faq.md"),
+        direct=True,
+    ),
+    Intent(
+        name="downgrade",
+        pattern=_p(
+            r"(?:怎么|如何|怎样).{0,3}降级|降级.{0,6}(?:到|回|旧版|版本|步骤|方法|怎么|教程)|"
+            r"退回旧版|装回旧版", guard=True),
+        answer=(
+            "降级前先备份数据目录，各端做法：\n"
+            "· Docker：.env 里把 MEOW_VERSION 改回旧 tag → docker compose pull && docker compose up -d\n"
+            "· PC：卸载后装旧安装包（卸载默认保留 %APPDATA%\\com.meow.player）\n"
+            "· TV：adb install -d <旧 apk>（必须同签名）\n"
+            "· 飞牛 fnOS：应用中心先卸载再装旧 fpk（卸载向导选保留数据）\n"
+            "注意：降级到旧 JVM 可能不认 dex 源包，要改用 class 版 config.jvm.json 或把 spider 指回 class jar。\n"
+            "详见：{doc:guide/upgrade.md}"
+        ),
+        docs=("guide/upgrade.md",),
+        direct=True,
+    ),
+    Intent(
+        name="settings_overview",
+        pattern=_p(
+            r"设置页.{0,8}(?:配置项|各配置|选项|怎么设置|什么意思|有什么用|在哪)|"
+            r"各配置项|设置项|设置都有什么|设置在哪", guard=True),
+        answer=(
+            "设置页各端名称略有差异，常见分区：\n"
+            "· 连接 / 本机插件：外部后端地址、本机影视后端、运行时与插件\n"
+            "· 搜索与源：导入/切换源包、站点管理、源更新\n"
+            "· 搜索与播放 / 弹幕：搜索开关、播放器、弹幕密度、屏蔽词、弹幕源\n"
+            "· 片库 / 缓存：WebDAV / SMB / 本地目录、缓存配额与缓存位置\n"
+            "· 网络与加速：HTTP / SOCKS5 代理、安全 DNS、更新加速\n"
+            "· AI：模型地址、Key、场景路由\n"
+            "· 更新 / 关于：检查更新、版本历史、许可证\n"
+            "· 运行日志：日志、诊断中心（链路 / 指标 / 体检 / 诊断包）\n"
+            "你问具体哪一项，我再给对应步骤。\n"
+            "常见问题：{doc:guide/faq.md}"
+        ),
+        docs=("guide/faq.md", "guide/pc.md"),
         direct=True,
     ),
     Intent(
@@ -485,6 +578,17 @@ INTENTS: tuple[Intent, ...] = (
         direct=True,
     ),
     # ---- 以下只做文档锚点：模型可用时强制带上这些文档，不可用时从中降级 ----
+    Intent(
+        name="what_is_meow",
+        pattern=_p(r"应用原理|什么原理|怎么实现的|应用亮点|有什么亮点|亮点是什么|"
+            r"猫窝是什么|什么是猫窝|这是什么应用|这软件是什么|软件原理"),
+        docs=("guide/what-is-meow.md", "dev/architecture.md"),
+    ),
+    Intent(
+        name="source_ecosystem",
+        pattern=_p(r"源生态|源包格式|爬虫包|spider|dex源|源服务|drpy|pyrt"),
+        docs=("ecosystem/source-format.md", "ecosystem/plugins.md", "guide/source-pack.md"),
+    ),
     Intent(
         name="source_issue",
         pattern=_p(r"源包|导入源|没有站点|切仓|聚合源|多仓|源站|缺.{0,4}spider|站点全红|"

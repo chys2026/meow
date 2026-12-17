@@ -60,3 +60,6 @@
 | 怎么用 WebDAV 备份数据 | guide/backup.md |
 | windows 免安装版和安装版有什么区别 | guide/pc.md \| reference/downloads.md |
 | 写一个猫窝一键卸载清除脚本 | guide/upgrade.md |
+| 插件怎么安装 | ecosystem/plugins.md \| guide/pc.md |
+| 怎么配置外部后端 | guide/web-docker.md \| guide/pc.md |
+| 怎么降级 | guide/upgrade.md |

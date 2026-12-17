@@ -81,6 +81,15 @@ class IntentMatchTest(unittest.TestCase):
             "怎么提issue": "issue_report",
             "我要提bug": "issue_report",
             "电脑端播放网盘资源不弹扫码登录移动端可以": "pc_pan_login",
+            "插件怎么安装": "install_plugin",
+            "怎么配置本地后端": "backend_config",
+            "怎么配置外部后端": "backend_config",
+            "后端地址在哪填": "backend_config",
+            "怎么切换源": "import_source",
+            "js源怎么用": "source_runtime",
+            "py源怎么用": "source_runtime",
+            "怎么降级": "downgrade",
+            "设置页各配置项是什么意思": "settings_overview",
         }
         config = Config.from_env(require_credentials=False)
         for q, name in cases.items():
@@ -95,6 +104,13 @@ class IntentMatchTest(unittest.TestCase):
         self.assertEqual(intents.match("遥控器按了没反应").name, "tv_issue")
         self.assertFalse(intents.match("遥控器按了没反应").direct)
         self.assertFalse(intents.match("更新后我的源地址都不见了").direct)
+
+    def test_source_get_question_hits_hub_answer(self):
+        config = Config.from_env(require_credentials=False)
+        facts = Facts(config.group_no, config.site_base, config.version)
+        answer = facts.answer("哪里获取源")
+        self.assertIsNotNone(answer)
+        self.assertIn("meow-sources-hub/vod", answer)
 
     def test_fault_questions_get_topic_anchor(self):
         self.assertEqual(intents.match("导入源包后没有站点").name, "source_issue")
