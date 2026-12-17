@@ -24,6 +24,7 @@ on:
     paths:
       # 插件产物输入（_pc_macos.yml 的 dep 指纹覆盖这些）
       - 'server/**'
+      - '!server/qqbot/**'
       - 'deploy/units.json'
       - 'deploy/scripts/fetch-dex2jar.sh'
       - '.github/workflows/_pc_macos.yml'

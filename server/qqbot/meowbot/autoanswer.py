@@ -40,6 +40,10 @@ FAULT_WORDS = (
 # 陈述式故障：没有问号/疑问词，但确实是报故障（“手机端可以用，电脑端不行”）。
 SYMPTOM_WORDS = FAULT_WORDS + (
     "不行", "不能用", "用不了", "不可用", "不生效", "没生效", "不正常", "有问题",
+    # 源/配置读取类故障（群友常写成陈述句：“只有备用2能读取”“源站也不能读取”）
+    "不能读取", "读取不了", "读不了", "读不到", "读取失败", "无法读取", "不能获取",
+    "获取不了", "拿不到", "无法打开", "打不开", "解析失败", "不是JSON", "不是json",
+    "不是 JSON", "返回HTML", "返回html", "返回 HTML", "不兼容", "兼容不了", "跳转",
 )
 PLATFORM_WORDS = (
     "手机", "手机端", "电脑", "电脑端", "pc", "nas", "tv", "电视", "电视端",
@@ -51,6 +55,8 @@ PRODUCT_WORDS = (
     "ios", "安卓", "mac", "windows", "播放器", "直播", "缓存", "字幕", "画质",
     "登录", "连接", "搜索", "接口", "插件", "python", "node",
     "源", "软件", "版本", "线路", "片源", "资源", "报错", "app", "客户端",
+    "源站", "源地址", "源仓", "聚合源", "配置地址", "肥猫", "主地址", "备用",
+    "多仓", "单仓", "壳", "脚本",
 )
 CHAT_WORDS = (
     "哈哈", "hhh", "草", "666", "牛", "收到", "谢谢", "感谢", "辛苦了", "晚安",
@@ -72,19 +78,31 @@ def _clean(text) -> str:
     return " ".join(raw.replace("\u3000", " ").split())
 
 
+_ONLY_WORKS_RE = re.compile(r"只有.{1,40}(?:能|可以|可用|正常)")
+_NEGATIVE_RE = re.compile(
+    r"(不能|无法|没法|用不了|打不开|读不了|读取不了|读不到|获取不了|拿不到|"
+    r"不行|失败|报错|异常|有问题|没反应|不显示|不兼容)"
+)
+
+
 def _symptom_report(text: str) -> bool:
-    """陈述式故障：有故障词 + 平台/产品词，即使没有问号也当提问。"""
+    """陈述式故障：有故障/否定信号 + 平台/产品词，即使没有问号也当提问。
+
+    群友报障常是陈述句，例如“只有肥猫备用2能读取”“源站也不能读取配置地址了”。
+    """
     t = _clean(text)
     lowered = t.lower()
-    return (
-        len(t) >= 8
-        and any(word in t for word in SYMPTOM_WORDS)
-        and (
-            any(word in lowered for word in PLATFORM_WORDS)
-            or any(word in lowered for word in PRODUCT_WORDS)
-        )
+    has_topic = (
+        any(word in lowered for word in PLATFORM_WORDS)
+        or any(word in lowered for word in PRODUCT_WORDS)
     )
-    return " ".join(str(text or "").replace("\u3000", " ").split())
+    if len(t) < 6 or not has_topic:
+        return False
+    if any(word in t for word in SYMPTOM_WORDS):
+        return True
+    if _ONLY_WORKS_RE.search(t):
+        return True
+    return bool(_NEGATIVE_RE.search(t) and len(t) >= 8)
 
 
 def _norm(text: str) -> str:

@@ -116,6 +116,10 @@ class QuestionFilterTest(unittest.TestCase):
             "手机端可以用，电脑端不行",
             "docker 里 py 源用不了",
             "导入源包后没反应",
+            # 陈述式报障：没有问号/疑问词，但实际在反馈故障，自动答应识别
+            "只有肥猫备用2能读取",
+            "经过测试，肥猫主地址在壳上是可以用的 但是奇怪的是你自己的那个也不能读取",
+            "不管是你的源站还是肥猫，都不能读取配置地址了",
         ):
             ok, why = is_question(text)
             self.assertTrue(ok, f"{text} -> {why}")

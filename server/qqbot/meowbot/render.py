@@ -236,6 +236,31 @@ def _break_token(tok: str, max_w: float, font) -> list[str]:
     return out or [tok]
 
 
+def _needs_cjk(text: str) -> bool:
+    """等宽字体不含中文；URL/代码里出现非 ASCII 字符时必须回退到中文字体。"""
+    return any(ord(c) > 127 for c in (text or ""))
+
+
+def _code_runs(text: str, mono_font, cjk_font) -> list[Run]:
+    """代码块按 ASCII / 非 ASCII 切 run：英文保持等宽，中文用中文字体避免方框。"""
+    if not _needs_cjk(text):
+        return [Run(text, mono_font, (55, 65, 81))]
+    runs: list[Run] = []
+    buf = ""
+    ascii_part = None
+    for ch in text:
+        is_ascii = ord(ch) <= 127
+        if ascii_part is None or ascii_part == is_ascii:
+            buf += ch
+            ascii_part = is_ascii
+        else:
+            runs.append(Run(buf, mono_font if ascii_part else cjk_font, (55, 65, 81)))
+            buf, ascii_part = ch, is_ascii
+    if buf:
+        runs.append(Run(buf, mono_font if ascii_part else cjk_font, (55, 65, 81)))
+    return runs
+
+
 def _wrap_url_lines(url: str, max_w: float, fonts: dict) -> tuple[object, list[str]]:
     """给单独一行的 URL 选尽量大的字号，尽量保持完整一行可读。"""
     for size in (24, 23, 22, 21, 20, 19):
@@ -427,8 +452,9 @@ def parse(raw: str) -> list[Item]:
     return items
 
 
-def _build(items, fonts, url_fonts) -> list[Block]:
-    reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font = fonts
+def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
+    reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font = fonts[:8]
+    code_cjk_font = fonts[8] if len(fonts) > 8 else reg
     blocks: list[Block] = []
     prev_kind = ""
     for idx, item in enumerate(items):
@@ -446,7 +472,12 @@ def _build(items, fonts, url_fonts) -> list[Block]:
         elif item.kind == "url":
             if blocks and blocks[-1].kind not in ("gap", "heading", "url"):
                 blocks.append(Block("gap", height=4))
-            url_font, url_lines = _wrap_url_lines(item.text, CONTENT_W - 28, url_fonts)
+            chosen_url_fonts = (
+                url_cjk_fonts
+                if url_cjk_fonts and _needs_cjk(item.text)
+                else url_fonts
+            )
+            url_font, url_lines = _wrap_url_lines(item.text, CONTENT_W - 28, chosen_url_fonts)
             blocks.append(
                 Block(
                     "url",
@@ -478,7 +509,7 @@ def _build(items, fonts, url_fonts) -> list[Block]:
             inner = CONTENT_W - indent - 40
             wrapped = []
             for raw in item.lines:
-                wrapped.extend(_wrap([Run(raw, code_font, (55, 65, 81))], inner))
+                wrapped.extend(_wrap(_code_runs(raw, code_font, code_cjk_font), inner))
             blocks.append(
                 Block("code", [l for l, _ in wrapped], height=len(wrapped) * LH_CODE + 36, indent=indent)
             )
@@ -561,11 +592,17 @@ def render_png(
     chip_font, chip_cjk = _f(mono_path, 26), _f(reg_path, 27)
     ref_reg, ref_mono = _f(reg_path, REF), _f(mono_path, REF)
     code_font = _f(mono_path, CODE)
+    code_cjk_font = _f(reg_path, CODE)
     url_fonts = {size: _f(mono_path, size) for size in (24, 23, 22, 21, 20, 19)}
+    url_cjk_fonts = {size: _f(reg_path, size) for size in (24, 23, 22, 21, 20, 19)}
     blocks = _build(
         parse(body),
-        (reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font),
+        (
+            reg, mono, chip_font, chip_cjk, ref_reg, ref_mono,
+            code_font, heading_font, code_cjk_font,
+        ),
         url_fonts,
+        url_cjk_fonts,
     )
 
     header_h = 46

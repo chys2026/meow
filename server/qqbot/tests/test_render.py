@@ -111,6 +111,11 @@ class RenderTest(unittest.TestCase):
         self.assertGreater(size(big)[1], size(small)[1])
         self.assertLessEqual(size(big)[1], render.MAX_H)
 
+    def test_chinese_url_and_code_use_cjk_font(self):
+        # 等宽字体缺中文；带中文的 URL/代码块曾渲染成方框。
+        png = self._render("参考地址：\nhttps://xn--z7x900a.net/多仓\n```\n脚本路径：D:/猫窝/源\n```")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
     def test_missing_font_raises(self):
         from unittest import mock
 

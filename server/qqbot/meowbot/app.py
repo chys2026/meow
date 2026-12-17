@@ -257,7 +257,7 @@ class SeenSet:
             return True
         now = time.monotonic()
         with self._lock:
-            if now - self._seen.get(key, 0) < self.ttl:
+            if key in self._seen and now - self._seen[key] < self.ttl:
                 return False
             self._seen[key] = now
             if len(self._seen) > self.max_size:

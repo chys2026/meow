@@ -59,6 +59,15 @@ class FakeConfig:
 
 
 class HandlerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_seen_set_accepts_first_message_on_fresh_boot(self):
+        # 新开机的机器 monotonic 可能小于 ttl；不能把默认值 0 当成“刚见过”。
+        from unittest.mock import patch
+
+        with patch("meowbot.app.time.monotonic", return_value=5.0):
+            seen = SeenSet()
+            self.assertTrue(seen.add("m_first"))
+            self.assertFalse(seen.add("m_first"))
+
     async def test_short_question_gets_answer(self):
         client = MeowClient.__new__(MeowClient)
         client.config = FakeConfig()
