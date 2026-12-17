@@ -202,8 +202,9 @@ class WebToolTest(unittest.TestCase):
     def test_extract_html(self):
         fake = SimpleNamespace(
             url="https://example.com/a", content_type="text/html; charset=utf-8",
-            body=b"<html><head><title>Meow</title><style>.x{}</style></head>"
-                 b"<body><h1>Hello</h1><p>World &amp; more</p><script>x()</script></body></html>",
+            data=b"<html><head><title>Meow</title><style>.x{}</style></head>"
+                 b"<body><h1>Hello</h1><p>World &amp; more</p><script>x()</script>"
+                 b"<nav>GitHub navigation noise</nav><footer>footer noise</footer></body></html>",
         )
         with patch.object(webtool.SafeFetcher, "fetch", return_value=fake):
             page = webtool.fetch_page("https://example.com/a", allowed_domains=("example.com",))
@@ -211,6 +212,8 @@ class WebToolTest(unittest.TestCase):
         self.assertIn("Hello", page.text)
         self.assertIn("World & more", page.text)
         self.assertNotIn("x()", page.text)
+        self.assertNotIn("navigation noise", page.text)
+        self.assertNotIn("footer noise", page.text)
 
 
 class RichmediaDocumentTest(unittest.IsolatedAsyncioTestCase):

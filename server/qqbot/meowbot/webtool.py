@@ -15,7 +15,7 @@ from .sourcecheck import SafeFetcher, SourceError
 MAX_REDIRECTS = 4
 DEFAULT_TIMEOUT = 12.0
 DEFAULT_MAX_BYTES = 1024 * 1024
-DEFAULT_MAX_CHARS = 3500
+DEFAULT_MAX_CHARS = 6000
 
 
 class WebFetchError(Exception):
@@ -31,7 +31,7 @@ class WebPage:
 
 
 class _TextExtractor(HTMLParser):
-    SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "iframe"}
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "iframe", "nav", "header", "footer", "aside"}
     BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
 
     def __init__(self) -> None:
@@ -134,7 +134,7 @@ def fetch_page(
         or ctype.endswith("+json")
     ):
         raise WebFetchError(f"这个地址不是文本页面（{ctype}）")
-    decoded = _decode(fetched.body, ctype)
+    decoded = _decode(fetched.data, ctype)
     if ctype == "application/json" or ctype.endswith("+json"):
         title = ""
         text = decoded

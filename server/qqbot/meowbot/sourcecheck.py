@@ -72,6 +72,21 @@ class SourceError(Exception):
     pass
 
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _public_or_fake_ip(addr) -> bool:
+    """公网地址，或本地代理 fake-ip 段（198.18.0.0/15）。
+
+    OECT/路由器开了 Clash/Surge 等 fake-ip 后，github.com 等公网域名会解析成
+    198.18.x.x，再由本地 TUN/代理按原域名转发；TLS 仍按原域名校验证书。
+    这里只额外放行这个保留段，回环/RFC1918/链路本地/云元数据等继续拦截。
+    """
+    if addr.is_global:
+        return True
+    return getattr(addr, "version", 0) == 4 and addr in _FAKE_IP_NET
+
+
 def _clean_url(raw: str) -> str:
     return (raw or "").strip().rstrip(".,;，。；、!?！？")
 
@@ -192,7 +207,7 @@ class SafeFetcher:
                 except ValueError:
                     blocked.append(ip)
                     continue
-                if not addr.is_global:
+                if not _public_or_fake_ip(addr):
                     blocked.append(ip)
             if blocked:
                 raise SourceError("这个地址指向内网/本机，出于安全不能访问")

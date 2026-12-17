@@ -120,6 +120,16 @@ class SourceCheckTest(unittest.TestCase):
         with self.assertRaises(sourcecheck.SourceError):
             sourcecheck.SafeFetcher(timeout=2, allow_private=False).fetch(self.base + "/api.json")
 
+    def test_fake_ip_allowed_but_private_still_blocked(self):
+        import ipaddress
+
+        self.assertTrue(sourcecheck._public_or_fake_ip(ipaddress.ip_address("198.18.0.7")))
+        self.assertTrue(sourcecheck._public_or_fake_ip(ipaddress.ip_address("140.82.112.3")))
+        self.assertFalse(sourcecheck._public_or_fake_ip(ipaddress.ip_address("127.0.0.1")))
+        self.assertFalse(sourcecheck._public_or_fake_ip(ipaddress.ip_address("10.0.0.1")))
+        self.assertFalse(sourcecheck._public_or_fake_ip(ipaddress.ip_address("192.168.1.20")))
+        self.assertFalse(sourcecheck._public_or_fake_ip(ipaddress.ip_address("169.254.169.254")))
+
     def test_size_limit(self):
         data = b"x" * 2048
         _Handler.routes["/big.json"] = (data, "application/json")
