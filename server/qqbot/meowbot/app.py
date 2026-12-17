@@ -18,13 +18,14 @@ from botpy.message import GroupMessage
 
 from . import log as event_log
 from . import attachments as attach
-from . import render, richmedia, view, watchdog
+from . import render, richmedia, scripts as script_delivery, view, watchdog
 from . import brief as brief_mod
 from . import humanize
 from . import safety
 from .alerts import AlertService
 from .proactive import ProactiveService
 from . import operations
+from . import coderelease
 from .analytics import MetricsStore, build_dashboard
 from .audit import AuditLog
 from .memory import GroupMemoryStore
@@ -450,6 +451,7 @@ class MeowClient(botpy.Client):
                             operations.write_regression_candidates,
                             self.metrics,
                             self.config.state_dir / "eval_candidates.md",
+                            self.feedback,
                         )
                     except Exception:
                         log.debug("回归题候选写入失败", exc_info=True)
@@ -493,6 +495,24 @@ class MeowClient(botpy.Client):
                             )
                     except Exception:
                         log.debug("语义复核失败", exc_info=True)
+                if bool(self.settings.value("code_sync_auto")):
+                    try:
+                        st = await asyncio.to_thread(coderelease.status, self.config)
+                        last_checked = float(st.get("checked_at") or 0)
+                        if time.time() - last_checked >= 24 * 3600:
+                            if st.get("writable"):
+                                res = await asyncio.to_thread(coderelease.sync, self.config)
+                                log.info(
+                                    "release 代码同步：%s（changed=%s, files=%s）",
+                                    res.get("tag"), res.get("changed"), res.get("files"),
+                                )
+                                engine = getattr(self.status, "engine", None)
+                                if res.get("changed") and engine is not None:
+                                    await asyncio.to_thread(engine.store.rebuild, force=True)
+                            else:
+                                log.debug("自动同步 release 代码跳过：同步目录不可写")
+                    except Exception:
+                        log.warning("自动同步 release 代码失败", exc_info=True)
             except Exception:
                 log.exception("定期维护失败")
             await asyncio.sleep(3600)
@@ -1098,13 +1118,26 @@ class MeowClient(botpy.Client):
                         log.exception("标记待补发已送达失败 id=%s", outbox_row)
                 return "image"
             start_seq += 1
+        script_reply = _wants_script_reply(question)
+        if script_reply:
+            # 能提取出脚本正文时优先发 .ps1/.bat 文件附件，避免长脚本分段/截断；
+            # 提取或上传失败再回退下面的纯文本分段。
+            if await self._send_script_file(
+                message, text, question, status, meta=meta, start_seq=start_seq
+            ):
+                if outbox_row:
+                    try:
+                        self.outbox.mark_delivered(outbox_row, "file")
+                    except Exception:
+                        log.exception("标记待补发已送达失败 id=%s", outbox_row)
+                return "file"
+            start_seq += 1
         # 文本兜底时补一句评价指引：群友不知道可以引用回复发「赞/踩」
         body = text
         if question and status not in ("quota", "blocked", "empty") and not _wants_script_reply(question):
             body = f"{text}\n\n（引用本条回复发「赞」或「踩」可评价）"
         segment_len = int(self._setting("segment_len", group, self.config.segment_len))
         max_segments = int(self._setting("max_segments", group, self.config.max_segments))
-        script_reply = _wants_script_reply(question)
         if script_reply:
             # 脚本/命令是给人复制的，允许多发一段，避免末尾被截断。
             max_segments = max(max_segments, 4)
@@ -1359,6 +1392,66 @@ class MeowClient(botpy.Client):
         )
         return True
 
+    async def _send_script_file(
+        self,
+        message: GroupMessage,
+        text: str,
+        question: str,
+        status: str,
+        meta: dict | None = None,
+        start_seq: int = 1,
+    ) -> bool:
+        """把回答中的脚本提取为 .ps1/.bat 附件发送；失败返回 False 由调用方回退文本。"""
+        doc = script_delivery.extract_script(text)
+        if not doc:
+            return False
+        filename = doc["filename"]
+        data = doc["code"].encode("utf-8")
+        try:
+            info = await richmedia.upload_document(
+                self.api, message.group_openid, filename, data
+            )
+        except Exception:
+            log.warning("脚本附件上传失败 group=%s", message.group_openid, exc_info=True)
+            return False
+        if not info:
+            return False
+        caption = doc.get("summary") or (
+            f"已生成 {filename}；运行前请先看清脚本内容，重要数据先备份。"
+        )
+        if len(caption) > 800:
+            caption = caption[:800].rstrip() + "…"
+        try:
+            sent = await richmedia.send_file(
+                self.api,
+                message.group_openid,
+                info,
+                message.id,
+                start_seq,
+                reference_id=message.id,
+                content=caption,
+            )
+        except Exception:
+            log.warning("脚本附件发送失败 group=%s", message.group_openid, exc_info=True)
+            return False
+        sent_id, ref_idx = self._sent_info(sent)
+        if not sent_id:
+            log.warning("脚本附件无返回 id，回退文本 group=%s", message.group_openid)
+            return False
+        if meta is not None:
+            if not meta.get("reply_id"):
+                meta["reply_id"] = sent_id
+            meta["script_file"] = filename
+        self.recent.put(
+            message.group_openid, sent_id, "bot", f"[脚本] {filename}\n{caption}", (), ref_idx
+        )
+        if self.feedback and question:
+            self.feedback.record_answer(
+                message.group_openid, sent_id, question, status
+            )
+        log.info("已发脚本附件 group=%s file=%s bytes=%s", message.group_openid, filename, len(data))
+        return True
+
     def _save_card(self, sent_id: str, png: bytes) -> str:
         cards = self.config.state_dir / "cards"
         try:
@@ -1495,6 +1588,16 @@ class MeowClient(botpy.Client):
                         "4": "文档过时",
                     }
                     self.feedback.set_reason(group_id, pending_mid, member_id, labels[compact])
+                    if self.metrics is not None:
+                        try:
+                            await asyncio.to_thread(
+                                operations.write_regression_candidates,
+                                self.metrics,
+                                self.config.state_dir / "eval_candidates.md",
+                                self.feedback,
+                            )
+                        except Exception:
+                            log.debug("差评同步回归题候选失败", exc_info=True)
                     await self._send(message, "已记录原因，谢谢。", prefer_image=False)
                     event_log.event(
                         event="feedback_reason", group=group_id, user=member_id, reason=compact

@@ -225,6 +225,11 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
                 issues.append(f"近 24h 降级率偏高 {round((dash.get('degrade_rate') or 0) * 100)}%")
             if dash.get("judge_total", 0) >= 3 and (dash.get("judge_issue_rate") or 0) >= 0.5:
                 issues.append("语义复核异常率偏高 50%+")
+            guard_fb = int(dash.get("faq_guard_fallback") or 0)
+            if dash.get("total", 0) >= 5 and guard_fb >= 3 and (dash.get("faq_guard_fallback_rate") or 0) >= 0.3:
+                issues.append(
+                    f"FAQ 守门回退偏多 {guard_fb}/{dash.get('total')}（模型答案被固定卡片替换）"
+                )
         except Exception:
             pass
     engine = getattr(status, "engine", None)
@@ -417,30 +422,35 @@ def restore_backup(backup_dir, target_dir, *, overwrite: bool = False) -> dict:
     }
 
 
-def regression_candidates(metrics=None, limit: int = 20) -> list[str]:
-    """从自评失败/降级记录里生成回归题候选（去重，供人工补进 tests/questions.md）。"""
-    if metrics is None:
-        return []
-    try:
-        rows = metrics.recent_evals(limit=max(50, limit * 4), failed_only=True)
-    except Exception:
-        return []
+def regression_candidates(metrics=None, limit: int = 20, feedback=None) -> list[str]:
+    """从自评失败/降级记录与差评复核队列生成回归题候选（去重，供补进 tests/questions.md）。"""
     out: list[str] = []
     seen: set[str] = set()
-    for row in rows:
-        q = " ".join(str(row.get("question") or "").split()).strip()
-        if not q or q in seen:
-            continue
-        seen.add(q)
-        out.append(q)
-        if len(out) >= max(1, int(limit)):
-            break
-    return out
+    if feedback is not None:
+        try:
+            for item in feedback.review_queue(limit=max(20, limit * 2)):
+                q = " ".join(str(item.get("question") or "").split()).strip()
+                if q and q not in seen:
+                    seen.add(q)
+                    out.append(q)
+        except Exception:
+            pass
+    if metrics is not None:
+        try:
+            rows = metrics.recent_evals(limit=max(50, limit * 4), failed_only=True)
+        except Exception:
+            rows = []
+        for row in rows:
+            q = " ".join(str(row.get("question") or "").split()).strip()
+            if q and q not in seen:
+                seen.add(q)
+                out.append(q)
+    return out[: max(1, int(limit))]
 
 
-def write_regression_candidates(metrics, path) -> int:
+def write_regression_candidates(metrics, path, feedback=None) -> int:
     """把候选写进 state 里的 markdown，不自动改测试集（避免噪声进仓库）。"""
-    items = regression_candidates(metrics)
+    items = regression_candidates(metrics, feedback=feedback)
     try:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         lines = [

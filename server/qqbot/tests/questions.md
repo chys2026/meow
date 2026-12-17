@@ -58,3 +58,5 @@
 | 怎么添加本地目录的片库 | guide/library.md |
 | 收藏和观看进度怎么多端同步 | guide/backup.md |
 | 怎么用 WebDAV 备份数据 | guide/backup.md |
+| windows 免安装版和安装版有什么区别 | guide/pc.md \| reference/downloads.md |
+| 写一个猫窝一键卸载清除脚本 | guide/upgrade.md |

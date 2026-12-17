@@ -788,6 +788,16 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+async function codeReleaseSync(btn){
+  if (!confirm('拉取并切换最新 release-v* 代码？只同步发布版，不拉 main；文档索引会重建。')) return;
+  btn.disabled = true; btn.textContent = '同步中…';
+  try {
+    const d = await postAction('code_release.sync', {});
+    toast(d.message || `已同步 ${d.tag || ''}`);
+    sysInfo();
+  } catch(e){ toast('同步失败：' + e.message, true); }
+  btn.disabled = false; btn.textContent = '同步最新 release';
+}
 async function rebuildIndex(btn){
   if (!confirm('重建检索索引？文档多时可能几秒到几十秒。')) return;
   btn.disabled = true; btn.textContent = '重建中…';
@@ -805,6 +815,19 @@ async function sysInfo(){
     const r = await fetch('/api/system');
     const d = await r.json();
     const index = d.index || {};
+    const cr = d.code_release || {};
+    const crBox = document.getElementById('code-release-box');
+    if (crBox) {
+      const ts = v => v ? new Date(v * 1000).toLocaleString() : '-';
+      crBox.innerHTML = `<div class="kv stack">
+        <div><span>状态</span><b>${cr.enabled ? '已启用' : '未初始化'}${cr.writable ? ' / 可写' : ' / 只读'}</b></div>
+        <div><span>当前版本</span><b>${esc(cr.tag || '-')}${cr.ok === false ? '（最近同步失败）' : ''}</b></div>
+        <div><span>同步时间</span><b>${esc(ts(cr.synced_at))}</b></div>
+        <div><span>检查时间</span><b>${esc(ts(cr.checked_at))}</b></div>
+        <div><span>代码目录</span><b class="mono-wrap">${esc(cr.repo_dir || '-')}</b></div>
+        ${cr.error ? `<div><span>最近错误</span><b class="err">${esc(cr.error)}</b></div>` : ''}
+      </div>`;
+    }
     box.innerHTML = `<div class="kv stack">
       <div><span>文档目录</span><b class="mono-wrap">${esc(d.docs_root || '-')}</b></div>
       <div><span>FAQ 目录</span><b class="mono-wrap">${esc(d.faq_root || '-')}（${d.faq_count || 0} 条）</b></div>
@@ -3004,6 +3027,10 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         '<div class="panel-actions"><button class="btn" onclick="rebuildIndex(this)">重建索引</button>'
         '<button class="btn ghost" onclick="sysInfo()">刷新</button></div></div>'
         '<div id="sys-extra" class="muted">加载中…</div></div>'
+        + '<div class="panel"><div class="panel-head"><div><h2>代码检索版本</h2>'
+        '<p>bot 的代码检索目录指向最新 release-v* 发布版源码（不跟 main）；同步后会刷新文档索引。</p></div>'
+        '<div class="panel-actions"><button class="btn" onclick="codeReleaseSync(this)">同步最新 release</button></div></div>'
+        '<div id="code-release-box" class="muted">加载中…</div></div>'
     )
 
     # FAQ
@@ -3220,6 +3247,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             ("降级率", _pct(dash.get("degrade_rate"))),
             ("引用可验证", _pct(dash.get("citation_accuracy"))),
             ("规则自检通过率", _pct(dash.get("rule_pass_rate", dash.get("selfcheck_pass_rate")))),
+            ("FAQ 守门回退率", _pct(dash.get("faq_guard_fallback_rate"))),
             (f"语义复核通过率（{judge_total} 条）", _pct(dash.get("judge_pass_rate"))),
             ("群友好评率", _pct(feedback_rate) + (f' <small>{dash.get("votes", 0)} 票</small>' if dash.get("votes") else "")),
             ("P95 耗时", f'{(dash.get("p95_ms") or 0) / 1000:.1f}s' if dash.get("p95_ms") else "-"),

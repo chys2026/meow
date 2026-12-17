@@ -181,6 +181,8 @@ class Config:
     web_fetch_timeout: int = 12
     web_fetch_max_bytes: int = 1024 * 1024
     web_fetch_domains: tuple[str, ...] = ()
+    code_release_dir: Path = Path("/code/meow-release")
+    code_release_repo: str = "upchr/meow"
 
     def group_allowed(self, group_openid: str) -> bool:
         return not self.group_allowlist or group_openid in self.group_allowlist
@@ -377,4 +379,6 @@ class Config:
                 for item in _env("QQBOT_WEB_FETCH_DOMAINS").replace("，", ",").split(",")
                 if item.strip()
             ),
+            code_release_dir=Path(_env("QQBOT_CODE_RELEASE_DIR") or "/code/meow-release"),
+            code_release_repo=_env("QQBOT_CODE_RELEASE_REPO", "upchr/meow"),
         )

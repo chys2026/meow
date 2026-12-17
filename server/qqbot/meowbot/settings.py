@@ -264,6 +264,8 @@ def build_specs(config) -> dict[str, Spec]:
              help="拦截诱导忽略规则、套取系统提示、越狱扮演等输入"),
         Spec("nl_config_enabled", "管理员自然语言改配置", "bool", True, "system", per_group=False,
              help="管理员说“关闭自动答/开启主动提醒/回复简短点”等，确认后生效"),
+        Spec("code_sync_auto", "自动同步 release 代码（24h）", "bool", False, "system", per_group=False,
+             help="每 24 小时检查并切换最新 release-v* tag；只同步发布版，不拉 main；需挂载可写同步目录"),
     ]
     return {item.key: item for item in items}
 

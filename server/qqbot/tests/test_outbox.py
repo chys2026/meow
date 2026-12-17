@@ -274,5 +274,39 @@ class ImageSingleMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.recent.items[0][1], "bot-img-1")
 
 
+class ScriptFileSendTest(unittest.IsolatedAsyncioTestCase):
+    async def test_script_uploaded_as_file_with_summary(self):
+        client = MeowClient.__new__(MeowClient)
+        client.api = FakeAPI(None)
+        client.api.post_group_message = AsyncMock(
+            return_value={"id": "bot-file-1", "ext_info": {}}
+        )
+        client.api._http = SeqHTTP([{"file_info": "FILE-INFO"}])
+        client.recent = FakeRecent()
+        client.feedback = None
+        message = FakeMessage("u-asker")
+        text = (
+            "适用于 Windows，会先备份再删除数据目录。\n"
+            "脚本文件名：uninstall-meow.ps1\n"
+            "$ErrorActionPreference = \"Stop\"\n"
+            "$p = Join-Path $env:APPDATA \"com.meow.player\"\n"
+            "Remove-Item -Recurse -Force $p\n"
+        )
+        meta = {}
+        ok = await client._send_script_file(
+            message, text, "写我一键卸载清除脚本", "agent", meta=meta
+        )
+        self.assertTrue(ok)
+        self.assertEqual(meta.get("script_file"), "uninstall-meow.ps1")
+        self.assertEqual(meta.get("reply_id"), "bot-file-1")
+        paths = [route.path for route, _ in client.api._http.calls]
+        self.assertEqual(paths, ["/v2/groups/{group_openid}/files"])
+        payload = client.api.post_group_message.await_args.kwargs
+        self.assertEqual(payload["msg_type"], 7)
+        self.assertEqual(payload["media"], {"file_info": "FILE-INFO"})
+        self.assertIn("先备份", payload["content"])
+        self.assertEqual(len(client.recent.items), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

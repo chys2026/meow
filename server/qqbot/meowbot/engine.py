@@ -694,6 +694,9 @@ class Engine:
         started = time.monotonic()
         step = 0
         max_steps = max(1, int(getattr(self.config, "agent_max_steps", 3) or 3))
+        if wants_script_reply(session_q):
+            # 脚本请求走轻量流程：已有平台档案/文档时一轮查资料、下一轮直接出脚本。
+            max_steps = min(max_steps, 2)
         max_calls = max(4, min(8, max_steps * 2))
         require_first_tool = (
             (not contexts) and (not images) and (not force_code) and (not hint)
@@ -1161,11 +1164,14 @@ class Engine:
             else self._sv("min_score", group_openid, self.config.min_score)
         )
         base_max_chars = int(self._sv("max_chars", group_openid, self.config.max_chars))
-        max_chars = (
-            max(base_max_chars, 2800)
-            if wants_script_reply(focus_question)
-            else base_max_chars
-        )
+        script_mode = wants_script_reply(focus_question)
+        max_chars = max(base_max_chars, 2800) if script_mode else base_max_chars
+        if script_mode:
+            pre_notes.append(
+                "用户要脚本/命令：如果会话档案已有平台就按该平台直接写，不要再追问设备；"
+                "资料够用就直接输出完整脚本，不要反复查文档/代码。先给一两句适用范围和风险说明，"
+                "再单独一行「脚本文件名：xxx.ps1」，下一行开始给完整脚本正文。"
+            )
 
         def _direct_intent_answer(hit, meta_extra: dict | None = None):
             text = intents.render(hit, self.config)

@@ -207,12 +207,13 @@ async def send_file(
     msg_id: str,
     msg_seq: int = 1,
     reference_id: str | None = None,
+    content: str = "",
 ):
-    """以被动回复发一个文件（msg_type=7）。"""
+    """以被动回复发一个文件（msg_type=7），可带同条文本配文。"""
     kwargs = {
         "group_openid": group_openid,
         "msg_type": 7,
-        "content": "",
+        "content": content or "",
         "media": {"file_info": file_info},
         "msg_id": msg_id,
         "msg_seq": msg_seq,

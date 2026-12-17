@@ -351,6 +351,7 @@ class MetricsStore:
                 "selfcheck_pass_rate": None, "rule_pass_rate": None,
                 "judge_total": 0, "judge_rate": None, "judge_pass_rate": None,
                 "judge_issue_rate": None, "citation_accuracy": None, "hedge_rate": None,
+                "faq_guard_fallback": 0, "faq_guard_fallback_rate": None,
                 "avg_ms": 0, "p95_ms": 0, "statuses": {}, "issues": {}, "daily": [],
             }
         statuses: dict[str, int] = {}
@@ -401,6 +402,10 @@ class MetricsStore:
             "judge_issue_rate": round(judged_fail / judged, 3) if judged else None,
             "citation_accuracy": round(cited / total, 3),
             "hedge_rate": round(hes / total, 3),
+            "faq_guard_fallback": int(issues_count.get("faq_guard_fallback", 0)),
+            "faq_guard_fallback_rate": round(
+                issues_count.get("faq_guard_fallback", 0) / total, 3
+            ),
             "avg_ms": int(sum(latencies) / total),
             "p95_ms": int(p95),
             "statuses": statuses,

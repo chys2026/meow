@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import intents
 from . import llm
+from . import coderelease
 from . import operations
 from . import proactive
 from .analytics import build_dashboard
@@ -851,6 +852,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     else 0,
                     "sessions": (status.config.max_turns, status.config.session_ttl),
                     "state_dir": str(status.config.state_dir),
+                    "code_release": coderelease.status(status.config),
                 }
                 store = getattr(status, "engine", None)
                 if store is not None:
@@ -1779,6 +1781,24 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         if metrics is None:
                             raise ValueError("评测数据未启用")
                         result["ok"] = metrics.delete_faq_draft(int(body.get("id") or 0))
+                    elif action == "code_release.sync":
+                        synced = coderelease.sync(status.config)
+                        result.update(synced)
+                        engine = getattr(status, "engine", None)
+                        rebuilt = False
+                        if engine is not None:
+                            try:
+                                engine.store.rebuild(force=True)
+                                status.docs = engine.store.docs
+                                status.chunks = len(engine.store.chunks)
+                                rebuilt = True
+                            except Exception:
+                                pass
+                        result["index_rebuilt"] = rebuilt
+                        result["message"] = (
+                            f"已同步 {synced.get('tag')}（{synced.get('files', 0)} 个文件）"
+                            + ("，索引已重建" if rebuilt else "")
+                        )
                     elif action == "index.rebuild":
                         engine = getattr(status, "engine", None)
                         if engine is None:
