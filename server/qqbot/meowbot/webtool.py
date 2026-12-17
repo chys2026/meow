@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -73,9 +74,35 @@ class _TextExtractor(HTMLParser):
         title = " ".join("".join(self._title).split())
         raw = "".join(self._parts)
         lines = [" ".join(line.split()) for line in raw.splitlines()]
-        text = "\n".join(line for line in lines if line)
+        noise = {"Uh oh!", "There was an error while loading. Please reload this page."}
+        text = "\n".join(line for line in lines if line and line not in noise)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         return title, text
+
+
+_GITHUB_REPO_RE = re.compile(
+    r'<a\s[^>]*href="/([^"/\s]+)/([^"/\s]+)"[^>]*itemprop="name codeRepository"[^>]*>(.*?)</a>',
+    re.I | re.S,
+)
+_GITHUB_DESC_RE = re.compile(r'itemprop="description"[^>]*>\s*(.*?)\s*</p>', re.I | re.S)
+
+
+def _github_repo_list(html_text: str) -> list[str]:
+    """把 GitHub 用户仓库页压成紧凑的“仓库名：简介”清单，避免导航噪声占满截断预算。"""
+    matches = list(_GITHUB_REPO_RE.finditer(html_text or ""))
+    out: list[str] = []
+    for i, m in enumerate(matches):
+        name = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", m.group(3)))).strip() or m.group(2)
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(html_text)
+        dm = _GITHUB_DESC_RE.search(html_text, m.end(), end)
+        desc = ""
+        if dm:
+            desc = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", dm.group(1)))).strip()
+        line = f"- {name}"
+        if desc:
+            line += f"：{desc[:100]}"
+        out.append(line)
+    return out
 
 
 def _allowed_host(host: str, domains: tuple[str, ...] | list[str]) -> bool:
@@ -148,6 +175,12 @@ def fetch_page(
         title, text = parser.result()
         if not text:
             text = decoded
+    final_host = (urlsplit(fetched.url).hostname or "").lower()
+    if final_host in ("github.com", "www.github.com"):
+        repos = _github_repo_list(decoded)
+        if repos:
+            # 结构化仓库清单放正文前面，保证作者开源项目类问题能拿到完整列表
+            text = f"GitHub 仓库列表（{len(repos)} 个）：\n" + "\n".join(repos) + "\n\n" + text
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text) > max_chars:

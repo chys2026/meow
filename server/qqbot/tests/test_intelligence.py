@@ -215,6 +215,25 @@ class WebToolTest(unittest.TestCase):
         self.assertNotIn("navigation noise", page.text)
         self.assertNotIn("footer noise", page.text)
 
+    def test_github_repo_list_extracted(self):
+        html = (
+            b'<html><body><a href="/upchr/meow" itemprop="name codeRepository">meow</a>'
+            b'<p itemprop="description">\xe7\x8c\xab\xe7\xaa\x9d Meow TV</p>'
+            b'<a href="/upchr/meow-sources-hub" itemprop="name codeRepository">meow-sources-hub</a>'
+            b'<p itemprop="description">\xe8\x81\x9a\xe5\x90\x88\xe6\xba\x90</p></body></html>'
+        )
+        fake = SimpleNamespace(
+            url="https://github.com/upchr?tab=repositories",
+            content_type="text/html; charset=utf-8", data=html,
+        )
+        with patch.object(webtool.SafeFetcher, "fetch", return_value=fake):
+            page = webtool.fetch_page(
+                "https://github.com/upchr?tab=repositories", allowed_domains=("github.com",)
+            )
+        self.assertIn("GitHub 仓库列表（2 个）", page.text)
+        self.assertIn("- meow：猫窝 Meow TV", page.text)
+        self.assertIn("- meow-sources-hub：聚合源", page.text)
+
 
 class RichmediaDocumentTest(unittest.IsolatedAsyncioTestCase):
     async def test_upload_document_returns_file_info(self):
