@@ -50,6 +50,7 @@ const form = ref<{
   pass: string
   domain: string
   token: string
+  dirPass: string
 }>({
   name: '',
   base: '',
@@ -58,6 +59,7 @@ const form = ref<{
   pass: '',
   domain: '',
   token: '',
+  dirPass: '',
 })
 const busy = ref(false)
 const msg = ref('')
@@ -175,7 +177,7 @@ const baseHint = computed(() => {
   if (type.value === 'webdav')
     return '可只填 192.168.1.19:5005（自动补 http://）；群晖/威联通/Alist 填到 /dav 这一层'
   if (type.value === 'alist')
-    return '填 Alist/OpenList 服务地址（不用带 /dav 或 /api）；根路径可写 /阿里云盘/电影 或留空'
+    return '填服务地址（不用带 /dav 或 /api），或直接粘贴 /s/<分享ID> 分享链接；根路径可写 /阿里云盘/电影 或留空'
   return ''
 })
 
@@ -399,6 +401,7 @@ async function lsNet(rel: string) {
         domain: form.value.domain,
         ...(form.value.pass ? { pass: form.value.pass } : {}),
         ...(form.value.token ? { token: form.value.token } : {}),
+        ...(form.value.dirPass ? { dirPass: form.value.dirPass } : {}),
       },
       rel,
     )
@@ -630,6 +633,7 @@ async function test() {
       domain: form.value.domain,
       ...(form.value.pass ? { pass: form.value.pass } : {}),
       ...(form.value.token ? { token: form.value.token } : {}),
+      ...(form.value.dirPass ? { dirPass: form.value.dirPass } : {}),
     })
     msgOk.value = !!r.ok
     msg.value = r.ok ? `连接成功（根目录 ${r.entries ?? 0} 项）` : r.msg || '连接失败'
@@ -651,7 +655,7 @@ async function save() {
     const all = cur.libs || []
     // 编辑时保留原 id：id 变了后端会当成新增，旧条目还留在配置里
     const id = editId.value || 'lib' + Date.now().toString(36)
-    const item: Partial<LibraryInfo> & { pass?: string; token?: string } = {
+    const item: Partial<LibraryInfo> & { pass?: string; token?: string; dirPass?: string } = {
       id,
       name: form.value.name || form.value.base,
       type: type.value,
@@ -663,6 +667,7 @@ async function save() {
     // 密码/令牌留空 = 不改。后端只在本字段出现时覆盖，所以空串绝不能发出去。
     if (form.value.pass) item.pass = form.value.pass
     if (form.value.token) item.token = form.value.token
+    if (form.value.dirPass) item.dirPass = form.value.dirPass
     // 整表提交：编辑要把原条目替换掉，而不是再追加一条同 id 的
     const others = all.filter((x) => x.id !== id)
     await saveLibrary([...others, item])
@@ -751,6 +756,7 @@ onMounted(async () => {
       pass: '',
       domain: l.domain || '',
       token: '',
+      dirPass: '',
     }
     stage.value = 'form'
     // 数据回来晚于 tv-nav 第一次落焦：再钉一次到名称输入框
@@ -929,6 +935,18 @@ onBeforeUnmount(() => {
             type="password"
             :placeholder="isEdit ? '留空 = 不修改' : 'Alist/OpenList 后台「设置 → 其他」里的令牌'"
             class="mt-1 w-full rounded-md border border-line bg-field px-3 py-2 font-mono text-sm outline-none focus:border-accent/60"
+          />
+        </label>
+
+        <!-- Alist/OpenList 加密目录的密码；与账号密码不是一回事 -->
+        <label v-if="type === 'alist'" class="block">
+          <span class="text-xs text-ink-3">目录密码（可选，留空 = 不修改）</span>
+          <input
+            v-model="form.dirPass"
+            data-tv-input-owner
+            type="password"
+            :placeholder="isEdit ? '留空 = 不修改' : '打开加密目录时的密码；公开目录留空'"
+            class="mt-1 w-full rounded-md border border-line bg-field px-3 py-2 text-sm outline-none focus:border-accent/60"
           />
         </label>
 

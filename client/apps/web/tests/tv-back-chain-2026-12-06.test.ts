@@ -115,3 +115,14 @@ describe('返回链不残留已卸载页面的闭包', () => {
     expect(block).toContain('prevConsumeBack')
   })
 })
+
+describe('搜索页 → 详情页：搜索页的返回钩子不能吃掉详情页的第一次返回', () => {
+  const SEARCH = read('client', 'apps', 'web', 'src', 'views', 'SearchView.vue')
+
+  it('跳详情前主动释放 __meowTvPageBack，且 handler 只在 search 路由生效', () => {
+    expect(SEARCH).toContain('function releaseTvPageBack()')
+    expect(SEARCH).toContain('releaseTvPageBack()')
+    expect(SEARCH).toContain("if (route.name !== 'search') return false")
+    expect(SEARCH).toContain("window.dispatchEvent(new Event('meow:tv-pageback'))")
+  })
+})

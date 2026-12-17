@@ -100,12 +100,14 @@ public final class Library {
         // 表现为「删了一个库，别的库开始 401」。
         java.util.Map<String, String> oldPass = new java.util.HashMap<>();
         java.util.Map<String, String> oldToken = new java.util.HashMap<>();
+        java.util.Map<String, String> oldDirPass = new java.util.HashMap<>();
         JSONArray prev = loadConfig().optJSONArray("libs");
         for (int i = 0; prev != null && i < prev.length(); i++) {
             JSONObject x = prev.optJSONObject(i);
             if (x == null) continue;
             oldPass.put(x.optString("id", ""), x.optString("pass", ""));
             oldToken.put(x.optString("id", ""), x.optString("token", ""));
+            oldDirPass.put(x.optString("id", ""), x.optString("dirPass", ""));
         }
         // 只保留认识的字段，避免前端把无关东西写进磁盘
         JSONArray clean = new JSONArray();
@@ -131,6 +133,10 @@ public final class Library {
             String tok = x.optString("token", "");
             if (tok.isEmpty()) tok = oldToken.getOrDefault(id, "");
             if (!tok.isEmpty()) o.put("token", tok);
+            // Alist/OpenList 加密目录的密码：同样留空 = 不改
+            String dirPass = x.optString("dirPass", "");
+            if (dirPass.isEmpty()) dirPass = oldDirPass.getOrDefault(id, "");
+            if (!dirPass.isEmpty()) o.put("dirPass", dirPass);
             o.put("root", normalizeRoot(x.optString("root", "")));
             if (x.has("domain")) o.put("domain", x.optString("domain", ""));
             else o.put("domain", "");
@@ -227,6 +233,7 @@ public final class Library {
             o.put("user", x.optString("user", ""));
             o.put("hasPass", !x.optString("pass", "").isEmpty());
             o.put("hasToken", !x.optString("token", "").isEmpty());
+            o.put("hasDirPass", !x.optString("dirPass", "").isEmpty());
             o.put("root", x.optString("root", ""));
             o.put("domain", x.optString("domain", ""));
             out.put(o);
@@ -355,6 +362,12 @@ public final class Library {
             return "连接超时：网络不通或被防火墙拦住";
         }
         if (low.contains("alist")) {
+            if (low.contains("share")) {
+                if (low.contains("password") || low.contains("401")) return "分享密码不对，或这个分享需要密码";
+                if (low.contains("expired")) return "分享链接已过期";
+                if (low.contains("disabled") || low.contains("consumed")) return "分享已失效";
+                if (low.contains("preview") || low.contains("download")) return "该分享不允许预览或下载";
+            }
             if (low.contains("guest user is disabled")) {
                 return "Alist/OpenList 没开游客访问：请填账号密码或后台令牌";
             }
@@ -1095,12 +1108,58 @@ public final class Library {
      */
     private static final java.util.concurrent.ConcurrentHashMap<String, String[]> ALIST_TOKENS =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** 分享密码换来的访问 token：origin|shareId|pass → {token, expireAt}。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String[]> ALIST_SHARE_TOKENS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * 解析「分享链接」形态的 base：`https://host/s/<shareId>`（可带 /子路径）。
+     *
+     * <p>普通地址返回 null。分享模式下没有后台账号概念，密码是**分享密码**
+     * （填在 pass 字段），列表/文件都走 `/api/public/share/*`。
+     */
+    private static JSONObject alistShare(JSONObject lib) {
+        String b = lib.optString("base", "").trim();
+        if (!b.matches("(?i)^https?://.*")) b = "http://" + b;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)^(https?://[^/]+)/s/([A-Za-z0-9_-]{1,64})(/.*)?$")
+                .matcher(b);
+        if (!m.matches()) return null;
+        String tail = m.group(3) == null ? "" : m.group(3);
+        int q = tail.indexOf('?');
+        if (q >= 0) tail = tail.substring(0, q);
+        try {
+            tail = java.net.URLDecoder.decode(tail, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        JSONObject out = new JSONObject();
+        try {
+            out.put("origin", m.group(1));
+            out.put("shareId", m.group(2));
+            out.put("path", normalizeRoot(tail));
+        } catch (Exception e) {
+            return null;
+        }
+        return out;
+    }
 
     private static String alistBase(JSONObject lib) {
-        String b = lib.optString("base", "").trim();
+        JSONObject sh = alistShare(lib);
+        String b = sh != null ? sh.optString("origin", "") : lib.optString("base", "").trim();
         while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
         if (!b.isEmpty() && !b.matches("(?i)^https?://.*")) b = "http://" + b;
         return b;
+    }
+
+    /** 片库根：普通模式就是 root；分享链接里 /s/<id>/子路径 也算根的一部分。 */
+    private static String alistRoot(JSONObject lib) {
+        String root = normalizeRoot(lib.optString("root", ""));
+        JSONObject sh = alistShare(lib);
+        if (sh == null) return root;
+        String suffix = normalizeRoot(sh.optString("path", ""));
+        if (suffix.isEmpty()) return root;
+        if (root.isEmpty()) return suffix;
+        return normalizeRoot(suffix + "/" + root);
     }
 
     private static String alistTokenKey(JSONObject lib) {
@@ -1191,12 +1250,123 @@ public final class Library {
         for (String seg : r.split("/")) {
             if ("..".equals(seg)) throw new IllegalArgumentException("路径不能包含 ..");
         }
-        String root = normalizeRoot(lib.optString("root", ""));
+        String root = alistRoot(lib);
         if (r.isEmpty()) return root.isEmpty() ? "/" : root;
         return root + "/" + r;
     }
 
+    // ------------------------------------------------------------ 分享（Alist / OpenList）
+
+    private static String alistShareToken(JSONObject lib, boolean force) throws Exception {
+        JSONObject sh = alistShare(lib);
+        if (sh == null) return "";
+        String shareId = sh.optString("shareId", "");
+        String pass = lib.optString("pass", "");
+        String key = sh.optString("origin", "") + "|" + shareId + "|" + pass;
+        long now = System.currentTimeMillis();
+        String[] cached = ALIST_SHARE_TOKENS.get(key);
+        if (!force && cached != null && cached.length >= 2 && cached[1] != null
+                && Long.parseLong(cached[1]) > now) {
+            return cached[0] == null ? "" : cached[0];
+        }
+        JSONObject resp = alistRequest(lib, "/api/public/share/auth",
+                new JSONObject().put("share_id", shareId).put("password", pass), "", false);
+        JSONObject data = resp.optJSONObject("data");
+        String token = data == null ? "" : data.optString("token", "");
+        ALIST_SHARE_TOKENS.put(key, new String[]{token, String.valueOf(now + ALIST_TOKEN_TTL_MS)});
+        return token;
+    }
+
+    private static JSONObject alistShareCall(JSONObject lib, String api, JSONObject body) throws Exception {
+        String token = alistShareToken(lib, false);
+        body.put("token", token);
+        try {
+            return alistRequest(lib, api, body, "", false);
+        } catch (IOException e) {
+            String msg = String.valueOf(e.getMessage());
+            if (msg.contains("/401")) {
+                String fresh = alistShareToken(lib, true);
+                body.put("token", fresh);
+                return alistRequest(lib, api, body, "", false);
+            }
+            throw e;
+        }
+    }
+
+    /** 分享接口返回的 path 是相对分享根的；换成相对「片库根」。 */
+    private static String alistShareRelOf(String itemPath, String root, String rel, String name) {
+        String p = itemPath == null ? "" : itemPath.replace('\\', '/');
+        if (p.isEmpty()) return rel.isEmpty() ? name : rel + "/" + name;
+        String r = normalizeRoot(root);
+        if (!r.isEmpty()) {
+            if (p.equals(r)) p = "";
+            else if (p.startsWith(r + "/")) p = p.substring(r.length() + 1);
+            else if (p.startsWith("/")) p = p.substring(1);
+        } else if (p.startsWith("/")) {
+            p = p.substring(1);
+        }
+        return p;
+    }
+
+    private static JSONObject listAlistShare(JSONObject lib, String rel) throws Exception {
+        String full = alistFullPath(lib, rel);
+        String root = alistRoot(lib);
+        String r = rel == null ? "" : rel.replace('\\', '/');
+        while (r.startsWith("/")) r = r.substring(1);
+        while (r.endsWith("/")) r = r.substring(0, r.length() - 1);
+        JSONArray dirs = new JSONArray();
+        JSONArray files = new JSONArray();
+        List<JSONObject> all = new ArrayList<>();
+        int page = 1;
+        final int pageSize = 500;
+        for (int guard = 0; guard < 40; guard++) {
+            JSONObject resp = alistShareCall(lib, "/api/public/share/list", new JSONObject()
+                    .put("share_id", alistShare(lib).optString("shareId", ""))
+                    .put("path", full)
+                    .put("page", page)
+                    .put("per_page", pageSize));
+            JSONObject data = resp.optJSONObject("data");
+            JSONArray content = data == null ? null : data.optJSONArray("content");
+            int got = content == null ? 0 : content.length();
+            for (int i = 0; i < got; i++) {
+                JSONObject e = content.optJSONObject(i);
+                if (e != null) all.add(e);
+            }
+            long total = data == null ? 0 : data.optLong("total", 0);
+            boolean hasMore = data != null && data.has("has_more")
+                    ? data.optBoolean("has_more", false)
+                    : (total > 0 && all.size() < total);
+            if (got == 0) break;
+            if (total > 0 && all.size() >= total) break;
+            if (!hasMore) break;
+            page++;
+        }
+        for (JSONObject e : all) {
+            String name = e.optString("name", "");
+            if (name.isEmpty()) continue;
+            boolean isDir = e.optBoolean("is_dir", false);
+            String path = alistShareRelOf(e.optString("path", ""), root, r, name);
+            JSONObject o = new JSONObject();
+            o.put("name", name);
+            o.put("path", path);
+            o.put("dir", isDir);
+            if (!isDir) {
+                o.put("size", e.optLong("size", 0));
+                o.put("type", guessContentType(name));
+            }
+            o.put("mtime", e.optString("modified", ""));
+            if (isDir) dirs.put(o);
+            else files.put(o);
+        }
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("dirs", dirs);
+        out.put("files", files);
+        return out;
+    }
+
     private static JSONObject listAlist(JSONObject lib, String rel) throws Exception {
+        if (alistShare(lib) != null) return listAlistShare(lib, rel);
         String full = alistFullPath(lib, rel);
         String r = rel == null ? "" : rel.replace('\\', '/');
         while (r.startsWith("/")) r = r.substring(1);
@@ -1211,7 +1381,7 @@ public final class Library {
         for (int guard = 0; guard < 40; guard++) {
             JSONObject resp = alistCall(lib, "/api/fs/list", new JSONObject()
                     .put("path", full)
-                    .put("password", "")
+                    .put("password", lib.optString("dirPass", ""))
                     .put("page", page)
                     .put("per_page", pageSize)
                     .put("refresh", false));
@@ -1264,9 +1434,27 @@ public final class Library {
      */
     public static String alistFileUrl(JSONObject lib, String rel) throws Exception {
         String full = alistFullPath(lib, rel);
+        JSONObject sh = alistShare(lib);
+        if (sh != null) {
+            JSONObject resp = alistShareCall(lib, "/api/public/share/get", new JSONObject()
+                    .put("share_id", sh.optString("shareId", ""))
+                    .put("path", full));
+            JSONObject data = resp.optJSONObject("data");
+            JSONObject item = data == null ? null : data.optJSONObject("item");
+            if (item == null) throw new IOException("分享文件不存在：" + full);
+            if (item.optBoolean("is_dir", false)) throw new IllegalArgumentException("不是文件：" + rel);
+            String url = item.optString("preview_url", "");
+            if (url.isEmpty()) url = item.optString("download_url", "");
+            if (url.isEmpty()) throw new IOException("该分享不允许预览或下载");
+            if (!url.matches("(?i)^https?://.*")) {
+                String origin = sh.optString("origin", "");
+                url = origin + (url.startsWith("/") ? "" : "/") + url;
+            }
+            return url;
+        }
         JSONObject resp = alistCall(lib, "/api/fs/get", new JSONObject()
                 .put("path", full)
-                .put("password", ""));
+                .put("password", lib.optString("dirPass", "")));
         JSONObject data = resp.optJSONObject("data");
         if (data == null) throw new IOException("AList 文件不存在：" + full);
         if (data.optBoolean("is_dir", false)) throw new IllegalArgumentException("不是文件：" + rel);
@@ -1280,6 +1468,120 @@ public final class Library {
             }
         }
         return url;
+    }
+
+    /**
+     * 片库内搜索。
+     *
+     * <p>优先用 AList/OpenList 的 `/api/fs/search`（服务端索引，一次请求）；
+     * 搜索索引没建 / 分享链接 / 其它存储类型 → 退化成逐层扫描（有 6 秒与 300 节点预算）。
+     * 结果 path 一律相对片库根，和浏览接口同一契约。
+     */
+    public static JSONObject search(String libId, String rel, String keyword, int limit) throws Exception {
+        JSONObject lib = findLib(libId);
+        if (lib == null) throw new IllegalArgumentException("未知片库：" + libId);
+        String kw = keyword == null ? "" : keyword.trim();
+        int cap = Math.max(1, Math.min(limit, 200));
+        if (kw.isEmpty()) {
+            return new JSONObject().put("ok", true).put("list", new JSONArray())
+                    .put("truncated", false).put("total", 0);
+        }
+        if ("alist".equals(lib.optString("type", "")) && alistShare(lib) == null) {
+            try {
+                JSONObject resp = alistCall(lib, "/api/fs/search", new JSONObject()
+                        .put("parent", alistFullPath(lib, rel))
+                        .put("keywords", kw)
+                        .put("scope", 0)
+                        .put("page", 1)
+                        .put("per_page", cap)
+                        .put("password", lib.optString("dirPass", "")));
+                JSONObject data = resp.optJSONObject("data");
+                JSONArray content = data == null ? null : data.optJSONArray("content");
+                if (content != null) return alistSearchResult(lib, rel, content, cap);
+            } catch (Exception ignored) {
+                /* 搜索索引未初始化 / 接口不存在 / 分享模式 → 扫描兜底 */
+            }
+        }
+        return scanSearch(lib, rel, kw, cap);
+    }
+
+    private static JSONObject alistSearchResult(JSONObject lib, String rel, JSONArray content, int cap)
+            throws Exception {
+        String root = alistRoot(lib);
+        JSONArray arr = new JSONArray();
+        for (int i = 0; i < content.length() && arr.length() < cap; i++) {
+            JSONObject node = content.optJSONObject(i);
+            if (node == null) continue;
+            String name = node.optString("name", "");
+            if (name.isEmpty()) continue;
+            String parent = node.optString("parent", "");
+            String p = parent == null ? "" : parent.replace('\\', '/');
+            String r = normalizeRoot(root);
+            if (!r.isEmpty()) {
+                if (p.equals(r)) p = "";
+                else if (p.startsWith(r + "/")) p = p.substring(r.length() + 1);
+                else continue; // 索引里别的目录，越出本库根
+            } else if (p.startsWith("/")) {
+                p = p.substring(1);
+            }
+            boolean isDir = node.optBoolean("is_dir", false);
+            JSONObject o = new JSONObject();
+            o.put("name", name);
+            o.put("path", p.isEmpty() ? name : p + "/" + name);
+            o.put("dir", isDir);
+            if (!isDir) {
+                o.put("size", node.optLong("size", 0));
+                o.put("type", guessContentType(name));
+            }
+            o.put("mtime", "");
+            arr.put(o);
+        }
+        return new JSONObject().put("ok", true).put("list", arr)
+                .put("truncated", arr.length() >= cap).put("total", arr.length());
+    }
+
+    private static JSONObject scanSearch(JSONObject lib, String rel, String kw, int cap) throws Exception {
+        String lower = kw.toLowerCase();
+        JSONArray arr = new JSONArray();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        queue.add(rel == null ? "" : rel);
+        long deadline = System.currentTimeMillis() + 6000;
+        int visited = 0;
+        boolean truncated = false;
+        while (!queue.isEmpty()) {
+            if (System.currentTimeMillis() > deadline || visited >= 300 || arr.length() >= cap) {
+                truncated = !queue.isEmpty();
+                break;
+            }
+            String cur = queue.poll();
+            visited++;
+            JSONObject page;
+            try {
+                page = browse(lib, cur);
+            } catch (Exception e) {
+                continue;
+            }
+            JSONArray dirs = page.optJSONArray("dirs");
+            for (int i = 0; dirs != null && i < dirs.length(); i++) {
+                JSONObject d = dirs.optJSONObject(i);
+                if (d == null) continue;
+                if (d.optString("name", "").toLowerCase().contains(lower) && arr.length() < cap) {
+                    arr.put(new JSONObject(d.toString()));
+                }
+                String p = d.optString("path", "");
+                if (p.split("/").length <= 6) queue.add(p);
+            }
+            JSONArray files = page.optJSONArray("files");
+            for (int i = 0; files != null && i < files.length() && arr.length() < cap; i++) {
+                JSONObject f = files.optJSONObject(i);
+                if (f == null) continue;
+                if (f.optString("name", "").toLowerCase().contains(lower)) {
+                    arr.put(new JSONObject(f.toString()));
+                }
+            }
+        }
+        return new JSONObject().put("ok", true).put("list", arr)
+                .put("truncated", truncated).put("total", arr.length());
     }
 
     /** 读 Alist 上的小文本（.strm / .m3u）：走上游 /d/ 流，最多 maxBytes。 */

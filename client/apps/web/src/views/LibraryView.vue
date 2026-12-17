@@ -34,12 +34,14 @@ import {
   loadMetaMirror,
   posterMirrorBase,
   saveMetaMirror,
+  tvInputDelegate,
 } from '@/api/nativeBridge'
 import {
   coverTitleFor,
   dirKindOf,
   fetchLibraryDir,
   fetchLibrary,
+  searchLibrary,
   fmtSize,
   groupByTitle,
   libraryDanmakuTitle,
@@ -121,6 +123,90 @@ useSwipeTabs(rootEl, {
 const dirs = ref<LibraryEntry[]>([])
 const groups = ref<TitleGroup[]>([])
 const error = ref('')
+
+/*
+ * 片库搜索（2026-12-17）：只搜当前库、当前目录以下的文件/目录。
+ *
+ * 输入 400ms 防抖；结果替换当前卡片墙，点目录继续下钻、点影片组进影片层，
+ * 返回时回到搜索结果（searchW 不清空）。后端优先 AList 搜索索引，其他类型扫描。
+ */
+const searchW = ref('')
+const searchBusy = ref(false)
+const searchHits = ref<LibraryEntry[]>([])
+const searchMsg = ref('')
+const searchTruncated = ref(false)
+const searchActive = computed(() => !!searchW.value.trim() && trail.value.length > 0)
+const searchDirs = computed(() => searchHits.value.filter((x) => x.dir))
+const searchGroups = computed(() => groupByTitle(searchHits.value.filter((x) => !x.dir), currentName.value))
+let searchSeq = 0
+let searchTimer: number | undefined
+
+function resetSearch() {
+  searchW.value = ''
+  searchHits.value = []
+  searchMsg.value = ''
+  searchBusy.value = false
+  searchTruncated.value = false
+  searchSeq++
+  if (searchTimer !== undefined) {
+    window.clearTimeout(searchTimer)
+    searchTimer = undefined
+  }
+}
+
+async function runSearchNow() {
+  const kw = searchW.value.trim()
+  if (!kw || !trail.value.length) {
+    searchHits.value = []
+    return
+  }
+  const seq = ++searchSeq
+  searchBusy.value = true
+  searchMsg.value = ''
+  searchTruncated.value = false
+  try {
+    const r = await searchLibrary(currentLib.value, currentPath.value, kw, 120)
+    if (seq !== searchSeq) return
+    searchHits.value = r.ok ? r.list || [] : []
+    searchMsg.value = r.ok ? '' : r.msg || '搜索失败'
+    searchTruncated.value = !!r.truncated
+  } catch (e) {
+    if (seq !== searchSeq) return
+    searchHits.value = []
+    searchMsg.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (seq === searchSeq) searchBusy.value = false
+  }
+}
+
+watch(searchW, () => {
+  if (searchTimer !== undefined) window.clearTimeout(searchTimer)
+  if (!searchW.value.trim()) {
+    resetSearch()
+    return
+  }
+  searchTimer = window.setTimeout(() => {
+    searchTimer = undefined
+    void runSearchNow()
+  }, 400)
+})
+
+/**
+ * 目录变化后搜索词/结果作废（点搜索结果进目录、逐级返回都会触发）。
+ * 直接读 trail：currentPath 在本模块后面才声明，setup 期读它会 TDZ 抛错（白屏）。
+ */
+watch(() => trail.value[trail.value.length - 1]?.path || '', () => {
+  if (searchW.value) resetSearch()
+})
+
+/*
+ * TV 遥控器点搜索框：挂容器/输入框的 `tvInputDelegate`（与搜索页、添加片库
+ * 弹框同一套判据）：
+ *   - 输入框在屏幕下半 → 原生对话框，结果写回并 dispatch input → v-model 更新
+ *     → searchW 的 watch 防抖 400ms 自动搜索
+ *   - 在上半（片库页搜索框就在页头）→ 就地聚焦 + 原生补一次 showIme
+ * 不要再自己写第二套：原来少了"就地输入"分支，TV 上半屏的框点了不出键盘。
+ */
 
 /**
  * 卡片墙渐进渲染（2026-11-30 性能批）。
@@ -286,6 +372,7 @@ async function loadRoot() {
 
 /** 进入某目录（lib + 相对路径）。hist=false 只用于深链重建，不再压历史。 */
 async function open(lib: string, path: string, name: string, hist = true) {
+  if (searchW.value) resetSearch()
   loading.value = true
   error.value = ''
   activeGroup.value = null
@@ -1471,6 +1558,28 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 片库搜索：只在库内目录显示；结果替换下方卡片墙 -->
+      <div v-if="tab === 'lib' && trail.length && !activeGroup" class="mt-3 flex items-center gap-2">
+        <input
+          v-model="searchW"
+          type="search"
+          data-tv-input-owner
+          placeholder="搜索当前目录（文件名 / 目录名）"
+          class="h-9 min-w-0 flex-1 rounded-full border border-transparent bg-field px-4 text-sm outline-none transition placeholder:text-ink-3 focus:border-accent/40"
+          @click="tvInputDelegate"
+          @keyup.enter="runSearchNow"
+        />
+        <span v-if="searchBusy" class="shrink-0 text-[11px] text-ink-3">搜索中…</span>
+        <button
+          v-if="searchW"
+          type="button"
+          class="shrink-0 rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
+          @click="resetSearch"
+        >
+          清除
+        </button>
+      </div>
+
       <!-- 影片层：目录名做面包屑的第二段 -->
       <div v-if="activeGroup && trail.length" class="mt-1 text-[11px] text-ink-3">
         {{ trail.map((t) => t.name).join(' / ') }}
@@ -1661,6 +1770,63 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+      </template>
+
+      <!-- ────────── 搜索结果 ────────── -->
+      <template v-else-if="searchActive">
+        <div class="mt-4 flex flex-wrap items-center gap-2 text-xs text-ink-3">
+          <span>搜索「{{ searchW.trim() }}」：{{ searchHits.length }} 个结果</span>
+          <span v-if="searchTruncated" class="text-warn">结果较多，只显示前 {{ searchHits.length }} 个</span>
+        </div>
+
+        <div v-if="searchDirs.length" class="mt-4 space-y-2">
+          <button
+            v-for="d in searchDirs"
+            :key="d.path"
+            type="button"
+            class="flex w-full items-center gap-3 rounded-lg border border-line bg-card px-3 py-2 text-left text-sm transition hover:border-accent/30 hover:bg-elevated"
+            :data-tv-key="'search-dir-' + encodeURIComponent(d.path)"
+            @click="open(currentLib, d.path, d.name)"
+          >
+            <span class="shrink-0">📁</span>
+            <span class="min-w-0 flex-1 truncate">{{ d.name }}</span>
+            <span class="max-w-[45%] shrink-0 truncate text-[11px] text-ink-3">{{ d.path }}</span>
+          </button>
+        </div>
+
+        <div v-if="searchGroups.length" class="poster-grid mt-5" :style="colsStyle(cols)">
+          <button
+            v-for="g in searchGroups"
+            :key="groupKey(g)"
+            type="button"
+            class="group block w-full text-left"
+            :data-tv-key="'search-grp-' + encodeURIComponent(groupKey(g))"
+            @click="openGroup(g)"
+          >
+            <div class="relative aspect-[2/3] overflow-hidden rounded-lg bg-elevated">
+              <img
+                v-if="groupPosterOf(g)"
+                :src="groupPosterOf(g)"
+                :alt="g.title"
+                class="h-full w-full object-cover transition duration-300 group-hover:brightness-110"
+                loading="lazy"
+                decoding="async"
+              />
+              <div v-else class="flex h-full w-full flex-col items-center justify-center gap-2 bg-field px-3 text-center text-ink-3">
+                <span class="line-clamp-3 text-[length:var(--fs-mini)] leading-snug">{{ g.title }}</span>
+              </div>
+              <span v-if="g.files.length > 1" class="poster-badge font-medium">{{ g.files.length }} 集</span>
+            </div>
+            <div class="mt-2 px-0.5">
+              <div class="poster-title truncate font-medium text-ink group-hover:text-accent">{{ g.title }}</div>
+              <div class="mt-0.5 truncate text-[11px] text-ink-3">{{ g.files.length }} 集</div>
+            </div>
+          </button>
+        </div>
+
+        <p v-if="!searchBusy && !searchHits.length" class="mt-16 text-center text-sm text-ink-3">
+          {{ searchMsg || '没有找到匹配的文件或目录' }}
+        </p>
       </template>
 
       <!-- ────────── 目录层：对齐首页的海报卡片墙 ────────── -->

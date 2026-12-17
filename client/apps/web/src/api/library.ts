@@ -28,8 +28,12 @@ export interface LibraryInfo {
   hasPass: boolean
   /** Alist/OpenList 是否已保存令牌（真值不回显） */
   hasToken?: boolean
+  /** Alist/OpenList 是否已保存加密目录密码（真值不回显） */
+  hasDirPass?: boolean
   /** 仅在保存/测试/浏览的表单里提交；后端不回显 */
   token?: string
+  /** Alist/OpenList 加密目录密码；仅在表单里提交，后端不回显 */
+  dirPass?: string
   root: string
   /** SMB 域账号的域；其它类型为空串 */
   domain?: string
@@ -70,6 +74,30 @@ export function fetchLibrary(): Promise<LibraryOverview> {
 export function fetchLibraryDir(lib: string, path: string): Promise<LibraryList> {
   const q = new URLSearchParams({ lib, path })
   return req<LibraryList>(`/api/library?${q}`)
+}
+
+export interface LibrarySearchResult {
+  ok: boolean
+  msg?: string
+  list: LibraryEntry[]
+  truncated?: boolean
+  total?: number
+}
+
+/**
+ * 片库搜索：从 `path` 往下找文件名/目录名包含 `wd` 的条目。
+ *
+ * 后端优先用 AList 的搜索索引（一次请求），索引不可用/分享链接/其它类型
+ * 退化成有预算的逐层扫描，所以结果可能带 `truncated`（没扫完）。
+ */
+export function searchLibrary(
+  lib: string,
+  path: string,
+  wd: string,
+  limit = 80,
+): Promise<LibrarySearchResult> {
+  const q = new URLSearchParams({ action: 'search', lib, path, wd, limit: String(limit) })
+  return req<LibrarySearchResult>(`/api/library?${q}`)
 }
 
 /** 保存整个库列表（后端按 id 覆盖写）。 */

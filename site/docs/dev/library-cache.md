@@ -128,6 +128,17 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
   不能长期缓存）；路由 `sendAlistLibraryFile()` 交给 `pipeUpstreamHttp()`，与 WebDAV 共用
   Range 透传代理——不让浏览器直连 Alist（CORS + sign 过期 + 内网 HTTP 混合内容）。
 - 探测与转码与 SMB 同路：走内部回环 `/api/library/stream`（Range 正常转发）。
+- **目录密码**：`dirPass` 字段（加密目录的 meta 密码），与 `pass`/`token` 同样
+  「留空 = 不改」并存盘，`publicConfig` 只回 `hasDirPass` 不回真值；`fs/list`、
+  `fs/get`、`fs/search` 的 `password` 都带它。
+- **分享链接**：`base` 形如 `https://host/s/<shareId>` 时 `alistShare()` 解析出
+  origin/shareId/子路径，走 `/api/public/share/{auth,list,get}`：分享密码填在 `pass`
+  （`auth` 换 token，进程内缓存 12h，401 强刷一次），文件用返回的 `preview_url`
+  优先、退 `download_url`（URL 自带 `auth` 参数）；分享不支持服务端搜索，自动走扫描。
+- **搜索**：`Library.search(libId, rel, wd, limit)` 优先 `POST /api/fs/search`
+  （`parent`、`keywords`、`scope:0`、`page/per_page`、`password`），索引未建/分享链接/
+  其它类型退化为 `scanSearch()`（逐层 `browse`，6 秒 / 300 节点 / 命中上限预算）；
+  结果 `path` 统一相对库根，`truncated` 标明是否扫完。
 
 ### 1.6 路由与 Range
 
@@ -136,6 +147,7 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
 | `/api/webdav` | POST | 通用 WebDAV 转发（同步/备份用），回 `{ok,status,body}` |
 | `/api/library` | GET | 不带 `lib`：配置 + 每个库的顶层目录；带 `lib&path`：列目录 |
 | `/api/library` | GET | `?action=strm&lib&path`：读 `.strm` 里的首个 http(s) 地址 |
+| `/api/library` | GET | `?action=search&lib&path&wd&limit`：片库内搜索（`LS_POOL` 12 秒上限，超时返回部分） |
 | `/api/library` | POST | 保存整表；`?action=test` 测试连接（成功带顶层目录）；`?action=browse` 保存前浏览候选 SMB/WebDAV/Alist 目录 |
 | `/api/library/stream` | GET | 片库文件流，`lib&path`，Range 透传；`.strm` 302 到 `/api/proxy/stream` |
 
@@ -160,7 +172,8 @@ WebDAV 靠"只接受相对路径"防穿越；本地目录天生是绝对路径�
   ffprobe 读文本没有编码）。直接请求 `/api/library/stream?...strm` 会 302 到代理，
   老客户端也能播。`api/library.ts` 的 `VIDEO_EXT` 把 `strm` 纳入视频条目。
 - **保存前浏览（#5）**：`action=browse` 接受未保存的 `{lib}` + `path`，SMB/WebDAV/Alist
-  复用同一套 `listSmb`/`listWebdav`/`listAlist`。失败统一走 `Library.explain()` 翻成
+  复用同一套 `listSmb`/`listWebdav`/`listAlist`；候选库的 `id` 命中已存条目时
+  `fillSecrets()` 回填 `pass`/`token`/`dirPass`，编辑页测连与浏览才和保存后一致。失败统一走 `Library.explain()` 翻成
   "找不到主机 / 端口不通 / 账号密码不对 / 共享名不存在 / 超时"，
   不把 jcifs/OkHttp 的英文栈甩给用户。
 - `/api/webdav` 的响应体超过 **20 万字符**截断（`LibraryRoutes.java:143`），给"备份文件列表"定的，片库不经过它。

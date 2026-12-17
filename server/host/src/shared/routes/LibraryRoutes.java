@@ -310,6 +310,42 @@ public final class LibraryRoutes {
          * 处理（走 /api/proxy/stream，302 与防盗链都由代理层负责）。
          * 必须在 libId 判空之前：它本身就带 lib+path。
          */
+        if ("search".equals(action)) {
+            String sLib = Api.trimToEmpty(q.get("lib"));
+            String sPath = Api.trimToEmpty(q.get("path"));
+            String wd = Api.trimToEmpty(q.get("wd"));
+            if (sLib.isEmpty() || wd.isEmpty()) {
+                Api.sendJson(ex, 400, "{\"code\":-1,\"msg\":\"lib and wd required\"}");
+                return;
+            }
+            JSONObject slib;
+            try {
+                slib = core.Library.findLib(sLib);
+            } catch (Exception e) {
+                slib = null;
+            }
+            if (slib == null) {
+                Api.sendJson(ex, 404, "{\"code\":-1,\"msg\":\"unknown library\"}");
+                return;
+            }
+            int limit = 80;
+            try {
+                limit = Integer.parseInt(Api.trimToEmpty(q.get("limit")));
+            } catch (Exception ignored) {
+            }
+            limit = Math.max(1, Math.min(limit, 200));
+            try {
+                Api.sendJson(ex, 200, searchWithTimeout(sLib, sPath, wd, limit).toString());
+            } catch (IllegalArgumentException e) {
+                Api.sendJson(ex, 400, new JSONObject().put("code", -1)
+                        .put("msg", String.valueOf(e.getMessage())).toString());
+            } catch (Exception e) {
+                Api.sendJson(ex, 200, new JSONObject().put("ok", false)
+                        .put("msg", core.Library.explain(e)).toString());
+            }
+            return;
+        }
+
         if ("strm".equals(action)) {
             String sLib = Api.trimToEmpty(q.get("lib"));
             String sPath = Api.trimToEmpty(q.get("path"));
@@ -398,6 +434,24 @@ public final class LibraryRoutes {
      * 不设上限就把请求线程一起挂死，用户在弹窗里看到的是"永远转圈"。
      * 超时回一句人话，比无限等待有用。
      */
+    /** 片库搜索加 12 秒上限：扫描兜底可能很慢，超时返回部分结果而不是挂死请求。 */
+    private static JSONObject searchWithTimeout(String libId, String rel, String wd, int limit)
+            throws Exception {
+        java.util.concurrent.Future<JSONObject> f = LS_POOL.submit(
+                () -> core.Library.search(libId, rel, wd, limit));
+        try {
+            return f.get(12, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            f.cancel(true);
+            return new JSONObject().put("ok", true).put("list", new JSONArray())
+                    .put("truncated", true).put("msg", "搜索超时，结果可能不完整");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable c = e.getCause();
+            if (c instanceof IllegalArgumentException) throw (IllegalArgumentException) c;
+            throw new Exception(c == null ? e : c);
+        }
+    }
+
     private static JSONObject lsWithTimeout(String rootId, String rel, boolean withFiles)
             throws Exception {
         java.util.concurrent.Future<JSONObject> f = LS_POOL.submit(
