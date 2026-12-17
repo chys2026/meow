@@ -177,7 +177,7 @@ class Config:
     group_memory_ttl_days: int = 30
     topic_window: int = 1800
     human_delay_max: float = 1.5
-    ack_delay_sec: float = 8.0
+    ack_delay_sec: float = 15.0
     web_fetch_timeout: int = 12
     web_fetch_max_bytes: int = 1024 * 1024
     web_fetch_domains: tuple[str, ...] = ()
@@ -369,7 +369,7 @@ class Config:
             group_memory_ttl_days=max(1, _env_int("QQBOT_GROUP_MEMORY_TTL_DAYS", 30)),
             topic_window=max(300, _env_int("QQBOT_TOPIC_WINDOW", 1800)),
             human_delay_max=max(0.0, _env_float("QQBOT_HUMAN_DELAY_MAX", 1.5)),
-            ack_delay_sec=max(0.0, _env_float("QQBOT_ACK_DELAY", 8.0)),
+            ack_delay_sec=max(0.0, _env_float("QQBOT_ACK_DELAY", 15.0)),
             web_fetch_timeout=max(3, _env_int("QQBOT_WEB_FETCH_TIMEOUT", 12)),
             web_fetch_max_bytes=max(4096, _env_int("QQBOT_WEB_FETCH_MAX_BYTES", 1024 * 1024)),
             web_fetch_domains=tuple(

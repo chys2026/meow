@@ -143,7 +143,7 @@ def build_specs(config) -> dict[str, Spec]:
         Spec("ack_enabled", "长任务先回执", "bool", True, "persona",
              help="模型/工具超过阈值还没出结果时先回一句“稍等”"),
         Spec("ack_delay", "长任务回执阈值(秒)", "int",
-             int(getattr(config, "ack_delay_sec", 8)), "persona", minimum=2, maximum=60),
+             int(getattr(config, "ack_delay_sec", 15)), "persona", minimum=2, maximum=60),
         Spec("human_style", "去客服腔润色", "bool", True, "persona",
              help="自动去掉内部术语和客服套话，保留事实与链接"),
         Spec("persona_name", "群内名字", "str", "MeowBot", "persona"),

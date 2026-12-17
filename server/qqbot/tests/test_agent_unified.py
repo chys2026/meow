@@ -225,6 +225,43 @@ class ModelFirstTest(unittest.TestCase):
         self.assertIn("https://upchr.github.io/meow/guide/quick-start.html", answer.text)
         self.assertIn("guide/quick-start", answer.text)
 
+    def test_quick_answer_without_links_not_replaced_when_steps_present(self):
+        paraphrase = (
+            "按你的设备选一条路装就行，不用重复装多个客户端。\n\n"
+            "有 NAS 或服务器：Web / Docker 部署，浏览器开 30010。\n"
+            "飞牛 fnOS 在应用中心装套件。\n"
+            "只有 Windows 装 Windows 桌面端，Mac 装 macOS 桌面端。\n"
+            "安卓手机、电视或投影装 TV 客户端，iPhone / iPad 装 iOS 客户端。\n"
+            "装好后到设置里的搜索与源导入源包。\n依据：guide/quick-start.md"
+        )
+        with patch("meowbot.engine.llm.chat", return_value={"content": paraphrase}):
+            answer = self.engine.answer("g", "u", "怎么安装应用")
+        self.assertEqual(answer.meta["status"], "agent")
+        self.assertEqual(answer.meta.get("faq_guard"), "passed")
+        self.assertIn("浏览器开 30010", answer.text)
+        self.assertIn("https://upchr.github.io/meow/guide/quick-start.html", answer.text)
+
+    def test_quote_prefix_does_not_hijack_comparison_question(self):
+        captured = {}
+
+        def fake_chat(config, messages, **kwargs):
+            captured["user"] = messages[-1]["content"]
+            return {"content": "安装版是带开始菜单和卸载入口的 setup.exe；免安装版是解压即用的 portable.zip，功能一样，普通用户选安装版就行。\n依据：reference/downloads.md"}
+
+        quoted = (
+            "（引用群友消息：参考：\n1. PC 桌面端 https://upchr.github.io/meow/guide/pc.html\n"
+            "2. 快速开始 · Windows 桌面端 安装版 exe 或免安装便携版 zip）\n"
+        )
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat):
+            answer = self.engine.answer(
+                "g", "u", quoted + "免安装版是什么意思。选哪个好用",
+                current_question="免安装版是什么意思。选哪个好用",
+            )
+        self.assertNotIn(answer.meta.get("intent") or "", ("install_windows", "install_generic"))
+        self.assertEqual(answer.meta.get("faq_guard"), None)
+        self.assertIn("免安装版是解压即用的 portable.zip", answer.text)
+        self.assertIn("引用群友消息", captured["user"])
+
     def test_direct_intent_blocks_unnecessary_ask_user(self):
         ask = {
             "content": "",

@@ -153,6 +153,19 @@ def _pending_is_new_question(text: str) -> bool:
     return bool(_NEW_QUESTION_RE.search(t))
 
 
+_SCRIPT_REQUEST_RE = re.compile(
+    r"(?:写|给|生成|来|提供).{0,8}(?:脚本|命令|代码|powershell|bat|cmd)|"
+    r"一键.{0,6}(?:卸载|清理|清除|安装|部署|启动)|"
+    r"\.(?:ps1|bat|cmd)(?:\b|$)|批处理|卸载.{0,4}脚本|清除.{0,4}脚本",
+    re.I,
+)
+
+
+def _wants_script_reply(text: str) -> bool:
+    """要求写脚本/命令的提问用可复制的纯文本回，不要渲染成卡片图。"""
+    return bool(_SCRIPT_REQUEST_RE.search(text or ""))
+
+
 def _looks_like_followup(answer: str) -> bool:
     """模型没走 ask_user 工具、但自然地在句尾追问关键信息时，也记入待补充。"""
     text = (answer or "").strip()
@@ -828,25 +841,40 @@ class MeowClient(botpy.Client):
         return True
 
     async def _answer_with_ack(
-        self, message: GroupMessage, group_id: str, member_id: str, question: str, images: list[str]
+        self,
+        message: GroupMessage,
+        group_id: str,
+        member_id: str,
+        question: str,
+        images: list[str],
+        current_question: str = "",
     ):
         """模型/工具慢时先回一句“稍等”，完成后从下一个 msg_seq 补最终答案。"""
         loop = asyncio.get_running_loop()
         task_start = getattr(self.status, "task_start", None) if self.status is not None else None
         task_end = getattr(self.status, "task_end", None) if self.status is not None else None
         task_id = task_start("answer", group_id, question) if callable(task_start) else 0
-        fut = loop.run_in_executor(
-            None, self.engine.answer, group_id, member_id, question, images
-        )
+        if current_question and current_question.strip() != question.strip():
+            fut = loop.run_in_executor(
+                None,
+                lambda: self.engine.answer(
+                    group_id, member_id, question, images,
+                    current_question=current_question,
+                ),
+            )
+        else:
+            fut = loop.run_in_executor(
+                None, self.engine.answer, group_id, member_id, question, images
+            )
         ack_enabled = bool(self._setting("ack_enabled", group_id, True))
         try:
             ack_delay = float(
                 self._setting(
-                    "ack_delay", group_id, getattr(self.config, "ack_delay_sec", 8.0)
+                    "ack_delay", group_id, getattr(self.config, "ack_delay_sec", 15.0)
                 )
             )
         except (TypeError, ValueError):
-            ack_delay = 8.0
+            ack_delay = 15.0
         acked = False
         try:
             if ack_enabled and ack_delay > 0 and message.id:
@@ -856,6 +884,12 @@ class MeowClient(botpy.Client):
                         task_end(task_id, "done", getattr(answer, "meta", {}).get("status", ""))
                     return answer, 1
                 except asyncio.TimeoutError:
+                    # 刚好在阈值边界完成时不要再多此一举先发“马上”，否则两秒内连发两条。
+                    if fut.done():
+                        answer = await fut
+                        if task_id and callable(task_end):
+                            task_end(task_id, "done", getattr(answer, "meta", {}).get("status", ""))
+                        return answer, 1
                     try:
                         await self._send(
                             message,
@@ -1074,7 +1108,7 @@ class MeowClient(botpy.Client):
             start_seq += 1
         # 文本兜底时补一句评价指引：群友不知道可以引用回复发「赞/踩」
         body = text
-        if question and status not in ("quota", "blocked", "empty"):
+        if question and status not in ("quota", "blocked", "empty") and not _wants_script_reply(question):
             body = f"{text}\n\n（引用本条回复发「赞」或「踩」可评价）"
         segment_len = int(self._setting("segment_len", group, self.config.segment_len))
         max_segments = int(self._setting("max_segments", group, self.config.max_segments))
@@ -1677,7 +1711,7 @@ class MeowClient(botpy.Client):
                 return
 
             answer, answer_start_seq = await self._answer_with_ack(
-                message, group_id, member_id, question, images
+                message, group_id, member_id, question, images, user_question
             )
             status = answer.meta.get("status") or ""
             followup = answer.meta.get("followup")
@@ -1735,9 +1769,12 @@ class MeowClient(botpy.Client):
             if delay_max > 0:
                 await asyncio.sleep(humanize.human_delay_seconds(delay_max))
 
+            want_image = status not in ("quota", "blocked", "empty") and not _wants_script_reply(
+                user_question
+            )
             send_meta: dict = {}
             send_kwargs = {
-                "prefer_image": status not in ("quota", "blocked", "empty"),
+                "prefer_image": want_image,
                 "meta": send_meta,
             }
             if answer_start_seq and answer_start_seq > 1:

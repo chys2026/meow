@@ -26,12 +26,20 @@ class Intent:
 
 # 故障类问法不抢“怎么安装/怎么导入”的直答，留给检索/模型或专门意图。
 _NOT_FAULT = r"(?!.*(失败|报错|不了|不上|没反应|空白|黑屏|损坏|闪退|为0|没有站点|全是红|没了))"
+# 版本对比/免安装释义不是“怎么安装”教程，交给模型结合下载文档解释。
+_NOT_COMPARE = r"(?!.*(区别|对比|差异|哪个好用|选哪个|选什么|什么意思|是什么意思|免安装|便携版|portable))"
+# 要写卸载脚本/命令时不能拿“怎么卸载”固定卡片打发。
+_NOT_SCRIPT = r"(?!.*(脚本|一键|批处理|powershell|power shell|\.ps1|\.bat|\.cmd|命令))"
 
 
-def _p(pattern: str, guard: bool = False) -> re.Pattern:
+def _p(pattern: str, guard: bool = False, compare: bool = False, script: bool = False) -> re.Pattern:
     """编译意图正则；guard=True 时整条分支都要通过“非故障”检查。"""
     if guard:
         pattern = "(?:" + pattern + ")" + _NOT_FAULT
+    if compare:
+        pattern = "(?:" + pattern + ")" + _NOT_COMPARE
+    if script:
+        pattern = "(?:" + pattern + ")" + _NOT_SCRIPT
     return re.compile(pattern, re.I)
 
 INTENTS: tuple[Intent, ...] = (
@@ -56,7 +64,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_ios",
         pattern=_p(r"(ios|iphone|ipad|苹果手机|苹果平板).{0,12}(怎么装|怎么安装|如何安装|安装|下载)"
-           , guard=True),
+           , guard=True, compare=True),
         answer=(
             "iPhone / iPad 装 iOS 客户端（IPA 自签）：\n"
             "步骤见：{doc:guide/ios.md}\n"
@@ -69,7 +77,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_macos",
         pattern=_p(r"(macos|macbook|苹果电脑|\bmac\b).{0,12}(怎么装|怎么安装|如何安装|安装|下载)"
-           , guard=True),
+           , guard=True, compare=True),
         answer=(
             "Mac 装 macOS 桌面端：\n"
             "步骤见：{doc:guide/macos.md}\n"
@@ -82,7 +90,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_windows",
         pattern=_p(r"(windows|\bwin\b|\bpc\b|桌面端|电脑).{0,12}(怎么装|怎么安装|如何安装|安装|下载)"
-           , guard=True),
+           , guard=True, compare=True),
         answer=(
             "Windows 电脑装桌面端（安装版 exe 或免安装便携版 zip）：\n"
             "步骤见：{doc:guide/pc.md}\n"
@@ -95,7 +103,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_tv_android",
         pattern=_p(r"(安卓|android|apk|电视|投影|\btv\b).{0,12}(怎么装|怎么安装|如何安装|安装|下载)"
-           , guard=True),
+           , guard=True, compare=True),
         answer=(
             "安卓手机 / 电视 / 投影装 TV 客户端：\n"
             "步骤见：{doc:guide/tv.md}\n"
@@ -108,7 +116,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_docker",
         pattern=_p(r"(docker|nas|服务器|群晖|绿联|极空间).{0,12}(怎么装|怎么安装|如何安装|怎么部署|部署|安装)"
-           , guard=True),
+           , guard=True, compare=True),
         answer=(
             "NAS / 服务器走 Web / Docker 部署，数据落在 ./data：\n"
             "编排、端口与反代见：{doc:guide/web-docker.md}\n"
@@ -119,7 +127,7 @@ INTENTS: tuple[Intent, ...] = (
     ),
     Intent(
         name="install_fnos",
-        pattern=_p(r"(飞牛|fnos).{0,12}(怎么装|怎么安装|如何安装|安装|部署)", guard=True),
+        pattern=_p(r"(飞牛|fnos).{0,12}(怎么装|怎么安装|如何安装|安装|部署)", guard=True, compare=True),
         answer=(
             "飞牛 fnOS 在应用中心手动安装 fpk（x86 / arm 按 NAS 架构选），也可用 FnDepot：\n"
             "步骤见：{doc:guide/fnos.md}\n\n"
@@ -131,7 +139,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="install_generic",
         pattern=_p(r"怎么安装|如何安装|安装教程|安装应用|怎么装|咋装|怎么装猫窝|怎么装应用|怎么装这个|"
-            r"装哪个版本|装哪个包|装什么版本|安装步骤|怎么下载安装", guard=True),
+            r"装哪个版本|装哪个包|装什么版本|安装步骤|怎么下载安装", guard=True, compare=True),
         answer=(
             "按你的设备选一条路装（不用重复装多个客户端）：\n"
             "1. 有 NAS / 服务器 / 常开电脑：Web / Docker 部署，浏览器开 30010\n"
@@ -285,7 +293,7 @@ INTENTS: tuple[Intent, ...] = (
     Intent(
         name="uninstall",
         pattern=_p(r"(怎么|如何|怎样).{0,3}卸载|卸载.{0,6}(应用|猫窝|软件|数据|干净|教程|步骤)|"
-            r"彻底.{0,4}(清理|删除|卸载)|卸载后"),
+            r"彻底.{0,4}(清理|删除|卸载)|卸载后", script=True),
         answer=(
             "卸载本身不会删数据，要清干净得手动删目录：\n"
             "· Web / Docker：docker compose down（不要加 -v），数据在编排文件旁 ./data 或仓库根 data/，删掉才干净\n"

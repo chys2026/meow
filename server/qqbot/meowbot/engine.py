@@ -503,18 +503,20 @@ class Engine:
 
     @staticmethod
     def _quick_guard(canonical: str, answer: str) -> tuple[bool, str]:
-        """手册/固定事实守门：模型可以自然表达，但不能把关键链接和步骤改没。"""
+        """手册/固定事实守门：模型可以自然表达，但不能把关键步骤改没。
+
+        链接由参考区统一追加（模型按系统规则不在正文贴链接），因此不再用
+        “正文是否出现 canonical 里的 URL”来判失败；只看关键步骤/术语覆盖度。
+        """
         canonical = (canonical or "").strip()
         answer = (answer or "").strip()
         if not canonical or not answer:
             return False, "empty"
-        links = re.findall(r"https?://[^\s，。；）)]+", canonical)
-        for url in links:
-            if url.rstrip(".,;)") not in answer:
-                return False, "missing_link"
+        # URL 里的英文路径不算必须复述的关键词（链接由参考区追加）。
+        canonical_words = re.sub(r"https?://[^\s，。；）)]+", " ", canonical)
         terms = {
             t.lower()
-            for t in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{2,}|\b\d+(?:\.\d+)*\b", canonical)
+            for t in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{2,}|\b\d+(?:\.\d+)*\b", canonical_words)
         }
         if terms:
             covered = sum(1 for t in terms if t in answer.lower())
@@ -615,7 +617,9 @@ class Engine:
         force_code: bool = False, remember: bool = True,
         initial_contexts=None, anchors=(), hint: str = "", intent=None, threshold=None,
         case_record=None, quick_answer: str = "", source_report: str = "",
+        session_question: str = "",
     ):
+        session_q = (session_question or question or "").strip() or question
         is_admin = self.toolbox.is_admin(member_openid)
         can_search_code = self._can_search_code(member_openid, group_openid)
         can_read_code = is_admin and bool(self.config.code_roots)
@@ -625,7 +629,7 @@ class Engine:
         contexts = list(initial_contexts or ())
         case_text = self._case_text(case_record)
         extra_system = self._extra_system(group_openid, member_openid, question, is_admin=is_admin)
-        topic_note = self._topic_note(question, history)
+        topic_note = self._topic_note(session_q, history)
         if force_code:
             system = (
                 llm.SYSTEM_RULES
@@ -805,7 +809,7 @@ class Engine:
                         except Exception as exc:
                             log.debug("case memory ask 失败：%s", type(exc).__name__)
                     if remember:
-                        self.sessions.add(key, question, ask_q[:max_chars])
+                        self.sessions.add(key, session_q, ask_q[:max_chars])
                     return Answer(ask_q[:max_chars], meta)
 
                 try:
@@ -958,7 +962,7 @@ class Engine:
         if len(body) > max_chars:
             body = body[:max_chars].rstrip() + "…"
         if remember and body:
-            self.sessions.add(key, question, body)
+            self.sessions.add(key, session_q, body)
         if body:
             self._note_case(group_openid, member_openid, question, body)
         meta["status"] = "agent"
@@ -1047,9 +1051,13 @@ class Engine:
         session_key: str | None = None,
         remember: bool = True,
         min_score: float | None = None,
+        current_question: str | None = None,
     ) -> Answer:
         started = time.monotonic()
         question = (question or "").strip()
+        # question 可能带「（引用…）\n」上下文前缀供模型理解；意图/固定事实/
+        # 缓存只看用户当前真正问的那句，避免被引用里的旧链接/旧文本带偏。
+        focus_question = (current_question or "").strip() or question
         images = images or []
         meta = {"status": "empty", "hits": 0, "top": "", "llm_ms": 0, "images": len(images)}
 
@@ -1133,7 +1141,7 @@ class Engine:
                     )
                     meta["source_precheck"] = 1
 
-        fixed = self.facts.answer(question)
+        fixed = self.facts.answer(focus_question)
         if fixed:
             if not agent_ready:
                 meta["status"] = "fixed"
@@ -1163,11 +1171,11 @@ class Engine:
                 meta.update(meta_extra)
             meta["total_ms"] = int((time.monotonic() - started) * 1000)
             if remember:
-                self.sessions.add(key, question, text)
+                self.sessions.add(key, focus_question, text)
                 self.sessions.set_hits(key, [])
             return Answer(text, meta)
 
-        intent = intents.match(question)
+        intent = intents.match(focus_question)
         if intent and intent.direct:
             if not agent_ready:
                 return _direct_intent_answer(intent)
@@ -1181,14 +1189,14 @@ class Engine:
         # 缓存放在改写/检索之前：高频重复问题连改写模型调用都省掉。
         # 模型健康时每次走当前上下文与长期档案，不读旧缓存；降级路径保留缓存。
         if not agent_ready and not images:
-            cached = self._cache_get(question, threshold)
+            cached = self._cache_get(focus_question, threshold)
             if cached:
                 reply, citations, snippets, cached_meta = cached
                 max_chars = int(self._sv("max_chars", group_openid, self.config.max_chars))
                 if len(reply) > max_chars:
                     reply = reply[:max_chars].rstrip() + "…"
                 if remember:
-                    self.sessions.add(key, question, reply)
+                    self.sessions.add(key, focus_question, reply)
                     self.sessions.set_hits(key, snippets)
                 meta.update(cached_meta)
                 meta["status"] = "cache"
@@ -1214,7 +1222,7 @@ class Engine:
             self._sv("rewrite_enabled", group_openid, self.config.rewrite_enabled)
         )
         search_query = self._build_query(
-            question, history, key,
+            focus_question, history, key,
             rewrite_enabled=rewrite and not image_query and not agent_ready,
         )
         if image_query:
@@ -1270,7 +1278,7 @@ class Engine:
                 code_answer = self._answer_agent(
                     group_openid, member_openid, question, images, history, key, meta,
                     int(self._sv("max_chars", group_openid, self.config.max_chars)),
-                    force_code=True, remember=remember,
+                    force_code=True, remember=remember, session_question=focus_question,
                 )
                 if code_answer:
                     meta["total_ms"] = int((time.monotonic() - started) * 1000)
@@ -1325,6 +1333,7 @@ class Engine:
                 initial_contexts=contexts, anchors=anchor_sources, remember=remember,
                 hint=hint, intent=intent, threshold=threshold, case_record=case_record,
                 quick_answer=quick_answer, source_report=source_report,
+                session_question=focus_question,
             )
             if answer:
                 meta["total_ms"] = int((time.monotonic() - started) * 1000)
@@ -1376,7 +1385,7 @@ class Engine:
 
         with self._llm_slots:
             extra_system = self._extra_system(group_openid, member_openid, question, is_admin=is_admin)
-            topic_note = self._topic_note(question, history)
+            topic_note = self._topic_note(focus_question, history)
             if topic_note:
                 extra_system = (extra_system + "\n\n" + topic_note).strip()
             try:
@@ -1427,7 +1436,7 @@ class Engine:
         ):
             code_answer = self._answer_agent(
                 group_openid, member_openid, question, images, history, key, meta, max_chars,
-                force_code=True, remember=remember,
+                force_code=True, remember=remember, session_question=focus_question,
             )
             if code_answer:
                 meta["total_ms"] = int((time.monotonic() - started) * 1000)
@@ -1450,9 +1459,9 @@ class Engine:
         text = reply + citations
 
         if remember:
-            self.sessions.add(key, question, reply)
+            self.sessions.add(key, focus_question, reply)
         if not images:
-            self._cache_put(question, reply, citations, snippets, meta)
+            self._cache_put(focus_question, reply, citations, snippets, meta)
         meta["status"] = "llm"
         meta["total_ms"] = int((time.monotonic() - started) * 1000)
         return Answer(text, meta)

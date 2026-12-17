@@ -50,6 +50,18 @@ class IntentMatchTest(unittest.TestCase):
             hit = intents.match(q)
             self.assertFalse(bool(hit and hit.direct), q)
 
+    def test_version_compare_and_script_requests_do_not_hit_static_card(self):
+        for q in (
+            "免安装版是什么意思。选哪个好用",
+            "我问的windows免安装版本什么意思",
+            "我问的是这俩什么区别",
+            "安装版和免安装版有什么区别",
+            "写我一键卸载清除脚本",
+            "给我一个卸载清理的 powershell 脚本",
+        ):
+            hit = intents.match(q)
+            self.assertFalse(bool(hit and hit.direct), q)
+
     def test_faq_topics_are_direct(self):
         cases = {
             "投屏找不到设备": "cast_dlna",
@@ -165,6 +177,32 @@ class EngineIntentTest(unittest.TestCase):
         self.assertEqual(len(captured["history"]), 2)
         self.assertEqual(captured["history"][0]["content"], "弹幕不显示怎么办")
         self.assertEqual(captured["question"], "播不了怎么办")
+
+    def test_quote_prefix_does_not_hijack_intent(self):
+        quoted = (
+            "（引用群友消息：参考：\n"
+            "1. PC 桌面端 https://upchr.github.io/meow/guide/pc.html\n"
+            "2. 升级与迁移 · 卸载与彻底清理 https://upchr.github.io/meow/guide/upgrade.html）\n"
+        )
+        with patch("meowbot.engine.llm.ask", return_value=None):
+            answer = self.engine.answer(
+                "g", "u", quoted + "免安装版是什么意思。选哪个好用",
+                allow_agent=False, allow_source_check=False,
+                current_question="免安装版是什么意思。选哪个好用",
+            )
+        self.assertNotEqual(answer.meta.get("status"), "intent")
+        self.assertNotEqual(answer.meta.get("intent"), "uninstall")
+
+    def test_quote_prefix_uninstall_script_not_summary(self):
+        quoted = "（引用群友消息：升级与迁移 · 卸载与彻底清理）\n"
+        with patch("meowbot.engine.llm.ask", return_value=None):
+            answer = self.engine.answer(
+                "g", "u", quoted + "写我一键卸载清除脚本",
+                allow_agent=False, allow_source_check=False,
+                current_question="写我一键卸载清除脚本",
+            )
+        self.assertNotEqual(answer.meta.get("status"), "intent")
+        self.assertNotEqual(answer.meta.get("intent"), "uninstall")
 
     def test_elliptical_follow_up_still_uses_previous_hits(self):
         engine = Engine.__new__(Engine)

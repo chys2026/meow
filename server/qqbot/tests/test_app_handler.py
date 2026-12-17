@@ -26,7 +26,7 @@ class FakeEngine:
         self.toolbox = FakeToolbox()
         self.last_question = ""
 
-    def answer(self, group, user, question, images):
+    def answer(self, group, user, question, images, **kwargs):
         self.last_question = question
         return Answer("测试回答", {"status": "llm", "hits": 1, "top": "guide/faq.md", "total_ms": 10})
 

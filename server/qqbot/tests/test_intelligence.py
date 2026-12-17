@@ -255,9 +255,14 @@ class GuardAndJudgeTest(unittest.TestCase):
             "先打开设置里的应用管理点安装，详细图文看 https://meow.example/guide/install.html 。",
         )
         self.assertTrue(ok, reason)
+        # 链接由参考区统一追加：正文缺链接但步骤覆盖到位，不应把答案整段替换掉
+        ok_no_link, reason = engine_mod.Engine._quick_guard(
+            canonical, "先打开设置，进应用管理点安装，然后查看步骤就行。"
+        )
+        self.assertTrue(ok_no_link, reason)
         bad, reason = engine_mod.Engine._quick_guard(canonical, "你可以试试重启设备。")
         self.assertFalse(bad)
-        self.assertEqual(reason, "missing_link")
+        self.assertEqual(reason, "coverage_low")
         bad_link, reason = engine_mod.Engine._quick_guard(canonical, "完全无关的答案，什么都不提。")
         self.assertFalse(bad_link)
 
