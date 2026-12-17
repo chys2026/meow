@@ -263,6 +263,14 @@ class Toolbox:
                 {
                     "type": "function",
                     "function": {
+                        "name": "get_current_time",
+                        "description": "读取机器人所在服务器（容器）的当前日期、时间、星期和时区。用户问现在几点、今天几号、今天星期几、当前时间等时调用，不要凭记忆猜或说看不到时钟。",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
                         "name": "parse_diagnostics",
                         "description": "把用户贴出的日志、报错文本或截图里的文字结构化成版本线索、端口、错误码和关键报错行，便于继续查文档；不执行任何命令。",
                         "parameters": {
@@ -464,6 +472,8 @@ class Toolbox:
             )
         if name == "get_version_info":
             return self._get_version_info(str(args.get("current") or ""))
+        if name == "get_current_time":
+            return self._get_current_time()
         if name == "draft_issue":
             return self._draft_issue(str(args.get("title") or ""), str(args.get("body") or ""))
         if name == "web_fetch":
@@ -1019,6 +1029,16 @@ class Toolbox:
             url += f"&labels={quote(label)}"
         return ToolResult(
             "已生成 issue 草稿链接（需用户点开确认后提交）：\n" + url
+        )
+
+    def _get_current_time(self) -> ToolResult:
+        from datetime import datetime
+
+        now = datetime.now().astimezone()
+        weekdays = "一二三四五六日"
+        return ToolResult(
+            f"当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}"
+            f"（星期{weekdays[now.weekday()]}，UTC{now.strftime('%z')}）"
         )
 
     def _web_fetch(self, url: str, group_openid: str = "") -> ToolResult:

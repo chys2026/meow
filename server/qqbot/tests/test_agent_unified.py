@@ -303,10 +303,13 @@ class ModelFirstTest(unittest.TestCase):
         self.assertIn("https://github.com/upchr?tab=repositories", line)
         self.assertNotIn("example.com", line)
 
-    def test_now_note_reports_local_time(self):
-        note = self.engine._now_note()
-        self.assertRegex(note, r"当前时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
-        self.assertIn("星期", note)
+    def test_current_time_tool(self):
+        names = [t["function"]["name"] for t in self.engine.toolbox.schemas(False)]
+        self.assertIn("get_current_time", names)
+        result = self.engine.toolbox.run("get_current_time", "{}", "u", "g")
+        self.assertRegex(result.content, r"当前时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        self.assertIn("星期", result.content)
+        self.assertIn("UTC", result.content)
 
     def test_guard_skipped_when_web_fetch_source_present(self):
         def fake_chat(config, messages, **kwargs):

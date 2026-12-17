@@ -11,7 +11,6 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from urllib.parse import urlparse
 
 from . import intents, llm, safety, sourcecheck
@@ -342,15 +341,6 @@ class Engine:
             return f"{index}. {label}（群内人工 FAQ）"
         url = source if source.startswith(("http://", "https://")) else self.config.doc_url(source)
         return f"{index}. {label}\n{url}"
-
-    @staticmethod
-    def _now_note() -> str:
-        now = datetime.now().astimezone()
-        weekday = "星期" + "一二三四五六日"[now.weekday()]
-        return (
-            f"当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday}，UTC{now.strftime('%z')}）。"
-            "被问当前时间、日期或星期时直接按这个回答，不要说看不到时钟或报不准。"
-        )
 
     def _citations_pairs(self, sources) -> str:
         seen = set()
@@ -806,7 +796,6 @@ class Engine:
                     "按钮、报错文字和状态来判断，不要要求用户把图里的文字复述一遍；"
                     "只有确实看不清时才追问，并把看到的报错作为检索依据。"
                 )
-        system += "\n" + self._now_note()
         history_keep = max(4, int(self._sv(
             "context_history_keep", group_openid,
             getattr(self.config, "history_keep", 40),
