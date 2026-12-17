@@ -76,6 +76,9 @@ class MemoryVersionAndControlTest(unittest.TestCase):
         self.assertEqual(old["superseded_by"], new_id)
         self.assertIn("新版本 1.5.13", old["superseded_reason"])
         self.assertGreater(old["valid_to"], 0)
+        # 未显式传 version 时也能从正文自动识别版本号
+        auto = store.add_memory("g1", "1.5.10 老版本备注", kind="note")
+        self.assertEqual(store.get_memory(auto)["version"], "1.5.10")
         preview = store.injection_preview("g1", "u1", "1.5.13 源导入怎么弄", current_version="1.5.13")
         self.assertIn("B 方法", preview["text"])
         self.assertNotIn("A 方法", preview["text"])

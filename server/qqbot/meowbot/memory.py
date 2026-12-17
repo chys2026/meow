@@ -483,6 +483,10 @@ class GroupMemoryStore:
         days = max(1, int(ttl_days or self.ttl_days))
         expires = now + days * 86400
         new_version = str(version or "").strip()[:40]
+        if not new_version:
+            found_versions = _versions(text)
+            if found_versions:
+                new_version = found_versions[0][:40]
         with self._lock:
             row = None
             if key:
