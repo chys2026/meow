@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from urllib.parse import urlparse
 
 from . import intents, llm, safety, sourcecheck
@@ -339,7 +340,17 @@ class Engine:
     def _citation_line(self, index: int, source: str, label: str) -> str:
         if source.startswith("faq/"):
             return f"{index}. {label}（群内人工 FAQ）"
-        return f"{index}. {label}\n{self.config.doc_url(source)}"
+        url = source if source.startswith(("http://", "https://")) else self.config.doc_url(source)
+        return f"{index}. {label}\n{url}"
+
+    @staticmethod
+    def _now_note() -> str:
+        now = datetime.now().astimezone()
+        weekday = "星期" + "一二三四五六日"[now.weekday()]
+        return (
+            f"当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday}，UTC{now.strftime('%z')}）。"
+            "被问当前时间、日期或星期时直接按这个回答，不要说看不到时钟或报不准。"
+        )
 
     def _citations_pairs(self, sources) -> str:
         seen = set()
@@ -795,6 +806,7 @@ class Engine:
                     "按钮、报错文字和状态来判断，不要要求用户把图里的文字复述一遍；"
                     "只有确实看不清时才追问，并把看到的报错作为检索依据。"
                 )
+        system += "\n" + self._now_note()
         history_keep = max(4, int(self._sv(
             "context_history_keep", group_openid,
             getattr(self.config, "history_keep", 40),
@@ -1157,18 +1169,26 @@ class Engine:
         except Exception:
             pass
         if quick_answer.strip():
-            guard_ok, guard_reason = self._quick_guard(quick_answer, body)
-            if guard_ok:
-                meta["faq_guard"] = "passed"
+            external_sources = [
+                s for s, _ in sources if s.startswith(("http://", "https://"))
+            ]
+            if external_sources:
+                # 本轮模型用 web_fetch 取了外部公开资料，FAQ 手册只是弱相关话题命中，
+                # 不再用它覆盖基于外部证据的回答。
+                meta["faq_guard"] = "skipped_external"
             else:
-                # 手册/固定事实是权威结论；模型表达偏离时回退到确定性答案，避免答歪。
-                body = format_reply(plainify(quick_answer))
-                meta["faq_guard"] = "fallback"
-                meta["faq_guard_reason"] = guard_reason
-                log.info(
-                    "quick answer guard fallback group=%s reason=%s q=%s",
-                    group_openid, guard_reason, question[:80],
-                )
+                guard_ok, guard_reason = self._quick_guard(quick_answer, body)
+                if guard_ok:
+                    meta["faq_guard"] = "passed"
+                else:
+                    # 手册/固定事实是权威结论；模型表达偏离时回退到确定性答案，避免答歪。
+                    body = format_reply(plainify(quick_answer))
+                    meta["faq_guard"] = "fallback"
+                    meta["faq_guard_reason"] = guard_reason
+                    log.info(
+                        "quick answer guard fallback group=%s reason=%s q=%s",
+                        group_openid, guard_reason, question[:80],
+                    )
         if len(body) > max_chars:
             body = body[:max_chars].rstrip() + "…"
         if remember and body:

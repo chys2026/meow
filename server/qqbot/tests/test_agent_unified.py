@@ -17,7 +17,7 @@ from meowbot.config import Config  # noqa: E402
 from meowbot.engine import Engine  # noqa: E402
 from meowbot.facts import Facts  # noqa: E402
 from meowbot.retrieve import DocStore  # noqa: E402
-from meowbot.tools import Toolbox  # noqa: E402
+from meowbot.tools import Toolbox, ToolResult  # noqa: E402
 
 DOC = """# 片库
 
@@ -295,6 +295,49 @@ class ModelFirstTest(unittest.TestCase):
         self.assertEqual(answer.meta.get("faq_guard"), None)
         self.assertIn("免安装版是解压即用的 portable.zip", answer.text)
         self.assertIn("引用群友消息", captured["user"])
+
+    def test_citation_line_keeps_absolute_url(self):
+        line = self.engine._citation_line(
+            1, "https://github.com/upchr?tab=repositories", "upchr / Repositories · GitHub"
+        )
+        self.assertIn("https://github.com/upchr?tab=repositories", line)
+        self.assertNotIn("example.com", line)
+
+    def test_now_note_reports_local_time(self):
+        note = self.engine._now_note()
+        self.assertRegex(note, r"当前时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+        self.assertIn("星期", note)
+
+    def test_guard_skipped_when_web_fetch_source_present(self):
+        def fake_chat(config, messages, **kwargs):
+            if not any(m.get("tool_calls") for m in messages):
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        self._call(
+                            "web_fetch",
+                            '{"url":"https://github.com/upchr?tab=repositories"}',
+                        )
+                    ],
+                }
+            return {
+                "content": "作者其他开源项目包括 meow-sources-hub、FnDepot 等。\n"
+                "依据：https://github.com/upchr?tab=repositories"
+            }
+
+        web_fetch_result = ToolResult(
+            "GitHub 仓库列表（30 个）：\n- meow：猫窝 Meow TV\n- meow-sources-hub：聚合源",
+            sources=[("https://github.com/upchr?tab=repositories", "upchr / Repositories · GitHub")],
+        )
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat), \
+             patch.object(self.engine.toolbox, "run", return_value=web_fetch_result):
+            answer = self.engine.answer("g", "u", "应用作者是谁，开源项目还有哪些")
+
+        self.assertEqual(answer.meta.get("faq_guard"), "skipped_external")
+        self.assertIn("meow-sources-hub", answer.text)
+        self.assertNotIn("GPL-3.0-only", answer.text)
+        self.assertIn("https://github.com/upchr?tab=repositories", answer.text)
+        self.assertNotIn("example.com", answer.text)
 
     def test_direct_intent_blocks_unnecessary_ask_user(self):
         ask = {
