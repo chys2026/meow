@@ -405,7 +405,7 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "sandbox_probe",
-                        "description": "在 k3s 隔离沙箱（只读、不碰仓库/分支）里实测验证：diagnose 解析报错日志；source 检查源配置兼容性；search 用源配置地址+关键词真实搜索；play 验证本地片库播放链路。排查源/搜索/播放故障或需要实测时用，返回结构化检查结果。",
+                        "description": "高门槛、慢速（25~60 秒）的 k3s 隔离沙箱实测工具，只读、不碰仓库/分支。只有在用户明确给出具体源配置地址并要求验证该源能否用 / 用某关键词真实搜索 / 播放链路排查，或管理员明确要求沙箱验证时才调用；普通“怎么导入源/怎么播放”等文档问题、普通报错解析、已有文档答案都不要调用沙箱（报错解析用 parse_diagnostics，源初步检查用 inspect_source）。diagnose/play 仅维护者可用；source/search 必须提供用户给的完整 http(s) 源配置地址；同一问题不要重复调用。",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -522,7 +522,7 @@ class Toolbox:
         if name == "web_search":
             return self._web_search(str(args.get("query") or ""), bool(args.get("fresh", False)))
         if name == "sandbox_probe":
-            return self._sandbox_probe(args, group_openid)
+            return self._sandbox_probe(args, group_openid, member_openid)
         if name == "remember_group":
             return self._remember_group(args, member_openid, group_openid)
         if name == "remember_me":
@@ -1128,13 +1128,25 @@ class Toolbox:
         cache[key] = (now, result.content, list(result.sources))
         return result
 
-    def _sandbox_probe(self, args: dict, group_openid: str = "") -> ToolResult:
+    def _sandbox_probe(self, args: dict, group_openid: str = "", member_openid: str = "") -> ToolResult:
         base = str(getattr(self.config, "sandbox_probe_url", "") or "").strip().rstrip("/")
         if not base:
             return ToolResult("隔离沙箱未配置。")
         mode = str(args.get("mode") or "").strip().lower()
         if mode not in ("diagnose", "source", "search", "play"):
             return ToolResult("mode 只支持 diagnose / source / search / play。")
+        if mode in ("diagnose", "play") and not self.is_admin(member_openid):
+            return ToolResult(
+                "沙箱的 diagnose/play 模式仅维护者可用；普通报错解析请直接用 parse_diagnostics，"
+                "播放问题先查文档和已知问题。"
+            )
+        url = str(args.get("url") or "").strip()
+        if mode in ("source", "search") and not url.startswith(("http://", "https://")):
+            return ToolResult(
+                "沙箱 source/search 模式需要用户提供的完整 http(s) 源配置地址；没有具体源地址时不要调用沙箱，先用文档/FAQ。"
+            )
+        if mode == "search" and not str(args.get("keyword") or "").strip():
+            return ToolResult("沙箱 search 模式需要搜索关键词。")
         payload: dict = {"mode": mode}
         for key in ("url", "keyword", "text", "platform"):
             value = str(args.get(key) or "").strip()

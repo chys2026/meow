@@ -65,6 +65,7 @@ class ToolboxTest(unittest.TestCase):
     def test_web_search_and_sandbox_probe_tools(self):
         config = dataclasses.replace(
             Config.from_env(require_credentials=False),
+            admin_openids={"admin"},
             search_base_url="http://search.local",
             sandbox_probe_url="http://probe.local",
             sandbox_probe_token="tok",
@@ -103,10 +104,14 @@ class ToolboxTest(unittest.TestCase):
             "summary": "沙箱验证（diagnose）：通过\n- [PASS] diagnose.parse_diagnostics",
         }
         with patch("meowbot.tools.urllib.request.urlopen", return_value=Resp(probe_payload)) as mocked:
-            res2 = tools._sandbox_probe({"mode": "diagnose", "text": "导入源失败"})
+            res2 = tools._sandbox_probe({"mode": "diagnose", "text": "导入源失败"}, "", "admin")
         self.assertIn("通过", res2.content)
         req = mocked.call_args[0][0]
         self.assertEqual(req.headers.get("Authorization"), "Bearer tok")
+        denied = tools._sandbox_probe({"mode": "diagnose", "text": "导入源失败"}, "", "u")
+        self.assertIn("仅维护者可用", denied.content)
+        missing = tools._sandbox_probe({"mode": "source"}, "", "u")
+        self.assertIn("需要用户提供", missing.content)
 
     def test_web_fetch_cache_and_fresh_bypass(self):
         calls = {"n": 0}
