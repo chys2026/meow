@@ -26,8 +26,31 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
  */
 const updateSource = (process.env.MEOW_UPDATE_SOURCE || '').trim()
 
+/**
+ * 开发期把 TV 壳的 `tv-nav.js` 暴露成 `/dev/tv-nav.js`。
+ *
+ * 只 `apply: 'serve'`：生产构建不会带这个文件，Web 包也不该有 TV 导航。
+ * 用于「模拟身份 = TV」时在浏览器里用方向键验证焦点，而不是只能看布局。
+ */
+const devTvNav = {
+  name: 'dev-tv-nav',
+  apply: 'serve' as const,
+  configureServer(server: { middlewares: { use: (path: string, fn: (req: unknown, res: { setHeader: (k: string, v: string) => void; end: (b: Buffer) => void }) => void) => void } }) {
+    server.middlewares.use('/dev/tv-nav.js', (_req, res) => {
+      try {
+        const file = fileURLToPath(new URL('../tv/app/src/main/assets/tv-nav.js', import.meta.url))
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8')
+        res.end(readFileSync(file))
+      } catch {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8')
+        res.end(Buffer.from('/* tv-nav.js not found */', 'utf8'))
+      }
+    })
+  },
+}
+
 export default defineConfig({
-  plugins: [vue(), tailwindcss(), flattenCssLayers(), themeAccentFallback()],
+  plugins: [vue(), tailwindcss(), flattenCssLayers(), themeAccentFallback(), devTvNav],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
     __UPDATE_SOURCE__: JSON.stringify(updateSource),

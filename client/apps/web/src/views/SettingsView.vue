@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TilePanel from '@/components/common/TilePanel.vue'
+import SettingsAdvanced from '@/components/common/SettingsAdvanced.vue'
+import GithubIcon from '@/components/common/GithubIcon.vue'
 import TileSelect from '@/components/common/TileSelect.vue'
 import ToggleSwitch from '@/components/common/ToggleSwitch.vue'
 import { useCardCols } from '@/composables/useCardCols'
@@ -139,6 +141,8 @@ import {
   APP_PC_ID,
   APP_TV_ID,
   formatNoteLines,
+  currentPlatform,
+  familyOf,
 } from '@/api/appUpdate'
 import { fetchChangelogHistory, type ChangelogEntry } from '@/api/changelog'
 import {
@@ -314,7 +318,9 @@ function tuneDanmaku(patch: { duration?: number; area?: number }) {
 const manualApi = ref(readManualApi())
 const apiUrl = ref(manualApi.value || apiBase() || '')
 const apiPlaceholder = computed(() =>
-  desktop && !manualApi.value ? '留空 = 由「影视后端」插件自动分配' : 'http://127.0.0.1:9979',
+  desktop && !manualApi.value
+    ? '不填时自动使用本机「影视后端」'
+    : 'http://192.168.1.10:30010',
 )
 /** 桌面端没手填地址时是插件托管，改地址等于"改连远端"，需要明说 */
 const apiManagedByPlugin = computed(() => desktop && !manualApi.value)
@@ -415,17 +421,15 @@ async function saveAndReconnect() {
   const v = apiUrl.value.trim()
   const url = v && v !== '同源 /api' ? v : ''
   /*
-   * iOS（2026-11-27，对齐 TV）：地址真源是**壳**（UserDefaults），不是 localStorage。
+   * iOS：地址真源是**壳**（UserDefaults），不是 localStorage。
    * resolveBase 在 iOS 只认桥注入的 meowIos.apiBase，写 localStorage 会被桥覆盖
    * （等于没改）。所以要壳落盘 + location.reload() 让桥重新注入。
    */
   /*
-   * ★ 必须 .value（2026-12-07 用户报障「保存并连接无反应」）：
-   *   `iosBackendConfigurable` 是 computed，对象恒为 truthy。写成 `if (computed)`
-   *   时非 iOS 平台也会进这一支，接着 `typeof apply !== 'function'` 直接 return ——
-   *   PC / Web / TV 的「保存并重连」全部静默失效（不发探活、不落盘、不报错）。
+   * iOS：地址真源是壳（UserDefaults），不是 localStorage。壳外的页面拿不到
+   * setApiBackend 时不能假装保存成功，直接返回让调用方保持原状态。
    */
-  if (iosBackendConfigurable.value) {
+  if (ios) {
     const apply = (window as unknown as {
       meowIos?: { setApiBackend?: (u: string) => boolean }
     }).meowIos?.setApiBackend
@@ -540,6 +544,7 @@ async function saveAndReconnect() {
   try {
     await refreshDesktopBase()
     await store.boot()
+    void refreshBackendAuth()
     apiDirty.value = false
     // 插件托管时把输入框回填成实际地址（用户刚清空过也能看到在用哪个）
     if (desktop && !manualApi.value) syncApiUrlFromRuntime()
@@ -668,7 +673,7 @@ const SCAN_PUSH_ITEMS: Array<{ group: string; items: string[] }> = [
   },
   {
     group: '弹幕',
-    items: ['显示弹幕', '密度', '字号', '透明度', '滚动时长', '显示区域', '屏蔽词', '弹幕 API', '腾讯自动抓取'],
+    items: ['显示弹幕', '密度', '字号', '透明度', '滚动时长', '显示区域', '屏蔽词', '弹幕 API'],
   },
   { group: '外观', items: ['主题', '明暗', '首页列数', '首页续播卡', '壁纸', '背景模糊', '壁纸可见度'] },
   { group: '存储', items: ['缓存配额', '超限时', '缓存位置', '历史记录条数'] },
@@ -1024,6 +1029,55 @@ function saveAuthToken() {
   authSavedTimer = window.setTimeout(() => (authSaved.value = false), 2000)
 }
 
+/**
+ * 当前后端是否要求写操作令牌。
+ *
+ * 只用于决定「令牌行要不要显示」和提示措辞，不把令牌本身写进页面。
+ * health 是 GET，不会被令牌拦住，所以即使令牌填错也能拿到这个状态。
+ */
+const authRequired = ref<boolean | null>(null)
+const authSource = ref<'' | 'none' | 'env' | 'policy'>('')
+
+async function refreshBackendAuth() {
+  try {
+    const r = await fetch(`${apiBase()}/api/health`, { cache: 'no-store' })
+    if (!r.ok) return
+    const h = (await r.json()) as { authRequired?: boolean; authSource?: string }
+    if (typeof h.authRequired === 'boolean') authRequired.value = h.authRequired
+    if (h.authSource === 'none' || h.authSource === 'env' || h.authSource === 'policy') {
+      authSource.value = h.authSource
+    }
+  } catch {
+    // 后端暂时连不上时保留上次结论；重连成功后会再取一次。
+  }
+}
+
+const tokenHint = computed(() => {
+  if (authRequired.value !== true) return '连上后端后会自动判断是否需要令牌。'
+  if (authSource.value === 'env') {
+    return '后端已开启写保护；令牌由后端部署时统一设置，这里填同一个值。'
+  }
+  return '后端已开启写保护；填部署后端时设置的令牌，否则不能修改配置、收藏等。'
+})
+
+// 插件/后端晚于页面就绪时，令牌行可能一开始不显示；连上后补一次状态。
+watch(
+  () => store.online,
+  (on) => {
+    if (on) void refreshBackendAuth()
+  },
+)
+
+/** 收到 401：展开令牌行并聚焦，避免用户只看到一条请求错误。 */
+function onAuthRequired() {
+  authRequired.value = true
+  void nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('input[placeholder*="令牌"]')
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    el?.focus()
+  })
+}
+
 // ---------------------------------------------------------------- 安全 DNS（后端策略）
 
 const safeDns = ref(false)
@@ -1059,6 +1113,10 @@ const proxyUrl = ref('')
 /** 后端回显的脱敏值（密码为 ***）；原样提交时不写回，避免把 *** 当密码保存 */
 const proxyMasked = ref('')
 const proxyBusy = ref(false)
+const proxyEnabled = ref(false)
+const proxyPending = computed(() => proxyEnabled.value && !proxyUrl.value.trim())
+/** 关闭代理时暂存地址，重新打开可恢复；后端只认 proxy.url 是否存在 */
+const proxyStash = ref('')
 const proxyMsg = ref('')
 const proxyMsgOk = ref(false)
 /** Docker 部署提示：Java 与应用内代理已生效，但 drpy/pyrt 仍需容器 env */
@@ -1069,6 +1127,21 @@ const playViaProxy = ref(false)
 
 async function savePlayViaProxy() {
   await savePolicy({ playViaProxy: playViaProxy.value })
+}
+
+/** 代理开关：关闭时清后端代理并暂存地址；打开时恢复地址。 */
+function toggleProxy(on: boolean): void {
+  proxyEnabled.value = on
+  if (!on) {
+    proxyStash.value = proxyUrl.value.trim() || proxyStash.value
+    proxyUrl.value = ''
+    void saveProxy()
+    return
+  }
+  if (!proxyUrl.value && proxyStash.value) {
+    proxyUrl.value = proxyStash.value
+    void saveProxy()
+  }
 }
 
 async function saveProxy() {
@@ -1087,6 +1160,7 @@ async function saveProxy() {
     playViaProxy.value = false
     await savePolicy({ playViaProxy: false })
   }
+  proxyEnabled.value = Boolean(url)
   proxyMsgOk.value = true
   proxyMsg.value = url ? '已保存，下一次请求生效' : '已关闭代理'
 }
@@ -1121,6 +1195,8 @@ async function loadPolicy() {
     const po = (p as any).proxy
     proxyUrl.value = po && typeof po.url === 'string' ? po.url : ''
     proxyMasked.value = proxyUrl.value
+    proxyStash.value = proxyUrl.value
+    proxyEnabled.value = Boolean(proxyUrl.value)
     /*
      * 三态：policy 没写这个键 → 跟随代理开关（有代理就中转）。
      * 这里只影响复选框的显示，真正的判定在播放页（playNativeUrl）。
@@ -1137,9 +1213,7 @@ async function loadPolicy() {
       }
     }
     if (typeof p.danmakuApi === 'string') danmakuApi.value = p.danmakuApi
-    // 后端的缺省值也是 true（腾讯时间轴问题已修，2026-11-02），
-    // 所以 undefined 要当成 true，而不是 false。
-    danmakuTencent.value = p.danmakuTencent !== false
+    // 腾讯自动抓取固定开启（2026-12-17 去掉开关；旧 policy 的 false 在下次保存时归一为 true）
     if (Array.isArray(p.danmakuOrder) && p.danmakuOrder.length) {
       orderFirst.value = p.danmakuOrder[0] === 'aggregator' ? 'aggregator' : 'builtin'
     } else if (typeof p.danmakuApi === 'string' && p.danmakuApi.trim()) {
@@ -1179,7 +1253,6 @@ async function loadPolicy() {
  * 例：http://192.168.1.10:9321/87654321
  */
 const danmakuApi = ref('')
-const danmakuTencent = ref(true)
 
 /**
  * 自动播放时先用谁。
@@ -1217,7 +1290,7 @@ async function saveDanmakuApi() {
         : ['iqiyi', 'tencent', 'aggregator']
     await savePolicy({
       danmakuApi: danmakuApi.value.trim(),
-      danmakuTencent: danmakuTencent.value,
+      danmakuTencent: true,
       danmakuOrder: order,
       danmakuPrefetch: prefetchOn.value,
       danmakuPrefetchLead: prefetchLead.value,
@@ -1382,9 +1455,9 @@ const dmOnOff = computed({
 })
 /** 自动播放效果：三态（立即 / 倒计时 / 不自动） */
 const autoPlayOptions = [
-  { value: 'immediate', label: '立即播放' },
+  { value: 'immediate', label: '立即连播' },
   { value: 'countdown', label: '倒计时' },
-  { value: 'off', label: '不自动' },
+  { value: 'off', label: '不连播' },
 ]
 /** 倒计时秒数可选项 */
 const autoDelayOptions = [3, 5, 8, 10, 15].map((v) => ({ value: v, label: `${v} 秒` }))
@@ -1844,7 +1917,8 @@ const localCacheMsg = ref('')
  *   而旁边「恢复默认设置」却写着"观看历史不会删除"，两个按钮的语义正好相反。
  *   （用户报「这些功能都有用吗」时查出来的。）
  */
-function clearLocalCache() {
+async function clearLocalCache() {
+  if (!(await confirmDialog('清空本机缓存（海报/脚本）？观看历史与设置不受影响。', { danger: true }))) return
   try {
     sessionStorage.clear()
   } catch {
@@ -1879,13 +1953,14 @@ const maintTiles = computed<TileAction[]>(() => [
     label: '恢复默认设置',
     hint: '所有设置回默认值，历史与源保留',
     arrow: false,
+    danger: true,
     onClick: resetPrefs,
   },
   {
     key: 'logs',
     label: '运行日志',
     hint: '客户端 + 服务端日志',
-    value: '诊断',
+    value: '查看',
     onClick: () => void router.push({ name: 'logs' }),
   },
   /*
@@ -2088,6 +2163,8 @@ async function resetSourceHealth() {
   if (
     !(await confirmDialog(
       '重置所有源的健康记录？\n\n会清掉"跳过/降档/降级"标记，并解除全部加密 Guard 源的熔断（计数清零），下次搜索全部源重新参与（更慢但更全）。',
+      { danger: true },
+
     ))
   )
     return
@@ -2103,6 +2180,7 @@ async function resetSourceHealth() {
 /** 「结果缓存」分组的清空动作（与 TTL 输入放在一起） */
 const searchCacheMsg = ref('')
 async function clearSearchCacheNow() {
+  if (!(await confirmDialog('清空搜索缓存？下次搜索会重新请求所有源，不动配置与历史。', { danger: true }))) return
   try {
     const r = await clearSearchCache()
     searchCacheMsg.value = `已清空搜索缓存 ${r.cleared} 条`
@@ -3056,7 +3134,7 @@ async function clearDanmakuCache(all: boolean) {
 function fmtBytes(n: number | null): string {
   // null = 后端没给这个字段（老版本），不能说成 0
   if (n === null) return '—'
-  if (!n) return '0'
+  if (!n) return '0 B'
   const gb = n / 1024 / 1024 / 1024
   if (gb >= 1) return gb.toFixed(2) + ' GB'
   return Math.round(n / 1024 / 1024) + ' MB'
@@ -5001,14 +5079,43 @@ const desktop = isDesktop()
 // iOS 壳：ApiServer 默认跑在 App 进程内（JVM）；新壳（2026-11-27 起）也支持
 // 在设置里改连外部后端（壳落 UserDefaults，reload 后由桥注入新 apiBase）。
 const ios = isIosShell()
+
+/*
+ * 「连接 → 看《连接》说明」按设备身份跳对应安装文档的「装好之后」。
+ *
+ * 身份只有一个出口（device-adaptive §1.1）：`html[data-shell]`。
+ * 开发期的「模拟身份」改的是 deviceProfile 的输入（localStorage 覆盖），
+ * 切换后 reload 重算，不在运行中漂移。
+ */
+/** 开发工具（模拟身份 / 设备预览）：只在 DEV 动态加载，生产包不含 */
+const DevSettingsTools = import.meta.env.DEV
+  ? defineAsyncComponent(() => import('@/components/dev/DevSettingsTools.vue'))
+  : null
+const autoInstallIdentity = computed(() => {
+  // 身份以壳为准（device-adaptive §1.1）；只有桌面端再用平台区分 Win/macOS
+  const shell = currentShell()
+  if (shell === 'ios') return 'ios'
+  if (shell === 'tv') return 'tv'
+  if (shell === 'fpk') return 'fnos'
+  if (shell === 'tauri') return familyOf(currentPlatform()) === 'macos' ? 'macos' : 'pc'
+  return 'web'
+})
+/** 安装文档落点：PC / macOS / TV / iOS / fnOS / Web 各一篇 */
+const installDocUrl = computed(() => {
+  const path: Record<string, string> = {
+    pc: 'guide/pc#装好之后',
+    macos: 'guide/macos#装好之后',
+    tv: 'guide/tv#装好之后',
+    ios: 'guide/ios#装好之后',
+    fnos: 'guide/fnos#装好之后',
+    web: 'guide/web-docker#装好之后',
+  }
+  return GUIDE_URL + (path[autoInstallIdentity.value] || path.web)
+})
 const iosInfo = iosShellInfo()
-/** 新壳才有 setApiBackend：老壳保持"只读展示端内后端" */
-const iosBackendConfigurable = computed(
-  () => ios && typeof (iosInfo as { setApiBackend?: unknown }).setApiBackend === 'function',
-)
-/** 当前是否已指向外部后端（生效值不等于端内 JVM 的固定地址） */
+/** 当前是否已指向外部后端（apiBackend 是壳注入的生效值，含用户覆盖） */
 const iosOverrideActive = computed(() => {
-  const b = String(iosInfo.apiBackend || iosInfo.apiBase || '')
+  const b = String(iosInfo.apiBackend || '')
   return !!b && !/^https?:\/\/127\.0\.0\.1:9978\/?$/i.test(b)
 })
 
@@ -5023,6 +5130,40 @@ const iosOverrideActive = computed(() => {
  *     插件状态在两个地方各显示一次）
  */
 const fpkShell = ref(currentShell() === 'fpk')
+
+/**
+ * 「后端地址」下面的一句话。
+ *
+ * 这段话现在放在地址行下面，不再放到令牌下面。各端能启动什么后端不一样，
+ * 所以不能用同一个「留空 = 同源」：PC 有插件、iOS 有端内 JVM、fnOS 有 NAS
+ * 后端，Web 只能靠提供网页的那台服务，TV 则通常沿用壳里保存的地址。
+ */
+const backendAddrHint = computed(() => {
+  if (ios) {
+    return '不填时：使用 App 自带的本地后端。要连 NAS / Docker：填上面的地址（可点「扫描局域网」）。'
+  }
+  if (desktop) {
+    if (manualApi.value) {
+      const p = backendPlugin.value
+      if (p && p.phase === 'ready') {
+        return `当前使用手填地址（${manualApi.value}）；本机插件仍在运行（${p.base}），点「用插件」可改回。`
+      }
+      return '当前使用手填地址；要改回本机插件，先到「本机插件」启动它。'
+    }
+    if (backendPlugin.value && backendPlugin.value.phase === 'ready') {
+      return '不填时：自动使用这台电脑上的「影视后端」插件。要连 NAS / Docker：填上面的地址 → 保存并重连。'
+    }
+    return '这台电脑的「影视后端」还没运行。先到「本机插件」安装或启动；也可以直接填 NAS / Docker 地址。'
+  }
+  if (tvMode) {
+    return '不填时：继续用电视里已保存的地址。第一次使用请点「局域网自动发现」或「扫码填写」；也可以直接填地址。'
+  }
+  if (fpkShell.value) {
+    return '不填时：使用这台飞牛 NAS 上的猫窝服务。要连别的服务器：填上面的地址 → 保存并重连。'
+  }
+  return '不填时：使用提供这个网页的猫窝服务。要连另一台 NAS / Docker：填上面的地址 → 保存并重连。'
+})
+
 /*
  * fpk 的身份是**异步探测**出来的（App 启动时 probeCapability 完成前
  * data-shell 还是 web）。设置页是运行时状态的入口，这里补一次探测；
@@ -6291,6 +6432,32 @@ const sortedPlugins = computed(() => {
   }
   return [...plugins.value].sort((a, b) => rank(a.id) - rank(b.id))
 })
+
+/** 插件分组：只影响展示，不改变启停/安装逻辑。 */
+const RUNTIME_PLUGIN_IDS = new Set(['node', 'drpy', 'pyrt', 'ffmpeg', 'danmu-api'])
+const pluginGroups = computed(() => {
+  const groups = [
+    {
+      id: 'backend',
+      title: '影视后端',
+      hint: '搜索、播放、缓存都靠它',
+      items: sortedPlugins.value.filter((p) => p.required),
+    },
+    {
+      id: 'runtime',
+      title: '运行时与组件',
+      hint: '让 .js / .py 源和弹幕能跑',
+      items: sortedPlugins.value.filter((p) => !p.required && RUNTIME_PLUGIN_IDS.has(p.id)),
+    },
+    {
+      id: 'other',
+      title: '其他插件',
+      hint: '按需安装',
+      items: sortedPlugins.value.filter((p) => !p.required && !RUNTIME_PLUGIN_IDS.has(p.id)),
+    },
+  ]
+  return groups.filter((g) => g.items.length > 0)
+})
 function pluginLabel(p: PluginInfo): string {
   return PLUGIN_LABELS[p.id] || p.name
 }
@@ -6757,6 +6924,7 @@ const syncText = computed(() => {
 })
 
 onMounted(async () => {
+  window.addEventListener('meow:auth-required', onAuthRequired)
   // 设置搜索索引：等首屏 DOM 落地后采一次（分区全部渲染，见 visitedSec）
   window.setTimeout(buildSetIndex, 300)
   offSync = onSyncStatus((s) => (syncStatus.value = s))
@@ -6766,6 +6934,7 @@ onMounted(async () => {
   window.addEventListener('meow:sync-pull-error', onPullErrorChanged)
   searchWordCount.value = listSearchHistory().length
   await loadPolicy()
+  void refreshBackendAuth()
   void refreshPanStatus()
   // 直播源改到进入该分区时才拉（见 ensureLives 的注释）
   if (!store.sites.length && !store.loading) store.boot()
@@ -7261,6 +7430,12 @@ watch(setQuery, (q) => {
 async function gotoSet(h: SetHit) {
   setQuery.value = ''
   await scrollToSec(h.secId)
+  // 搜索结果可能落在折叠区里；先展开父级 details，否则滚过去仍看不到目标
+  let collapsed = h.el.closest('details')
+  while (collapsed) {
+    if (!collapsed.open) collapsed.open = true
+    collapsed = collapsed.parentElement?.closest('details') ?? null
+  }
   await nextTick()
   h.el.scrollIntoView({ block: 'center', behavior: 'smooth' })
   /*
@@ -7661,6 +7836,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('meow:auth-required', onAuthRequired)
   // 扫码推送的实时回填 / 直播源变更监听：离页后不该再收
   window.removeEventListener('meow:connpush', onConnPushEvent)
   window.removeEventListener('meow:lives-changed', onLivesChangedRefresh)
@@ -7775,7 +7951,7 @@ onBeforeUnmount(() => {
       等量 padding 让盒子的裁剪边界外扩 8px，内容宽度与位置都不变。
     -->
     <div
-      class="-m-2 flex min-w-0 flex-col gap-4 overflow-x-hidden p-2 max-sm:mt-3 wide:grid wide:min-h-0 wide:flex-1 wide:grid-cols-[200px_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-6"
+      class="-m-2 flex min-w-0 flex-col gap-4 overflow-x-hidden p-2 max-sm:mt-1.5 max-sm:gap-3 wide:grid wide:min-h-0 wide:flex-1 wide:grid-cols-[200px_minmax(0,1fr)] wide:grid-rows-[auto_minmax(0,1fr)] wide:gap-6"
     >
       <!--
         设置搜索（2026-11-30，竖屏 #23）：跨两栏放在最上面。
@@ -7873,7 +8049,7 @@ onBeforeUnmount(() => {
       -->
       <aside
         data-tv-col="settings-nav"
-        class="wide:h-full wide:min-h-0 wide:overflow-y-auto"
+        class="hidden wide:block wide:h-full wide:min-h-0 wide:overflow-y-auto"
         aria-label="设置分区导航"
       >
 
@@ -7967,7 +8143,14 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('conn')">
       <div class="set-head">
         <h2 class="set-title">连接</h2>
-        <span class="set-hint">后端地址 · 站点概览</span>
+        <span class="set-hint">后端连接</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc(installDocUrl)"
+        >
+          看《连接》说明
+        </button>
         <span class="set-actions flex flex-wrap items-center gap-2">
           <span
             class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px]"
@@ -7999,7 +8182,12 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <div v-if="!ios || iosBackendConfigurable" class="flex flex-wrap items-center gap-2.5">
+      <SettingsAdvanced
+        title="地址与重连"
+        :hint="apiUrl || (tvMode ? '电视已保存地址' : desktop ? '本机插件分配' : '当前网页服务')"
+        default-open
+      >
+      <div class="flex flex-wrap items-center gap-2.5">
         <span class="w-20 shrink-0 text-xs text-ink-3">后端地址</span>
         <!--
           输入框始终可编辑：插件托管时也允许改（改完点右边按钮就切到远端）。
@@ -8008,7 +8196,7 @@ onBeforeUnmount(() => {
         <input
           v-model="apiUrl"
           :placeholder="apiPlaceholder"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           :title="
             apiManagedByPlugin
               ? '当前由「影视后端」插件自动分配；填入别的地址即切到远端'
@@ -8019,7 +8207,7 @@ onBeforeUnmount(() => {
         />
         <!-- 保存与重连合成一个动作：只点「重连」不会用上新填的地址（旧行为） -->
         <button
-          class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:bg-accent-dim disabled:opacity-40"
+          class="set-btn set-btn--primary bg-accent max-sm:ml-auto"
           :disabled="apiBusy"
           @click="saveAndReconnect"
         >
@@ -8035,31 +8223,15 @@ onBeforeUnmount(() => {
         </button>
         <!-- iOS：恢复端内 JVM 后端（清掉壳里存的覆盖地址） -->
         <button
-          v-if="iosBackendConfigurable && iosOverrideActive"
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          v-if="ios && iosOverrideActive"
+          class="set-btn"
           title="清掉外部后端地址，改回 App 进程内的端内后端"
           @click="restoreEmbeddedBackend"
         >
           恢复端内后端
         </button>
       </div>
-      <!--
-        iOS 壳：后端是 App 进程内的 JVM 网关（ApiServer），端口与地址由壳决定。
-        允许改地址 = 把整个 App 指向别人的后端（本地网关还在跑但没人用它），
-        所以这里只读展示，并把运行时与版本一并给出。
-      -->
-      <div v-else class="flex flex-wrap items-center gap-2.5">
-        <span class="w-20 shrink-0 text-xs text-ink-3">本地网关</span>
-        <span
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs text-ink-2"
-        >
-          {{ iosInfo.apiBase || 'http://127.0.0.1:9978' }}
-        </span>
-        <span class="text-[11px] text-ink-3">
-          {{ iosInfo.runtime || 'OpenJDK 9 Zero' }} · v{{ iosInfo.version || '—' }}
-          <template v-if="iosInfo.build"> · {{ iosInfo.build }}</template>
-        </span>
-      </div>
+      </SettingsAdvanced>
       <p
         v-if="apiMsg"
         class="mt-1.5 text-[11px]"
@@ -8067,58 +8239,29 @@ onBeforeUnmount(() => {
       >
         {{ apiMsg }}
       </p>
-      <!--
-        同时存在「本机插件在跑」与「手填远端」时，resolveBase 用手填值。
-        这本身是合法形态（临时连 NAS 调试），但不说清楚用户会以为用的是插件。
-      -->
-      <p
-        v-if="desktop && manualApi && backendPlugin && backendPlugin.phase === 'ready'"
-        class="mt-1.5 text-[11px] text-ink-2"
+      <!-- 地址提示：跟着地址行走，不要放到令牌下面 -->
+      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+        {{ backendAddrHint }}
+      </p>
+      <!-- 已安装但没运行：给一个直接启动入口，不用跳去插件区 -->
+      <div
+        v-if="desktop && backendPlugin && backendPlugin.installed && backendPlugin.phase !== 'ready'"
+        class="mt-1.5 flex flex-wrap items-center gap-2"
       >
-        手填地址优先：本机插件虽然在运行（{{ backendPlugin.base }}），请求仍走
-        {{ manualApi }}。要改用本机，点「用插件」。
-      </p>
-
-      <div class="mt-2 flex flex-wrap items-center gap-2.5">
-        <span class="w-20 shrink-0 text-xs text-ink-3">写操作令牌</span>
-        <input
-          v-model="authToken"
-          type="password"
-          autocomplete="off"
-          placeholder="后端 policy.json 未设 authToken 时留空"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
-          title="对应后端数据目录 policy.json 的 authToken；只存本机，不参与跨端同步与备份"
-          @keyup.enter="saveAuthToken"
-        />
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/60"
-          @click="saveAuthToken"
+          class="set-btn set-btn--primary"
+          :disabled="busy === backendPlugin.id"
+          @click="startPlugin(backendPlugin)"
         >
-          {{ authSaved ? '已保存' : '保存' }}
+          {{ busy === backendPlugin.id ? '启动中…' : '启动本机后端' }}
         </button>
+        <span class="text-[11px] text-ink-3">启动后会自动连回本机</span>
       </div>
-
-      <!-- iOS：可连外部后端（对齐 TV）；地址由壳落盘，reload 后生效 -->
-      <p v-if="iosBackendConfigurable" class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        可填局域网 / Docker / NAS 后端（如
-        <code class="rounded bg-field px-1">http://192.168.1.10:30010</code>），下面的
-        「扫描局域网」能自动发现；地址留空则回到 App 端内后端。
-      </p>
-      <!-- Web 端：没有插件，必须填地址 —— 这条不能只靠 placeholder 暗示 -->
-      <p v-if="!desktop && !ios" class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        没有本机插件，需要填可访问的后端地址（Docker / NAS / 自建）；留空则用同源
-        <code class="rounded bg-field px-1">/api</code>。
-      </p>
-      <!-- PC 端：地址由插件决定，强调不要写死 -->
-      <p v-else-if="apiManagedByPlugin" class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        留空时地址由「影视后端」插件自动分配，端口冲突会顺延；要连别的机器（NAS /
-        Docker），扫描或直接填上面的地址再点「保存并重连」。
-      </p>
 
       <!-- TV：遥控器打字太痛苦，给两个"不用打字"的入口 -->
       <div v-if="tvMode" class="mt-3 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim"
+          class="set-btn set-btn--primary"
           @click="openConnDialog()"
         >
           局域网自动发现
@@ -8126,13 +8269,13 @@ onBeforeUnmount(() => {
         <!-- 扫码独立成按钮：它除了填后端地址，还能改搜索/弹幕/播放/外观，
              与"扫描局域网"是两件事，混在一个按钮里用户不会发现后者 -->
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs font-medium hover:bg-card-hover"
+          class="set-btn"
           @click="openScanDialog()"
         >
           扫码填写
         </button>
-        <span class="text-[11px] text-ink-3">
-          扫描局域网列出可连的后端；或用手机扫码一次性配好常用设置
+        <span class="text-[11px] text-ink-3 max-sm:basis-full">
+          扫描同一网络里的猫窝服务；或用手机扫码一次性配好常用设置
         </span>
       </div>
 
@@ -8143,17 +8286,69 @@ onBeforeUnmount(() => {
         ★ 改成弹框（2026-11-20）：结果不再铺在设置页里，避免"扫完滚走了就找不到"；
           弹框内是「扫描 → 选中 → 保存并重连」的完整动作链，与 TV 连接弹层一致。
       -->
-      <div v-if="!tvMode" class="mt-3 flex flex-wrap items-center gap-2">
+      <div
+        v-if="!tvMode"
+        class="mt-3 flex flex-wrap items-center gap-2"
+      >
         <button
           class="rounded-md bg-card px-3 py-1.5 text-xs font-medium transition hover:bg-card-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/60"
           @click="openWebScanDialog()"
         >
           扫描局域网
         </button>
-        <span class="text-[11px] text-ink-3">
-          扫同网段 30010 / 9979 端口的后端，弹框里选中后一键保存并重连
+        <span class="text-[11px] text-ink-3 max-sm:basis-full">
+          扫描同一网络里的猫窝服务，选中后一键连接
         </span>
       </div>
+
+      <div class="mt-3 border-t border-line"></div>
+
+      <!--
+        令牌是可选安全项：后端明确要求时才显示输入框。
+        未开启写保护时只留一行状态，避免本机用户看到密码框以为必须填。
+      -->
+      <p v-if="authRequired === false" class="mt-2 text-[11px] text-ink-3">
+        当前后端未开启写保护，无需填写令牌。
+      </p>
+      <template v-else>
+        <div class="mt-2 flex flex-wrap items-center gap-2.5">
+          <span class="w-20 shrink-0 text-xs text-ink-3">写操作令牌</span>
+          <input
+            v-model="authToken"
+            type="password"
+            autocomplete="off"
+            :placeholder="
+              authRequired === true
+                ? '填写部署后端时设置的令牌'
+                : '后端开启写保护时才需要填写'
+            "
+            class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            title="只保存在当前设备，不随备份或跨端同步。"
+            @keyup.enter="saveAuthToken"
+          />
+          <button
+            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/60"
+            @click="saveAuthToken"
+          >
+            {{ authSaved ? '已保存' : '保存' }}
+          </button>
+        </div>
+        <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+          {{ tokenHint }}
+        </p>
+      </template>
+
+      <SettingsAdvanced
+        v-if="DevSettingsTools"
+        title="开发工具"
+        hint="模拟身份 · 设备预览"
+      >
+        <component
+          :is="DevSettingsTools"
+          :auto-identity="autoInstallIdentity"
+          :install-doc-url="installDocUrl"
+        />
+      </SettingsAdvanced>
 
       </template>
       </section>
@@ -8171,6 +8366,13 @@ onBeforeUnmount(() => {
           按需下载 · 开关 = 是否随应用启动 · <span class="text-ink-2">JS</span> 跑 .js 源 ·
           <span class="text-ink-2">PY</span> 跑 .py 源
         </span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc(installDocUrl)"
+        >
+          看《插件》说明
+        </button>
         <span class="flex-1" />
         <button
           class="rounded-md bg-card px-2.5 py-1 text-[11px] hover:bg-card-hover"
@@ -8260,13 +8462,13 @@ onBeforeUnmount(() => {
           <span class="w-16 shrink-0 text-[11px] text-ink-3">名称</span>
           <input
             v-model="sourceForm.name"
-            class="w-28 rounded-md border border-line bg-field px-2 py-1 text-[11px] outline-none focus:border-accent"
+            class="w-28 rounded-md border border-line bg-card-sunken px-2 py-1 text-[11px] outline-none focus:border-accent"
             placeholder="可选"
           />
           <span class="shrink-0 text-[11px] text-ink-3">地址</span>
           <input
             v-model="sourceForm.url"
-            class="min-w-[14rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2 py-1 font-mono text-[11px] outline-none focus:border-accent"
+            class="min-w-[14rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2 py-1 font-mono text-[11px] outline-none focus:border-accent"
             placeholder="http://127.0.0.1:8099/packages.json"
           />
           <button
@@ -8305,13 +8507,13 @@ onBeforeUnmount(() => {
           <textarea
             v-model="manifestPaste"
             rows="5"
-            class="w-full rounded-md border border-line bg-field px-2 py-1 font-mono text-[11px] outline-none focus:border-accent"
+            class="w-full rounded-md border border-line bg-card-sunken px-2 py-1 font-mono text-[11px] outline-none focus:border-accent"
             placeholder='{"schema_version":1,"packages":{...}}'
           />
           <div class="mt-1 flex flex-wrap items-center gap-2">
             <input
               v-model="manifestName"
-              class="w-32 rounded-md border border-line bg-field px-2 py-1 text-[11px] outline-none focus:border-accent"
+              class="w-32 rounded-md border border-line bg-card-sunken px-2 py-1 text-[11px] outline-none focus:border-accent"
               placeholder="源名称（可选）"
             />
             <button
@@ -8339,12 +8541,11 @@ onBeforeUnmount(() => {
       <div v-if="!sources.items.length" class="mb-2 rounded-lg border border-line bg-card px-3 py-2">
         <p class="text-[11px] font-medium text-ink-2">第一步：配置插件源</p>
         <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
-          插件源是一份 JSON 清单，列出可下载的插件（id、版本、下载地址、校验值）。
-          应用本身不含任何插件，必须先从插件源拉到清单才能下载安装。
+          插件源是一份 JSON 清单；应用不含插件，先配源再下载。
         </p>
         <div class="mt-1.5 flex flex-wrap items-center gap-2">
           <button
-            class="rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-on-accent hover:bg-accent-dim"
+            class="set-btn set-btn--primary"
             @click="quickAddSource()"
           >
             填入本机测试源
@@ -8353,8 +8554,7 @@ onBeforeUnmount(() => {
           <span class="text-[11px] text-ink-3">或点「添加」填你自己的地址</span>
         </div>
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-          没有网络 / 没有服务器也能测：点「粘贴 JSON」把清单内容贴进来，
-          再点「导入本地包」选 zip 安装。
+          没有网络也能用：粘贴 JSON 或导入本地 zip。
         </p>
       </div>
       <p v-else-if="indexError" class="mb-2 text-[11px] text-hot">
@@ -8393,8 +8593,13 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
+      <template v-for="g in pluginGroups" :key="g.id">
+      <div class="set-sub mt-3">
+        <span class="font-medium text-ink-2">{{ g.title }}</span>
+        <span>{{ g.hint }}</span>
+      </div>
       <div
-        v-for="p in sortedPlugins"
+        v-for="p in g.items"
         :key="p.id"
         class="flex flex-wrap items-center gap-2 border-b border-line py-1.5 last:border-0"
       >
@@ -8486,13 +8691,14 @@ onBeforeUnmount(() => {
           </button>
         </template>
         <button
-          class="rounded-md bg-card px-2 py-1 text-[11px] text-ink-3 hover:bg-hot/20 hover:text-hot disabled:opacity-40"
+          class="rounded-md px-2 py-1 text-[11px] text-hot/80 hover:bg-hot/20 hover:text-hot disabled:opacity-40"
           :disabled="busy === p.id || !!progress"
           @click="removePlugin(p.id)"
         >
           卸载
         </button>
       </div>
+      </template>
 
       <!-- 可下载 -->
       <div
@@ -8508,7 +8714,7 @@ onBeforeUnmount(() => {
         <span v-if="e.desc" class="text-[11px] text-ink-3">{{ e.desc }}</span>
         <span class="flex-1" />
         <button
-          class="rounded-md bg-accent px-3 py-1 text-[11px] font-medium text-on-accent disabled:opacity-40"
+          class="set-btn set-btn--primary"
           :disabled="!!progress"
           @click="install(e.id)"
         >
@@ -8517,9 +8723,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="mt-2 text-[11px] text-ink-3">
-        后端插件关掉后，可改用上方「后端地址」连远端服务。
-        弹幕插件关掉时会自动降级为官方源（爱奇艺直连），播放不受影响。
-        插件源可改成自建镜像地址。
+        关闭后端插件可改连远端；弹幕关闭会自动降级官方源。
       </p>
     
       </template>
@@ -8531,6 +8735,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">本机执行</h2>
         <span class="set-hint">TV 本机网关 · 不依赖后端</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/tv')"
+        >
+          看《本机执行》说明
+        </button>
         <span class="set-actions flex items-center text-[11px] text-ink-3">{{ localSites }} 个本机站点</span>
       </div>
       <!-- 未启用：只露一个动作，配置项收进折叠（避免和「搜索与源」的地址框混淆） -->
@@ -8543,33 +8754,30 @@ onBeforeUnmount(() => {
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2">
           <button
-            class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim disabled:opacity-40"
+            class="set-btn set-btn--primary"
             :disabled="localBusy"
             @click="startLocalExec()"
           >
             {{ localBusy ? '启动中…' : '启用本机执行' }}
           </button>
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+            class="set-btn"
             @click="refreshLocalExec()"
           >
             刷新状态
           </button>
         </div>
-        <details class="mt-3">
-          <summary class="cursor-pointer select-none text-[11px] text-ink-3">
-            可选：改用自定义配置导入（会启动网关并切后端）
-          </summary>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
+        <SettingsAdvanced title="可选：改用自定义配置导入" hint="会启动网关并切后端">
+          <div class="flex flex-wrap items-center gap-2">
             <span class="w-20 shrink-0 text-xs text-ink-3">配置地址</span>
             <input
               v-model="cfgUrl"
-              class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+              class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
               placeholder="https://example.com/config.json"
               @input="onCfgUrlInput"
             />
             <button
-              class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+              class="set-btn"
               :disabled="localBusy"
               @click="importLocalConfig()"
             >
@@ -8584,7 +8792,7 @@ onBeforeUnmount(() => {
             可填自建后端 <code class="rounded bg-field px-1">http://&lt;后端&gt;/config.json</code>，
             或肥猫 <code class="rounded bg-field px-1">http://xn--z7x900a.net/tv</code>；jar 地址跟随配置。
           </p>
-        </details>
+        </SettingsAdvanced>
       </template>
 
       <!-- 已启用：网关状态 + 配置项常显 -->
@@ -8595,20 +8803,20 @@ onBeforeUnmount(() => {
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2">
           <button
-            class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim disabled:opacity-40"
+            class="set-btn set-btn--primary"
             :disabled="localBusy"
             @click="startLocalExec()"
           >
             重启本机网关
           </button>
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+            class="set-btn"
             @click="stopLocalExec()"
           >
             停用
           </button>
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+            class="set-btn"
             @click="refreshLocalExec()"
           >
             刷新状态
@@ -8618,12 +8826,12 @@ onBeforeUnmount(() => {
           <span class="w-20 shrink-0 text-xs text-ink-3">配置地址</span>
           <input
             v-model="cfgUrl"
-            class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+            class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
             placeholder="https://example.com/config.json"
             @input="onCfgUrlInput"
           />
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+            class="set-btn"
             :disabled="localBusy"
             @click="importLocalConfig()"
           >
@@ -8647,6 +8855,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">运行时</h2>
         <span class="set-hint">{{ runtimeHint }}</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/ecosystem/runtime-module')"
+        >
+          看《运行时模块》说明
+        </button>
         <span
           v-if="tvMode && tvModule"
           class="set-actions flex items-center text-[11px] text-ink-3"
@@ -8747,7 +8962,7 @@ onBeforeUnmount(() => {
       </p>
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim"
+          class="set-btn set-btn--primary"
           :disabled="modBusy"
           @click="modInstall()"
         >
@@ -8799,7 +9014,7 @@ onBeforeUnmount(() => {
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2">
           <button
-            class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim"
+            class="set-btn set-btn--primary"
             :disabled="pyModBusy"
             @click="pyModInstall()"
           >
@@ -8836,7 +9051,7 @@ onBeforeUnmount(() => {
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2">
           <button
-            class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-dim disabled:opacity-40"
+            class="set-btn set-btn--primary"
             :disabled="!modState.installed || payBusy"
             @click="payloadInstall()"
           >
@@ -8876,6 +9091,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">搜索与源</h2>
         <span class="set-hint">站点源 · 站点管理 · 搜索怎么跑</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/source-pack')"
+        >
+          看《源包》说明
+        </button>
       </div>
 
       <!-- ── 源配置 ── -->
@@ -8888,7 +9110,7 @@ onBeforeUnmount(() => {
         <input
           v-model="cfgUrl"
           placeholder="https://example.com/config.json（多仓索引也行）"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           title="CatVod 形状的 JSON 配置地址；也接受多仓（含 urls 数组）"
           @input="onCfgUrlInput"
           @keyup.enter="doPreviewImport()"
@@ -8896,11 +9118,11 @@ onBeforeUnmount(() => {
         <!--
           源配置历史：三种"回到旧配置"（导入历史 / 多仓 / 上一次配置）的统一入口。
           放在地址框与「读取」之间，是"地址"这个字段自己的附属动作。
-          有可撤回的备份时旁边出现「可撤回」胶囊（替代 2026-12-07 之前的裸黄点：
+          有备份时旁边出现「已备份」胶囊（替代 2026-12-07 之前的裸黄点：
           裸点会被读成"有更新"，胶囊自带文字并直达「上一次配置」页）。
         -->
         <button
-          class="flex shrink-0 items-center gap-1 rounded-md border border-line bg-field px-2 py-1.5 text-xs text-ink-3 transition hover:bg-card-hover hover:text-ink"
+          class="set-btn set-btn--ghost shrink-0"
           :title="cfgBackup.exists ? '源配置历史：用过的配置地址 / 多仓切回 / 撤回上一次导入' : '源配置历史：用过的配置地址 / 多仓切回'"
           :aria-label="cfgBackup.exists ? '源配置历史（有可撤回的上一次配置）' : '源配置历史'"
           :disabled="historyBusy"
@@ -8914,13 +9136,13 @@ onBeforeUnmount(() => {
         </button>
         <!--
           顺序（2026-12-10 用户口径）：读取紧贴地址框，可撤回退到最右。
-          可撤回胶囊：备份存在时才有。点是直达「上一次配置」页，
+          已备份胶囊：备份存在时才有。点是直达「上一次配置」页，
           不是另一个"更新提醒"——这就是它和裸黄点的本质区别。
           undo-pop 只在备份刚产生的那一次播放（见 backupFresh），
           平时是静止胶囊，不当告警徽标用。
         -->
         <button
-          class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:bg-accent-dim disabled:opacity-40"
+          class="set-btn set-btn--primary"
           :disabled="cfgBusy"
           @click="doPreviewImport()"
         >
@@ -8929,8 +9151,8 @@ onBeforeUnmount(() => {
         <button
           v-if="cfgBackup.exists"
           :class="backupFresh ? 'undo-pop' : ''"
-          class="shrink-0 rounded-full bg-warn/15 px-2.5 py-1.5 text-xs text-warn transition hover:bg-warn/25"
-          title="有可撤回的上一次配置：点这里查看"
+          class="set-btn set-btn--ghost shrink-0 text-ink-3"
+          title="上一次配置已备份：点这里查看 / 撤回"
           aria-label="上一次导入可撤回，点此查看"
           @click="openSourcePanel('backup')"
         >
@@ -8943,19 +9165,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
-        <span>GitHub 地址会自动尝试「网络与加速 → GitHub 加速」里的代理；其它站点直连。</span>
-        <!--
-          2026-12-07 统一入口：不再单列「多仓探测」链接。
-          单仓/多仓都由「读取」自动识别；多仓会先列仓、再自动探测各仓可用站数。
-        -->
-        <span>多仓索引也直接点「读取」：自动列出仓并探测各仓能用几站，再挑一个仓切换。</span>
-        <button
-          type="button"
-          class="text-accent transition hover:underline"
-          @click="openHelp('source-pack')"
-        >
-          看《源包》说明
-        </button>
+        <span>GitHub 地址自动走加速；多仓索引直接「读取」，会列仓并探测。</span>
       </div>
 
       <!--
@@ -8966,11 +9176,11 @@ onBeforeUnmount(() => {
       -->
       <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">源更新</span>
-        <span>只对比或清缓存，不重新导入；确认要更新再用上面的「读取」</span>
+        <span>只对比差异或清缓存，不改配置</span>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <button
-          class="rounded-md border border-line bg-field px-2.5 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="sourceBusy || refreshBusy"
           title="用导入来源地址重新拉一次配置，只对比 ext/jar/站点，不覆盖本地"
           @click="runSourceCheck"
@@ -8978,7 +9188,7 @@ onBeforeUnmount(() => {
           {{ sourceBusy ? '检查中…' : '检查更新' }}
         </button>
         <button
-          class="rounded-md border border-line bg-field px-2.5 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="refreshBusy || sourceBusy"
           title="清空 Spider 实例缓存；下次请求会重新 init 并重拉 ext 指向的域名池（不重新导入）"
           @click="runRefreshSource"
@@ -9018,9 +9228,6 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
-
-      <!-- 网盘登录已挪到「播放」区（2026-12-15）：扫码只为取播放直链，
-           与配源不是一件事，放在源列表下面会被当成配源步骤。 -->
 
       <p v-if="depotMsg && !depotDetached" class="mt-1.5 text-[11px] text-ink-3">{{ depotMsg }}</p>
 
@@ -9310,7 +9517,7 @@ onBeforeUnmount(() => {
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2 border-t border-line pt-2">
           <button
-            class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:bg-accent-dim disabled:opacity-40"
+            class="set-btn set-btn--primary"
             :disabled="cfgBusy || cfgPlanStale"
             @click="doImportConfig"
           >
@@ -9554,7 +9761,7 @@ onBeforeUnmount(() => {
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <TileSelect v-model="exportPack" label="导出范围" :options="exportOptions" />
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="exportBusy"
           @click="doExport"
         >
@@ -9569,7 +9776,7 @@ onBeforeUnmount(() => {
       <!-- ── 站点明细与源健康 ── -->
       <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">站点明细与源健康</span>
-        <span>搜不到 / 一直空时先看这里：停掉坏源，或用右侧「出站体检」查端口</span>
+        <span>搜不到先停坏源；端口问题看出站体检</span>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <!--
@@ -9579,7 +9786,7 @@ onBeforeUnmount(() => {
         -->
         <button
           data-tv-key="settings-sites"
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="set-btn"
           @click="toggleSites"
         >
           {{ showSites ? '收起站点' : '站点明细' }}
@@ -9589,20 +9796,19 @@ onBeforeUnmount(() => {
           不会去维护区找，所以这里给一个直接跳转（面板不重复实现）。
         -->
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="set-btn"
           title="检测源站 / 直播端口从部署机是否可达（飞牛防火墙常见拦出站）"
           @click="gotoSelector('[data-egress]')"
         >
           出站体检
         </button>
         <span class="text-[11px] text-ink-3">
-          逐个看/停用源、批量处理失效源。<span class="text-ink-2">只能停用，不能删除</span>；
-          要彻底去掉某个站，请在源配置里删掉后重新导入（选「切换」）
+          停用失效源；删除需回源配置重新导入
         </span>
       </div>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="set-btn set-btn--danger text-hot border-hot/40"
           @click="resetSourceHealth"
         >
           重置源健康
@@ -9619,17 +9825,16 @@ onBeforeUnmount(() => {
         {{ sourceHealthMsg }}
       </p>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        清掉跳过/降档标记，下次搜索全部源重新参与（更慢但更全）。
-        「清空搜索缓存」在下面的「结果缓存」分组。
+        清掉跳过/降档标记，下次全量重搜。
       </p>
 
-      <!-- 运行时：drpy / pyrt 地址；广告过滤是可选的后端策略 -->
-      <div class="set-sub mt-3">
-        <span class="font-medium text-ink-2">运行时与过滤</span>
+      <!-- 源运行环境：决定 .js/.py 源由哪台机器执行；广告过滤是可选后端策略 -->
+      <div class="set-sub mt-3 border-t border-line pt-3">
+        <span class="font-medium text-ink-2">源运行环境</span>
         <span>{{
           tvMode
-            ? 'drpy / pyrt 地址；运行时状态与开关在「运行时」分区'
-            : 'drpy / pyrt 地址（.js、.py 源都走它）；广告过滤是可选的后端策略'
+            ? '决定 .js / .py 源由哪台机器执行；运行时状态与开关在「运行时」分区'
+            : '决定 .js / .py 源由哪台机器执行；广告过滤是可选策略，默认关闭'
         }}</span>
       </div>
       <div data-jsruntime class="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -9637,11 +9842,11 @@ onBeforeUnmount(() => {
         <input
           v-model="jsRuntime"
           placeholder="http://127.0.0.1:9330（留空 = 未装 drpy 插件）"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           title="drpy / pyrt 的地址；PC 插件启动时会自动写入，手动部署时填它的地址"
         />
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="advBusy"
           @click="saveAdvanced"
         >
@@ -9673,6 +9878,41 @@ onBeforeUnmount(() => {
       <!-- 运行时状态已收口到独立「运行时」分区（运行时是执行环境，不是源）。
            这里只留「JS 运行时」地址本身，它决定 .js/.py 请求发到哪台机器。 -->
 
+      <!-- ── 网盘登录 ──
+        2026-12-16：从「播放」挪回「搜索与源」并放在内容配置末尾。
+        网盘是取流地址的来源，登录属于账号/源侧，不是播放行为；
+        独立成块放在源管理之后，避免被当成配源步骤。
+
+        PC/Web 专属入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有 UI 层，
+        播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、前端显示并轮询，
+        登录结果写回 jar 的 cookie 读取链。TV 壳不显示：它有 jar 的原生扫码弹窗。 -->
+      <template v-if="panLoginSupported">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">网盘登录</span>
+          <span>夸克、UC、百度、阿里、123 等网盘源要先登录，取播放地址才不会报「未登录」</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            tabindex="0"
+            class="set-btn"
+            title="按网盘分别登录：夸克扫码，其余粘贴 Cookie/Token 或账号密码"
+            @click="panLoginOpen = true"
+          >
+            登录网盘
+          </button>
+          <span v-if="panSummary" class="text-[11px]" :class="panLoggedCount ? 'text-ok' : 'text-ink-3'">
+            {{ panSummary }}
+          </span>
+          <span class="text-[11px] text-ink-3">播放页遇到未登录也会自动弹出对应的登录框</span>
+        </div>
+
+      <div class="mt-3 border-t border-line pt-3">
+        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px]">
+          <span class="font-medium text-ink-2">搜索相关</span>
+          <span class="text-ink-3">搜索怎么跑 · 噪音过滤 · 结果缓存</span>
+        </div>
+      </div>
       <!-- ── 搜索行为 ──
            从原「浏览与搜索」区搬来。这些是"搜索怎么跑"的参数，
            与"有哪些源"是同一个问题的两面，所以同区。 -->
@@ -9699,6 +9939,7 @@ onBeforeUnmount(() => {
         结果按源站返回顺序边到边显示。
       </p>
 
+      <SettingsAdvanced title="高级搜索设置" hint="噪音过滤 · 结果缓存">
       <!-- ── 噪音过滤 ──
            用户自行维护的词表，命中片名或备注就从聚合结果里剔除。
 
@@ -9790,7 +10031,7 @@ onBeforeUnmount(() => {
       </p>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="set-btn set-btn--danger text-hot border-hot/40"
           @click="clearSearchCacheNow"
         >
           清空搜索缓存
@@ -9804,8 +10045,10 @@ onBeforeUnmount(() => {
       >
         {{ searchCacheMsg }}
       </p>
+      </SettingsAdvanced>
 
-    
+      </template>
+
       </template>
       </section>
 
@@ -9815,6 +10058,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">直播源</h2>
         <span class="set-hint">IPTV 播放列表 · 与站点配置互不影响</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/vod-live')"
+        >
+          看《直播》说明
+        </button>
       </div>
       <p class="text-[11px] leading-relaxed text-ink-3">
         直播只靠这里的播放列表。添加时会先拉一遍，解析不出频道就不保存。
@@ -9838,67 +10088,71 @@ onBeforeUnmount(() => {
           <!-- 编辑态：改名 / 换地址（换地址时会先真拉一遍再保存） -->
           <div
             v-if="liveEditing === l.url"
-            class="flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
+            class="live-edit flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
           >
             <input
               v-model="liveEditName"
               placeholder="名称（可留空）"
-              class="min-w-[8rem] flex-1 rounded border border-line bg-card px-2 py-1 text-xs text-ink outline-none focus:border-accent"
+              class="live-edit-name min-w-[8rem] flex-1 rounded border max-sm:w-full border-line bg-card px-2 py-1 text-xs text-ink outline-none focus:border-accent"
             />
             <input
               v-model="liveEditUrl"
               placeholder="https://example.com/live.m3u"
-              class="min-w-[16rem] flex-[2] rounded border border-line bg-card px-2 py-1 font-mono text-xs text-ink outline-none focus:border-accent"
+              class="live-edit-url min-w-[16rem] flex-[2] rounded border max-sm:w-full border-line bg-card px-2 py-1 font-mono text-xs text-ink outline-none focus:border-accent"
             />
-            <button
-              class="set-btn set-btn--primary shrink-0"
-              :disabled="!!liveBusy"
-              @click="saveEditLive(l.url)"
-            >
-              {{ liveBusy === l.url ? '保存中…' : '保存' }}
-            </button>
-            <button
-              class="set-btn set-btn--ghost shrink-0"
-              @click="cancelEditLive"
-            >
-              取消
-            </button>
+            <div class="live-edit-actions flex shrink-0 items-center gap-2">
+              <button
+                class="set-btn set-btn--primary"
+                :disabled="!!liveBusy"
+                @click="saveEditLive(l.url)"
+              >
+                {{ liveBusy === l.url ? '保存中…' : '保存' }}
+              </button>
+              <button
+                class="set-btn set-btn--ghost"
+                @click="cancelEditLive"
+              >
+                取消
+              </button>
+            </div>
           </div>
           <!-- 展示态 -->
           <div
             v-else
-            class="flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
+            class="live-row flex flex-wrap items-center gap-2 rounded-md bg-field px-2.5 py-1.5"
           >
-            <span class="min-w-0 flex-1 truncate text-xs text-ink">{{ l.name }}</span>
+            <span class="live-name min-w-0 flex-1 truncate text-xs text-ink max-sm:whitespace-normal max-sm:overflow-visible">{{ l.name }}</span>
             <span
               v-if="liveBuiltin.includes(l.url)"
-              class="set-tag shrink-0"
+              class="live-badge set-tag shrink-0"
             >
               内置
             </span>
-            <span class="max-w-[36%] truncate font-mono text-[11px] text-ink-3">{{ l.url }}</span>
+            <span class="live-url max-w-[36%] truncate font-mono text-[11px] text-ink-3 max-sm:max-w-none max-sm:whitespace-normal max-sm:break-all max-sm:overflow-visible">{{ l.url }}</span>
             <!-- 测试：真拉一遍，报台数 + 更新于几天前（不在打开页面时自动拉，208KB 要 6 秒） -->
-            <button
-              class="set-btn set-btn--ghost shrink-0"
-              :disabled="!!liveBusy || !!liveTestBusy"
-              @click="testLive(l.url)"
-            >
-              {{ liveTestBusy === l.url ? '测试中…' : '测试' }}
-            </button>
-            <button
-              class="set-btn set-btn--ghost shrink-0"
-              :disabled="!!liveBusy"
-              @click="startEditLive(l)"
-            >
-              编辑
-            </button>
-            <button
-              class="set-btn set-btn--ghost set-btn--danger shrink-0"
-              :disabled="!!liveBusy"
-              @click="doRemoveLive(l.url)"
-            >
-              {{ liveBusy === l.url ? '删除中…' : '删除' }}
-            </button>
+            <div class="live-actions flex shrink-0 items-center gap-2">
+              <button
+                class="set-btn set-btn--ghost"
+                :disabled="!!liveBusy || !!liveTestBusy"
+                @click="testLive(l.url)"
+              >
+                {{ liveTestBusy === l.url ? '测试中…' : '测试' }}
+              </button>
+              <button
+                class="set-btn set-btn--ghost"
+                :disabled="!!liveBusy"
+                @click="startEditLive(l)"
+              >
+                编辑
+              </button>
+              <button
+                class="set-btn set-btn--ghost set-btn--danger"
+                :disabled="!!liveBusy"
+                @click="doRemoveLive(l.url)"
+              >
+                {{ liveBusy === l.url ? '删除中…' : '删除' }}
+              </button>
+            </div>
           </div>
           <!-- 测试结果：可用时带「更新于 X 天前」，超 7 天提示已停更 -->
           <p
@@ -9924,21 +10178,21 @@ onBeforeUnmount(() => {
           {{ liveBusy === '__reset__' ? '恢复中…' : '恢复内置源' }}
         </button>
       </div>
-      <div class="mt-2 flex flex-wrap items-center gap-2.5">
+      <div class="live-add mt-2 flex flex-wrap items-center gap-2.5">
         <input
           v-model="liveName"
           placeholder="名字（可留空）"
-          class="w-36 shrink-0 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+          class="live-add-name w-36 shrink-0 rounded-md max-sm:w-full border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
         />
         <input
           v-model="liveUrlInput"
           placeholder="https://example.com/live.m3u"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="live-add-url min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md max-sm:w-full border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           title="支持 m3u 与「频道名,地址」形状的 txt；分组用 #genre# 或 group-title"
           @keyup.enter="doAddLive"
         />
         <button
-          class="set-btn set-btn--primary"
+          class="live-add-btn set-btn set-btn--primary max-sm:ml-auto"
           :disabled="liveBusy === 'add'"
           @click="doAddLive"
         >
@@ -10012,37 +10266,14 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">播放</h2>
         <span class="set-hint">画面适配 · 连播 · 片头片尾</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/playback')"
+        >
+          看《播放》说明
+        </button>
       </div>
-
-      <!-- ── 网盘登录 ──
-        2026-12-15 用户口径：这块原来挂在「搜索与源」里，语义不对 —— 扫码登录
-        只服务"取播放直链"，跟配置源是两件事，放在源列表下面会让人以为它是配源步骤。
-        现在挪进「播放」，紧挨画面/连播这些播放相关开关。
-
-        PC/Web 专属入口：肥猫 jar 的扫码弹窗是 Android AlertDialog，JVM 没有 UI 层，
-        播放网盘资源时只会报「未登录夸克」。这里由后端生成二维码、前端显示并轮询，
-        登录结果写回 jar 的 cookie 读取链。TV 壳不显示：它有 jar 的原生扫码弹窗。 -->
-      <template v-if="panLoginSupported">
-        <div class="set-sub mt-3 border-t border-line pt-3">
-          <span class="font-medium text-ink-2">网盘登录</span>
-          <span>夸克、UC、百度、阿里、123 等网盘源要先登录，取播放地址才不会报「未登录」</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            tabindex="0"
-            class="rounded-md border border-line bg-field px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover hover:text-ink"
-            title="按网盘分别登录：夸克扫码，其余粘贴 Cookie/Token 或账号密码"
-            @click="panLoginOpen = true"
-          >
-            登录网盘
-          </button>
-          <span v-if="panSummary" class="text-[11px]" :class="panLoggedCount ? 'text-ok' : 'text-ink-3'">
-            {{ panSummary }}
-          </span>
-          <span class="text-[11px] text-ink-3">播放页遇到未登录也会自动弹出对应的登录框</span>
-        </div>
-      </template>
 
       <div class="set-grid">
         <TileSelect
@@ -10076,6 +10307,36 @@ onBeforeUnmount(() => {
           :options="skipOptions"
           @update:model-value="(v) => update('skipOutro', Number(v))"
         />
+        <!--
+          TV 上控制栏会自动隐藏，想知道播到哪只能按键唤出。
+          右上角信息 = 播放中显示进度、暂停时显示本机时间；底部迷你条给
+          想一直看到位置的人（默认都关，不挡画面）。
+        -->
+        <TileSelect
+          :model-value="prefs.showTimeBadge ? 'on' : 'off'"
+          label="右上角信息"
+          :options="onOff"
+          @update:model-value="(v) => update('showTimeBadge', v === 'on')"
+        />
+        <TileSelect
+          :model-value="prefs.showMiniProgress ? 'on' : 'off'"
+          label="底部迷你进度条"
+          :options="onOff"
+          @update:model-value="(v) => update('showMiniProgress', v === 'on')"
+        />
+      </div>
+      <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
+        「右上角信息」播放中显示进度、暂停时显示本机时间；「底部迷你进度条」
+        是常驻显示，控制栏隐藏时也能看到位置。迷你条只在控制栏隐藏时出现，
+        避免与底栏自带的进度条重复。
+      </p>
+      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+        「跳过片头/片尾」是没手动标记时的默认秒数；播放器里点「片头/片尾」按钮可按剧精确标记。
+        倒计时选「立即跳」则不留反应时间。
+      </p>
+
+      <SettingsAdvanced title="高级播放设置" hint="中插广告 · 音轨 · 缓冲 · 清晰度">
+      <div class="set-grid">
         <TileSelect
           :model-value="prefs.skipCountdown"
           label="跳过前倒计时"
@@ -10111,23 +10372,6 @@ onBeforeUnmount(() => {
           @update:model-value="(v) => update('silentAction', v as 'ask' | 'native' | 'transcode')"
         />
         <!--
-          TV 上控制栏会自动隐藏，想知道播到哪只能按键唤出。
-          右上角信息 = 播放中显示进度、暂停时显示本机时间；底部迷你条给
-          想一直看到位置的人（默认都关，不挡画面）。
-        -->
-        <TileSelect
-          :model-value="prefs.showTimeBadge ? 'on' : 'off'"
-          label="右上角信息"
-          :options="onOff"
-          @update:model-value="(v) => update('showTimeBadge', v === 'on')"
-        />
-        <TileSelect
-          :model-value="prefs.showMiniProgress ? 'on' : 'off'"
-          label="底部迷你进度条"
-          :options="onOff"
-          @update:model-value="(v) => update('showMiniProgress', v === 'on')"
-        />
-        <!--
           缓冲策略（2026-12-05）：慢源不换线的关键开关。
           auto 会按设备内存给上限，并在检测到"下载跟不上播放"时自动加缓冲、
           降码率、放宽判死；low 是旧档，给低配盒子兜底。
@@ -10149,19 +10393,11 @@ onBeforeUnmount(() => {
           @update:model-value="(v) => update('autoDownshift', v === 'on')"
         />
       </div>
-      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        「跳过片头/片尾」是没手动标记时的默认秒数；播放器里点「片头/片尾」按钮可按剧精确标记。
-        倒计时选「立即跳」则不留反应时间。
-      </p>
       <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
         「跳过中插广告」只对源站给了 <code class="rounded bg-field px-1">skips</code>
         中插区间的片生效，默认关闭——中插在正片中间，区间标错会吞掉剧情。
       </p>
-      <p class="mt-1 text-[11px] leading-relaxed text-ink-3">
-        「右上角信息」播放中显示进度、暂停时显示本机时间；「底部迷你进度条」
-        是常驻显示，控制栏隐藏时也能看到位置。迷你条只在控制栏隐藏时出现，
-        避免与底栏自带的进度条重复。
-      </p>
+      </SettingsAdvanced>
 
     
       </template>
@@ -10173,6 +10409,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">弹幕</h2>
         <span class="set-hint">显示效果本地生效 · 源地址由后端使用</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/playback#弹幕从哪来')"
+        >
+          看《弹幕》说明
+        </button>
       </div>
 
       <div class="set-sub">
@@ -10199,47 +10442,50 @@ onBeforeUnmount(() => {
           :options="densityOptions"
           @update:model-value="pickDensity"
         />
-        <TileSelect
-          :model-value="prefs.danmakuDuration"
-          label="弹幕速度"
-          :options="durationOptions"
-          @update:model-value="(v) => tuneDanmaku({ duration: Number(v) })"
-        />
-        <TileSelect
-          :model-value="prefs.danmakuArea"
-          label="弹幕区域"
-          :options="areaOptions"
-          @update:model-value="(v) => tuneDanmaku({ area: Number(v) })"
-        />
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
         密度是一组预设（滚动时长 + 显示区域），改下面两项任一项会自动变成「自定义」。
       </p>
-
-      <!-- 屏蔽词：弹幕里最常见的是引战和刷屏，给用户一个自救手段 -->
       <div class="mt-3 border-t border-line pt-3">
         <div class="set-sub">
-          <span class="font-medium text-ink-2">屏蔽词</span>
-          <span>逗号或换行分隔，命中即不显示</span>
+          <span class="font-medium text-ink-2">动态与过滤</span>
+          <span>速度、显示区域、屏蔽词</span>
         </div>
-        <textarea
-          v-model="dmBlockInput"
-          rows="2"
-          placeholder="例如：引战词, 剧透, 广告"
-          class="w-full resize-y rounded-md border border-line bg-field px-3 py-2 text-sm text-ink outline-none focus:border-accent/60"
-          @blur="saveDmBlock"
-        />
-        <div class="mt-1.5 flex items-center gap-2">
-          <button
-            class="rounded-md bg-card px-3 py-1 text-xs transition hover:bg-card-hover"
-            @click="saveDmBlock"
-          >
-            保存
-          </button>
-          <span class="text-[11px] text-ink-3">
-            另外自动过滤纯符号和 1.5 秒内重复刷屏的弹幕
-          </span>
-          <span v-if="dmBlockMsg" class="text-[11px] text-ok">{{ dmBlockMsg }}</span>
+        <div class="set-grid">
+          <TileSelect
+            :model-value="prefs.danmakuDuration"
+            label="弹幕速度"
+            :options="durationOptions"
+            @update:model-value="(v) => tuneDanmaku({ duration: Number(v) })"
+          />
+          <TileSelect
+            :model-value="prefs.danmakuArea"
+            label="弹幕区域"
+            :options="areaOptions"
+            @update:model-value="(v) => tuneDanmaku({ area: Number(v) })"
+          />
+        </div>
+
+        <!-- 屏蔽词：弹幕里最常见的是引战和刷屏，给用户一个自救手段 -->
+        <div class="mt-3 border-t border-line pt-3">
+          <div class="set-sub">
+            <span class="font-medium text-ink-2">屏蔽词</span>
+            <span>逗号或换行分隔，命中即不显示</span>
+          </div>
+          <textarea
+            v-model="dmBlockInput"
+            rows="2"
+            placeholder="例如：引战词, 剧透, 广告"
+            class="w-full resize-y rounded-md border border-line bg-card-sunken px-3 py-2 text-sm text-ink outline-none focus:border-accent/60"
+            @blur="saveDmBlock"
+          />
+          <div class="mt-1.5 flex flex-wrap items-center gap-2 max-sm:items-start">
+            <button class="set-btn" @click="saveDmBlock">保存</button>
+            <span class="text-[11px] text-ink-3 max-sm:basis-full">
+              另外自动过滤纯符号和 1.5 秒内重复刷屏的弹幕
+            </span>
+            <span v-if="dmBlockMsg" class="text-[11px] text-ok">{{ dmBlockMsg }}</span>
+          </div>
         </div>
       </div>
 
@@ -10249,29 +10495,16 @@ onBeforeUnmount(() => {
           <span class="font-medium text-ink-2">来源</span>
           <span>留空 = 内置直连（爱奇艺 + 腾讯）→ 兜底公共站</span>
         </div>
-        <!-- 单行：输入框吃掉剩余宽度，右侧固定「腾讯」勾选 + 保存。
-             地址是单行值，用 textarea 两行纯属浪费竖向空间，
-             也让保存按钮与勾选飘到下一行、和别处按钮不在一条基线上。 -->
+        <!-- 地址是单行值，用 textarea 两行纯属浪费竖向空间；
+             保存统一放在来源块末尾，避免看起来只保存 API 地址。 -->
         <div class="flex flex-wrap items-center gap-2.5">
           <span class="w-16 shrink-0 text-xs text-ink-3">弹幕 API</span>
           <input
             v-model="danmakuApi"
             type="text"
             placeholder="留空则用内置源；装「弹幕聚合」插件后会自动填入"
-            class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent"
+            class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent"
           />
-          <label class="flex shrink-0 cursor-pointer items-center gap-1.5 text-xs text-ink-2">
-            <input v-model="danmakuTencent" type="checkbox" class="accent-accent" />
-            腾讯自动抓取
-          </label>
-          <button
-            class="shrink-0 rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent/60 disabled:opacity-40"
-            :disabled="danmakuSaving"
-            @click="saveDanmakuApi"
-          >
-            {{ danmakuSaving ? '保存中…' : '保存' }}
-          </button>
-          <span v-if="danmakuMsg" class="shrink-0 text-[11px] text-ok">{{ danmakuMsg }}</span>
         </div>
 
         <!--
@@ -10281,7 +10514,7 @@ onBeforeUnmount(() => {
           但只覆盖两个平台。谁先谁后不该写死。
         -->
         <div class="mt-2 flex flex-wrap items-center gap-2">
-          <span class="w-16 shrink-0 text-xs text-ink-3">自动抓取</span>
+          <span class="w-16 shrink-0 text-xs text-ink-3">优先级</span>
           <div class="flex shrink-0 gap-1.5">
             <button
               class="rounded-md px-2.5 py-1 text-xs transition"
@@ -10290,6 +10523,7 @@ onBeforeUnmount(() => {
                   ? 'bg-accent font-medium text-on-accent'
                   : 'bg-white/8 text-ink-2 hover:bg-white/14'
               "
+              :aria-pressed="orderFirst === 'builtin'"
               @click="orderFirst = 'builtin'"
             >
               内置直连优先
@@ -10301,6 +10535,7 @@ onBeforeUnmount(() => {
                   ? 'bg-accent font-medium text-on-accent'
                   : 'bg-white/8 text-ink-2 hover:bg-white/14'
               "
+              :aria-pressed="orderFirst === 'aggregator'"
               @click="orderFirst = 'aggregator'"
             >
               弹幕 API 优先
@@ -10310,7 +10545,7 @@ onBeforeUnmount(() => {
 
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
           「弹幕 API 优先」适合装了 danmu_api：覆盖 20+ 平台，分集更准；连不上会自动回落到内置源。
-          关闭「腾讯自动抓取」后，腾讯只在手动搜索里出现。
+          腾讯自动抓取固定开启；不需要时把优先级设为「弹幕 API 优先」即可。
         </p>
         <p
           v-if="danmakuApi.trim() && orderFirst === 'builtin'"
@@ -10342,7 +10577,7 @@ onBeforeUnmount(() => {
               max="3600"
               step="10"
               :disabled="!prefetchOn"
-              class="w-16 rounded-md border border-line bg-field px-2 py-1 text-center font-mono text-xs text-ink outline-none transition focus:border-accent disabled:opacity-40"
+              class="w-16 rounded-md border border-line bg-card-sunken px-2 py-1 text-center font-mono text-xs text-ink outline-none transition focus:border-accent disabled:opacity-40"
             />
             秒
           </label>
@@ -10350,6 +10585,23 @@ onBeforeUnmount(() => {
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
           片尾前提前抓下一集，切集不用等。内置源 60 秒够用；danmu_api 首次较慢，建议 180 秒。
         </p>
+
+        <!--
+          来源区有 4 类值（API、腾讯抓取、优先级、预取），但原来只有一个
+          「保存」挂在 API 输入框右边。用户点完优先级/预取会以为已经生效，
+          实际要再点那个看起来只管 API 的按钮。统一放在块尾并写清保存范围。
+        -->
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            class="set-btn set-btn--primary"
+            :disabled="danmakuSaving"
+            @click="saveDanmakuApi"
+          >
+            {{ danmakuSaving ? '保存中…' : '保存来源设置' }}
+          </button>
+          <span class="text-[11px] text-ink-3">保存 API、腾讯抓取、优先级与下集预取</span>
+          <span v-if="danmakuMsg" class="text-[11px] text-ok">{{ danmakuMsg }}</span>
+        </div>
       </div>
       <!-- 本地弹幕：后端那份在 Web 部署时够不着，浏览器这份才是真离线 -->
       <div class="mt-3 rounded-md bg-field px-3 py-2.5">
@@ -10382,7 +10634,14 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('appearance')">
       <div class="set-head">
         <h2 class="set-title">外观</h2>
-        <span class="set-hint">主题配色 · 列表密度 · 背景图</span>
+        <span class="set-hint">主题 · 列数 · 背景图</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/quick-start#设置速查')"
+        >
+          看《外观》说明
+        </button>
       </div>
 
       <div class="set-grid">
@@ -10399,6 +10658,33 @@ onBeforeUnmount(() => {
           @update:model-value="(v) => update('themeMode', v as Prefs['themeMode'])"
         />
         <TileSelect
+          :model-value="prefs.homeCols"
+          label="列数上限"
+          :options="colsOptions"
+          @update:model-value="(v) => update('homeCols', Number(v))"
+        />
+      </div>
+            <!-- 首页首屏形态：有续播才有卡，关掉则直接进片墙 -->
+      <div class="set-sub mt-3">
+        <span class="font-medium text-ink-2">首页续播卡</span>
+        <span>顶部显示「继续观看」+ 剧情简介；没有观看记录时本来就不显示</span>
+        <label class="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
+          <span>显示</span>
+          <ToggleSwitch
+            :model-value="prefs.homeHero"
+            label="首页续播卡"
+            @update:model-value="(v) => update('homeHero', v)"
+          />
+        </label>
+      </div>
+
+      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+        「列数上限」是上限不是结果：实际列数由屏幕宽度决定，窄屏会自动减少。
+        上限 {{ prefs.homeCols }} 列 · 本机当前 {{ localCols }} 列。
+      </p>
+<SettingsAdvanced title="高级外观设置" hint="背景 · 壁纸">
+      <div class="set-grid">
+        <TileSelect
           :model-value="prefs.wallpaperBlur"
           label="背景模糊"
           :options="blurOptions"
@@ -10411,30 +10697,6 @@ onBeforeUnmount(() => {
           @update:model-value="(v) => update('wallpaperOpacity', Number(v))"
         />
         <!-- 列数上限从原「浏览与搜索」区搬来：它是"首页长什么样"，属于外观 -->
-        <TileSelect
-          :model-value="prefs.homeCols"
-          label="列数上限"
-          :options="colsOptions"
-          @update:model-value="(v) => update('homeCols', Number(v))"
-        />
-      </div>
-      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        「列数上限」是上限不是结果：实际列数由屏幕宽度决定，窄屏会自动减少。
-        上限 {{ prefs.homeCols }} 列 · 本机当前 {{ localCols }} 列。
-      </p>
-
-      <!-- 首页首屏形态：有续播才有卡，关掉则直接进片墙 -->
-      <div class="set-sub mt-3">
-        <span class="font-medium text-ink-2">首页续播卡</span>
-        <span>顶部显示「继续观看」+ 剧情简介；没有观看记录时本来就不显示</span>
-        <label class="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
-          <span>显示</span>
-          <ToggleSwitch
-            :model-value="prefs.homeHero"
-            label="首页续播卡"
-            @update:model-value="(v) => update('homeHero', v)"
-          />
-        </label>
       </div>
 
       <div class="set-sub mt-3">
@@ -10452,6 +10714,7 @@ onBeforeUnmount(() => {
         @update:model-value="(v) => update('wallpaper', v)"
       />
     
+      </SettingsAdvanced>
       </template>
       </section>
 
@@ -10460,7 +10723,14 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('desktop')">
       <div class="set-head">
         <h2 class="set-title">桌面端行为</h2>
-        <span class="set-hint">Windows 桌面版 · 托盘与退出</span>
+        <span class="set-hint">桌面版 · 托盘与退出</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc(installDocUrl)"
+        >
+          看《桌面端》说明
+        </button>
       </div>
       <div class="set-grid set-grid-narrow">
         <TileSelect
@@ -10472,7 +10742,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+          class="set-btn"
           @click="resetTrayHint"
         >
           再次显示关闭提示
@@ -10500,10 +10770,17 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">存储</h2>
         <span class="set-hint">离线缓存 · 观看记录</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/library#清理')"
+        >
+          看《存储》说明
+        </button>
         <div class="set-actions flex items-center gap-2 text-[11px] text-ink-3">
           <span>共 {{ fmtBytes(cacheBytes) }}</span>
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+            class="set-btn"
             @click="loadCache"
           >
             刷新
@@ -10512,11 +10789,8 @@ onBeforeUnmount(() => {
       </div>
       <div class="set-sub">
         <span class="font-medium text-ink-2">离线缓存</span>
-        <span>断网也能看完一集；分片落在后端数据目录</span>
+        <span>断网也能看：分片与清单都在后端数据目录</span>
       </div>
-      <p class="text-[11px] leading-relaxed text-ink-3">
-        断网也能看完一集：分片与清单都在后端数据目录，地址改成同目录相对路径。
-      </p>
 
 
       <!-- 配额与淘汰：后端早支持（policy.json 的 cacheQuotaGb / cacheEvictMode），
@@ -10558,12 +10832,53 @@ onBeforeUnmount(() => {
           <span v-if="cacheCfgMsg" class="text-[11px] text-ok">{{ cacheCfgMsg }}</span>
         </div>
         <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-          配额填 <code class="rounded bg-card px-1">0</code> 表示不限制；超限时删最久没播放的，
-          正在看的不会被删。
+          配额 <code class="rounded bg-card px-1">0</code> = 不限制；超限按最久未播放淘汰。
           <template v-if="cacheDir"><br />实际目录：<code class="text-ink-2 break-all">{{ cacheDir }}</code></template>
         </p>
       </div>
 
+
+      <!-- ── 本机缓存 ──
+           海报/脚本等 HTTP 缓存与 sessionStorage，可再生；不动观看历史与设置。 -->
+      <div class="set-sub mt-3 border-t border-line pt-3">
+        <span class="font-medium text-ink-2">本机缓存</span>
+        <span>海报/脚本等可再生数据；观看历史与设置都保留</span>
+      </div>
+      <div class="mt-2 flex flex-wrap items-center gap-2">
+        <button
+          class="set-btn set-btn--danger text-hot border-hot/40"
+          @click="clearLocalCache"
+        >
+          清空本地缓存
+        </button>
+        <span class="text-[11px] text-ink-3 max-sm:basis-full">只清海报/脚本缓存，历史和设置都保留</span>
+      </div>
+      <p
+        v-if="localCacheMsg"
+        class="mt-1.5 text-[11px] text-ink-2"
+      >
+        {{ localCacheMsg }}
+      </p>
+
+      <!-- ── 观看记录 ──
+           从原「浏览与搜索」搬来：这是"留多久"，属于存储不属搜索 -->
+      <div class="set-sub mt-3">
+        <span class="font-medium text-ink-2">观看记录</span>
+        <span>保留多久、超了怎么裁</span>
+      </div>
+      <div class="set-grid max-sm:grid-cols-1">
+        <TileSelect
+          :model-value="prefs.historyLimit"
+          label="历史记录条数"
+          :options="historyOptions"
+          @update:model-value="(v) => update('historyLimit', Number(v))"
+        />
+      </div>
+      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+        超出后最旧的记录会被丢弃；「片头片尾标记」单独存放，不受这个上限影响。
+      </p>
+
+      <SettingsAdvanced title="高级存储设置" hint="缓存位置 · 缓存统计 · 弹幕配额">
       <!-- 缓存位置：policy.json 的 cacheDir。
            后端只在启动时解析一次（允许中途换盘会让一集的分片散落两个目录），
            所以这里的保存按钮只写配置，「改后需重启后端生效」必须写在界面上 -->
@@ -10584,7 +10899,7 @@ onBeforeUnmount(() => {
             @keyup.enter="saveCacheDir"
           />
           <button
-            class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
+            class="set-btn"
             @click="saveCacheDir"
           >
             保存
@@ -10629,7 +10944,7 @@ onBeforeUnmount(() => {
               清过期
             </button>
             <button
-              class="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-ink-3 transition hover:bg-card-hover hover:text-hot"
+              class="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-hot/80 transition hover:bg-hot/15 hover:text-hot"
               @click="clearDanmakuCache(true)"
             >
               全清
@@ -10691,50 +11006,10 @@ onBeforeUnmount(() => {
         <span v-if="dmQuotaMsg" class="text-[11px] text-ok">{{ dmQuotaMsg }}</span>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        弹幕配额填 <code class="rounded bg-card px-1">0</code> 表示不限制。
-        超出后按「最久没看过」淘汰——每次命中缓存都会刷新访问时间，
-        <b>正在播放的那一集永远不会被删</b>。
+        弹幕配额 <code class="rounded bg-card px-1">0</code> = 不限制；超限按最久未播放淘汰。
       </p>
 
-      <!-- ── 本机缓存 ──
-           海报/脚本等 HTTP 缓存与 sessionStorage，可再生；不动观看历史与设置。 -->
-      <div class="set-sub mt-3 border-t border-line pt-3">
-        <span class="font-medium text-ink-2">本机缓存</span>
-        <span>海报/脚本等可再生数据；观看历史与设置都保留</span>
-      </div>
-      <div class="mt-2 flex flex-wrap items-center gap-2">
-        <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover"
-          @click="clearLocalCache"
-        >
-          清空本地缓存
-        </button>
-        <span class="text-[11px] text-ink-3">只清海报/脚本缓存，历史和设置都保留</span>
-      </div>
-      <p
-        v-if="localCacheMsg"
-        class="mt-1.5 text-[11px] text-ink-2"
-      >
-        {{ localCacheMsg }}
-      </p>
-
-      <!-- ── 观看记录 ──
-           从原「浏览与搜索」搬来：这是"留多久"，属于存储不属搜索 -->
-      <div class="set-sub mt-3">
-        <span class="font-medium text-ink-2">观看记录</span>
-        <span>保留多久、超了怎么裁</span>
-      </div>
-      <div class="set-grid">
-        <TileSelect
-          :model-value="prefs.historyLimit"
-          label="历史记录条数"
-          :options="historyOptions"
-          @update:model-value="(v) => update('historyLimit', Number(v))"
-        />
-      </div>
-      <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        超出后最旧的记录会被丢弃；「片头片尾标记」单独存放，不受这个上限影响。
-      </p>
+      </SettingsAdvanced>
 
     
       </template>
@@ -10746,6 +11021,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">WebDAV</h2>
         <span class="set-hint">多端同步观看记录与设置快照</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/backup')"
+        >
+          看《同步》说明
+        </button>
         <label class="set-actions flex items-center gap-2 text-[11px] text-ink-3">
           <span>启用</span>
           <ToggleSwitch
@@ -10756,11 +11038,15 @@ onBeforeUnmount(() => {
         </label>
       </div>
 
+      <p v-if="!dav.enabled" class="mt-3 rounded-md border border-line bg-field/40 px-3 py-2 text-[11px] leading-relaxed text-ink-3">
+        启用后填写 WebDAV 地址、测试连接；观看历史和设置快照才会同步。
+      </p>
+      <template v-if="dav.enabled">
       <div class="mt-2 flex flex-wrap items-center gap-2.5">
         <span class="w-20 shrink-0 text-xs text-ink-3">服务地址</span>
         <input
           v-model="dav.url"
-          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="min-w-[16rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           placeholder="http://192.168.1.10:5005/meow"
           @input="patchDav({ url: dav.url })"
         />
@@ -10774,7 +11060,7 @@ onBeforeUnmount(() => {
           <span class="w-12 shrink-0 text-xs text-ink-3">目录</span>
           <input
             v-model="dav.dir"
-            class="min-w-0 flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             placeholder="meow"
             @input="patchDav({ dir: dav.dir })"
           />
@@ -10783,7 +11069,7 @@ onBeforeUnmount(() => {
           <span class="w-14 shrink-0 text-xs text-ink-3">用户名</span>
           <input
             v-model="dav.user"
-            class="min-w-0 flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
             placeholder="可选"
             @input="patchDav({ user: dav.user })"
           />
@@ -10793,7 +11079,7 @@ onBeforeUnmount(() => {
           <input
             v-model="dav.pass"
             type="password"
-            class="min-w-0 flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
             placeholder="可选"
             @input="patchDav({ pass: dav.pass })"
           />
@@ -11020,6 +11306,7 @@ onBeforeUnmount(() => {
       </p>
     
       </template>
+      </template>
       </section>
 
     <!-- ══════════ AI ══════════ -->
@@ -11028,6 +11315,13 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">AI</h2>
         <span class="set-hint">用一句话解释播放失败的原因</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/ai#配模型')"
+        >
+          看《AI》说明
+        </button>
       </div>
 
       <div class="set-sub">
@@ -11045,9 +11339,12 @@ onBeforeUnmount(() => {
 
       <p class="text-[11px] leading-relaxed text-ink-3">
         播放失败时，错误页会自动分析原因并给出下一步。
-        <b>不填模型也能用</b>——规则判断在本地完成，模型只负责把结论说得更像人话。
       </p>
 
+      <p v-if="!llm.enabled" class="mt-3 rounded-md border border-line bg-field/40 px-3 py-2 text-[11px] leading-relaxed text-ink-3">
+        启用后可填写模型地址、模型名与 API Key。
+      </p>
+      <template v-if="llm.enabled">
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <span class="text-[11px] text-ink-3">快速填入</span>
         <button
@@ -11067,7 +11364,7 @@ onBeforeUnmount(() => {
           <input
             v-model="llm.baseUrl"
             placeholder="http://host:8788/v1 （OpenAI 兼容端点）"
-            class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             @change="persistLlm"
           />
         </div>
@@ -11076,7 +11373,7 @@ onBeforeUnmount(() => {
           <input
             v-model="llm.model"
             placeholder="deepseek-v4.1-flash"
-            class="min-w-[12rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-[12rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             @change="persistLlm"
           />
           <span class="text-[11px] text-ink-3">可自填，不限定厂商</span>
@@ -11087,7 +11384,7 @@ onBeforeUnmount(() => {
             v-model="llm.apiKey"
             type="password"
             placeholder="sk-... 或自建网关的 key"
-            class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             @change="persistLlm"
           />
         </div>
@@ -11100,7 +11397,7 @@ onBeforeUnmount(() => {
           type="number"
           min="0"
           max="10"
-          class="w-20 rounded-md border border-line bg-field px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
+          class="w-20 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 text-xs outline-none transition focus:border-accent"
           @change="persistLlm"
         />
         <span class="text-[11px] text-ink-3">
@@ -11111,7 +11408,7 @@ onBeforeUnmount(() => {
 
       <div class="mt-2.5 flex flex-wrap items-center gap-2">
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="llmBusy || !llm.baseUrl || !llm.apiKey"
           @click="testLlm"
         >
@@ -11126,9 +11423,10 @@ onBeforeUnmount(() => {
         Key 只存本机，不进备份。推理模型会自动加大输出预算，避免思考过程挤掉回答。
       </p>
       <p v-if="!desktop" class="mt-1 text-[11px] leading-relaxed text-ink-3">
-        Web / TV 通过后端转发；上面的「启用」是唯一开关。
+        模型请求由后端转发；上面的「启用」是唯一开关。
       </p>
     
+      </template>
       </template>
       </section>
 
@@ -11137,23 +11435,42 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('net')">
       <div class="set-head">
         <h2 class="set-title">网络与加速</h2>
-        <span class="set-hint">DNS 解析 · GitHub 加速</span>
+        <span class="set-hint">代理 · DNS · GitHub 加速</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/faq#网络与端口')"
+        >
+          看《网络》说明
+        </button>
       </div>
 
       <!-- ── 代理（后端出站）── -->
       <div class="set-sub">
         <span class="font-medium text-ink-2">代理</span>
         <span>影响后端出站（搜索/解析/下载）、原生播放中转与 PC 更新/插件下载</span>
+        <label class="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
+          <span>启用</span>
+          <ToggleSwitch
+            :model-value="proxyEnabled"
+            label="启用代理"
+            @update:model-value="toggleProxy"
+          />
+        </label>
       </div>
+      <p v-if="proxyPending" class="mt-1.5 text-[11px] text-warn">
+        开关已打开，但还没填写代理地址；填写并保存后才会真正生效。
+      </p>
+      <template v-if="proxyEnabled">
       <div class="flex flex-wrap items-center gap-2">
         <input
           v-model="proxyUrl"
           placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-          class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+          class="min-w-[18rem] max-sm:min-w-[10rem] flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
           @change="saveProxy"
         />
         <button
-          class="rounded-md bg-card px-3 py-1.5 text-xs transition hover:bg-card-hover disabled:opacity-40"
+          class="set-btn"
           :disabled="proxyBusy"
           @click="testProxy"
         >
@@ -11164,7 +11481,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        支持 HTTP 与 SOCKS5（可带 user:pass@）。局域网/本机地址永远直连；代理启用时安全 DNS 自动让位。
+        支持 HTTP/SOCKS5；局域网与本机始终直连。
         <span v-if="proxyMasked.includes('***')">已保存密码；修改地址时请重新填写完整 URL（含密码）。</span>
       </p>
       <p v-if="dockerMode && proxyUrl.trim() && !proxyEnvOn" class="mt-1 text-[11px] leading-relaxed text-hot">
@@ -11183,12 +11500,14 @@ onBeforeUnmount(() => {
         />
         原生播放器（TV / iOS）也走代理
         <span class="opacity-70">
-          网页播放器本来就走后端中转；原生默认跟随这里——勾上后流量经后端（占带宽，但源站看到的是后端 IP）
+          原生播放器也经后端中转（占带宽，源站看到后端 IP）。
         </span>
-      </label>
+      </label>      </template>
+      <p v-else class="mt-2 text-[11px] text-ink-3">代理未启用；需要后端出站走代理时打开上面的开关。</p>
+
 
       <!-- ── 网络（DNS）── -->
-      <div class="set-sub">
+      <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">网络</span>
         <span>安全 DNS 用 DoH 取真实 IP，绕过本机 TUN 的 fake-ip</span>
       </div>
@@ -11234,13 +11553,34 @@ onBeforeUnmount(() => {
       <div class="set-head">
         <h2 class="set-title">更新</h2>
         <span class="set-hint">
-          {{ tvModule ? '壳 / 运行时模块' : tvMode ? '壳' : desktop ? '壳 / 本机插件' : '壳 / fnOS 应用' }} · 源与备用源
+          {{
+            updPlatform === 'web'
+              ? (fpkShell ? 'fnOS 应用' : 'Web')
+              : tvModule
+                ? '壳 / 运行时模块'
+                : tvMode
+                  ? '壳'
+                  : desktop
+                    ? '壳 / 本机插件'
+                    : '壳 / fnOS 应用'
+          }} · 源与备用源
         </span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/upgrade')"
+        >
+          看《更新》说明
+        </button>
       </div>
 
       <!-- 更新中心：壳 / 模块 / 插件 / fpk 的统一检查入口
            「去安装 / 去更新」的跨区跳转交给本页导航逻辑（见 gotoSelector） -->
       <UpdateCenter @goto="gotoSelector" />
+      <!-- Web 没有壳安装包；不要把更新区留成空白，也不显示灰安装按钮 -->
+      <p v-if="updPlatform === 'web' && !fpkShell" class="mt-2 text-[11px] text-ink-3">
+        Web 端没有安装包；应用由部署方更新。
+      </p>
 
       <!-- ── 应用更新 ──
         只在有"安装包"概念的平台显示（PC / TV / iOS 侧载 IPA）。
@@ -11343,7 +11683,7 @@ onBeforeUnmount(() => {
           <span class="shrink-0 text-xs text-ink-3">更新源</span>
           <input
             v-model="updSourceInput"
-            class="min-w-0 flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             :placeholder="updSourcePlaceholder"
             spellcheck="false"
             data-tv-input-owner
@@ -11362,7 +11702,7 @@ onBeforeUnmount(() => {
           <span class="shrink-0 text-xs text-ink-3">备用源</span>
           <input
             v-model="updBackupInput"
-            class="min-w-0 flex-1 rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+            class="min-w-0 flex-1 rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
             placeholder="可选：主源失败时才试，留空=不启用"
             spellcheck="false"
             data-tv-input-owner
@@ -11415,125 +11755,16 @@ onBeforeUnmount(() => {
       <template v-if="visitedSec('maint')">
       <div class="set-head">
         <h2 class="set-title">维护</h2>
-        <span class="set-hint">备份 · 日志 · 重置 · 调试</span>
+        <span class="set-hint">出站 · 备份 · 日志 · 诊断 · 重置</span>
+        <button
+          type="button"
+          class="shrink-0 text-[11px] text-accent transition hover:underline"
+          @click="openGuideDoc('https://upchr.github.io/meow/guide/faq')"
+        >
+          看《维护》说明
+        </button>
       </div>
 
-      <!-- ── 远程调试（TV / PC）：原独立分区，归到维护 ── -->
-      <template v-if="debugPlatform">
-        <div class="set-sub mt-3">
-          <span class="font-medium text-ink-2">调试</span>
-          <span>
-            {{
-              debugPlatform === 'tv'
-                ? '局域网 PC 可读取状态 / 截图 / 派发按键'
-                : debugPlatform === 'ios'
-                  ? '局域网 PC 可直连网关读取状态 / 调接口'
-                  : '内置 MCP 服务，供外部工具读取状态 / 截图 / 派发按键'
-            }}
-          </span>
-          <span class="flex-1" />
-          <span
-            class="text-[11px]"
-            :class="dbg.running ? 'text-accent' : 'text-ink-3'"
-          >
-            {{ dbg.running ? '运行中' : dbg.enabled ? '待生效' : '已关闭' }}
-          </span>
-        </div>
-
-        <!-- TV：可开关 -->
-        <div v-if="debugPlatform === 'tv'" class="mt-2 flex flex-wrap items-center gap-2">
-          <button
-            class="rounded-md px-3 py-1.5 text-xs font-medium"
-            :class="dbg.enabled
-              ? 'bg-card hover:bg-card-hover'
-              : 'bg-accent text-on-accent hover:bg-accent-dim'"
-            @click="toggleTvDebug()"
-          >
-            {{ dbg.enabled ? '关闭远程调试' : '开启远程调试' }}
-          </button>
-          <span v-if="dbg.url" class="text-[11px] text-ink-3">{{ dbg.url }}</span>
-        </div>
-
-        <!-- PC：只读。地址 + 探测区间给客户端抄 -->
-        <div v-else-if="debugPlatform === 'pc'" class="mt-2 space-y-1.5">
-          <div>
-            <span class="mb-1 block text-[11px] text-ink-3">服务地址</span>
-            <code class="select-all rounded bg-field px-2 py-1 text-xs text-accent">
-              {{ dbg.url || '未监听' }}
-            </code>
-          </div>
-          <p v-if="dbg.portRange" class="text-[11px] text-ink-3">
-            端口可能顺延，客户端在 {{ dbg.portRange }} 区间探测
-            <code class="rounded bg-field px-1">/health</code>
-          </p>
-        </div>
-
-        <!-- iOS：局域网调试开关（对齐 TV）+ 排障三件套 -->
-        <div v-else class="mt-2 space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <button
-              class="rounded-md px-3 py-1.5 text-xs font-medium"
-              :class="dbg.enabled
-                ? 'bg-card hover:bg-card-hover'
-                : 'bg-accent text-on-accent hover:bg-accent-dim'"
-              :disabled="dbg.busy"
-              @click="toggleIosDebug()"
-            >
-              {{ dbg.busy ? '切换中…' : dbg.enabled ? '关闭远程调试' : '开启远程调试' }}
-            </button>
-            <span v-if="dbg.url" class="text-[11px] text-ink-3">{{ dbg.url }}</span>
-          </div>
-          <!-- 令牌只在回环请求里下发：局域网设备知道地址也拿不到 -->
-          <div v-if="dbg.enabled && dbg.token" class="space-y-1">
-            <span class="block text-[11px] text-ink-3">
-              令牌（PC 侧放 X-Meow-Token 头；分隔符可省略）
-            </span>
-            <code class="select-all rounded bg-field px-2 py-1 text-xs tracking-wider text-accent">
-              {{ groupToken(dbg.token) }}
-            </code>
-          </div>
-        </div>
-
-        <!-- 令牌要能被抄写：投影仪上没有 adb，验收方只能看屏幕。
-             分隔符只是排版，服务端会去掉再比对（2026-11-18 起）。 -->
-        <div v-if="debugPlatform === 'tv' && dbg.enabled && dbg.token" class="mt-2">
-          <span class="mb-1 block text-[11px] text-ink-3">
-            令牌（PC 侧放 X-Meow-Token 头；分隔符可省略）
-          </span>
-          <code class="select-all rounded bg-field px-2 py-1 text-xs tracking-wider text-accent">
-            {{ groupToken(dbg.token) }}
-          </code>
-          <p v-if="dbg.running && dbg.expiresMin > 0" class="mt-1 text-[11px] text-ink-3">
-            空闲 {{ dbg.idleMin }} 分钟自动关闭（剩约 {{ dbg.expiresMin }} 分）
-          </p>
-        </div>
-        <p v-if="dbg.hint" class="mt-2 text-[11px] text-accent">{{ dbg.hint }}</p>
-        <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-          <template v-if="debugPlatform === 'tv'">
-            每次开启都会换新令牌，关闭后服务立即停止。
-          </template>
-          <template v-else-if="debugPlatform === 'ios'">
-            开关关闭时网关只接受本机请求；打开后局域网 PC 用上面的地址直连（非本机请求
-            都要带令牌），每次开启都会生成新令牌。App 切后台会被系统挂起，调试期间请保持前台。
-            「图片全碎 / 按钮没反应」先试「维护」里的「重载界面」。
-          </template>
-          <template v-else>
-            只监听 127.0.0.1，不对外网开放。
-          </template>
-        </p>
-      </template>
-
-      <!-- ── 数据与维护 ──
-        ★ 展开站点明细时**不要**加 `min-h-0`。
-
-        踩过（2026-10-30：「站点明细 3端看不见」）：当时写的是
-        `showSites ? 'min-h-0 flex-1' : 'shrink-0'`。`min-h-0` 的用途是
-        "让 flex 子项能被压到 0 以下"，加在这里的后果相反 ——
-        父容器是 `flex flex-col`，`min-h-0` 会让它放弃内容撑高，
-        在父级（右栏滚动容器，普通流）里被压成 30px，
-        里面的列表容器算出来 clientHeight=0，整块不可见。
-        展开时只需要"别被 shrink 掉"，用 `shrink-0` 就够；
-        高度由列表的 min-h/max-h 自己决定。 -->
       <!-- ── 出站体检 ──
         飞牛论坛 2026-12-03：源"返回空 / 直播黑屏"的一个常见根因是部署机
         （fnOS）防火墙拦了**出站**端口——用户放行几个端口后同一批源立刻可用。
@@ -11554,9 +11785,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
-        源「返回空 / 直播黑屏」但源站本身没坏时，常见原因是部署机（飞牛）防火墙拦了出站。
-        检测会读配置里的站点 api、ext 指向的域名池、直播源与 jar 内明文地址；
-        ext/池子解析可能需要几秒。只探这些目标，不访问其它地址。
+        源站没坏但播不了，先查部署机防火墙是否拦了出站。
       </p>
       <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
         <button
@@ -11568,7 +11797,7 @@ onBeforeUnmount(() => {
           复制端口
         </button>
         <label class="flex items-center gap-2 text-ink-3">
-          含 detail
+          含详情页
           <ToggleSwitch v-model="scanDeep" label="深度扫描包含详情" />
         </label>
         <button
@@ -11640,6 +11869,119 @@ onBeforeUnmount(() => {
         个按钮，功能不是一类 —— 备份是"搬走设置"，另外两个是"现场坏了先救一下"。
         拆成两行：备份（导出/导入）+ 排障（复制诊断/重载界面，仅 iOS）。
       -->
+      <!-- ── 远程调试（TV / PC）：原独立分区，归到维护 ── -->
+      <template v-if="debugPlatform">
+        <div class="set-sub mt-3 border-t border-line pt-3">
+          <span class="font-medium text-ink-2">调试</span>
+          <span>
+            {{
+              debugPlatform === 'tv'
+                ? '局域网 PC 可读取状态 / 截图 / 派发按键；不用时关闭'
+                : debugPlatform === 'ios'
+                  ? '局域网 PC 可直连网关读取状态 / 调接口'
+                  : '内置 MCP 服务，供外部工具读取状态 / 截图 / 派发按键'
+            }}
+          </span>
+          <span class="flex-1" />
+          <span
+            class="text-[11px]"
+            :class="dbg.running ? 'text-accent' : 'text-ink-3'"
+          >
+            {{ dbg.running ? '运行中' : dbg.enabled ? '待生效' : '已关闭' }}
+          </span>
+        </div>
+
+        <!-- TV：可开关 -->
+        <div v-if="debugPlatform === 'tv'" class="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            class="set-btn"
+            :class="dbg.enabled ? 'set-btn--danger' : ''"
+            @click="toggleTvDebug()"
+          >
+            {{ dbg.enabled ? '关闭远程调试' : '开启远程调试' }}
+          </button>
+          <span v-if="dbg.url" class="text-[11px] text-ink-3">{{ dbg.url }}</span>
+        </div>
+
+        <!-- PC：只读。地址 + 探测区间给客户端抄 -->
+        <div v-else-if="debugPlatform === 'pc'" class="mt-2 space-y-1.5">
+          <div>
+            <span class="mb-1 block text-[11px] text-ink-3">服务地址</span>
+            <code class="select-all rounded bg-field px-2 py-1 text-xs text-accent">
+              {{ dbg.url || '未监听' }}
+            </code>
+          </div>
+          <p v-if="dbg.portRange" class="text-[11px] text-ink-3">
+            端口可能顺延，客户端在 {{ dbg.portRange }} 区间探测
+            <code class="rounded bg-field px-1">/health</code>
+          </p>
+        </div>
+
+        <!-- iOS：局域网调试开关（对齐 TV）+ 排障三件套 -->
+        <div v-else class="mt-2 space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              class="set-btn"
+              :class="dbg.enabled ? 'set-btn--danger' : ''"
+              :disabled="dbg.busy"
+              @click="toggleIosDebug()"
+            >
+              {{ dbg.busy ? '切换中…' : dbg.enabled ? '关闭远程调试' : '开启远程调试' }}
+            </button>
+            <span v-if="dbg.url" class="text-[11px] text-ink-3">{{ dbg.url }}</span>
+          </div>
+          <!-- 令牌只在回环请求里下发：局域网设备知道地址也拿不到 -->
+          <div v-if="dbg.enabled && dbg.token" class="space-y-1">
+            <span class="block text-[11px] text-ink-3">
+              令牌（PC 侧放 X-Meow-Token 头；分隔符可省略）
+            </span>
+            <code class="select-all rounded bg-field px-2 py-1 text-xs tracking-wider text-accent">
+              {{ groupToken(dbg.token) }}
+            </code>
+          </div>
+        </div>
+
+        <!-- 令牌要能被抄写：投影仪上没有 adb，验收方只能看屏幕。
+             分隔符只是排版，服务端会去掉再比对（2026-11-18 起）。 -->
+        <div v-if="debugPlatform === 'tv' && dbg.enabled && dbg.token" class="mt-2">
+          <span class="mb-1 block text-[11px] text-ink-3">
+            令牌（PC 侧放 X-Meow-Token 头；分隔符可省略）
+          </span>
+          <code class="select-all rounded bg-field px-2 py-1 text-xs tracking-wider text-accent">
+            {{ groupToken(dbg.token) }}
+          </code>
+          <p v-if="dbg.running && dbg.expiresMin > 0" class="mt-1 text-[11px] text-ink-3">
+            空闲 {{ dbg.idleMin }} 分钟自动关闭（剩约 {{ dbg.expiresMin }} 分）
+          </p>
+        </div>
+        <p v-if="dbg.hint" class="mt-2 text-[11px] text-accent">{{ dbg.hint }}</p>
+        <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
+          <template v-if="debugPlatform === 'tv'">
+            每次开启都会换新令牌，关闭后服务立即停止。
+          </template>
+          <template v-else-if="debugPlatform === 'ios'">
+            开关关闭时网关只接受本机请求；打开后局域网 PC 用上面的地址直连（非本机请求
+            都要带令牌），每次开启都会生成新令牌。App 切后台会被系统挂起，调试期间请保持前台。
+            「图片全碎 / 按钮没反应」先试「维护」里的「重载界面」。
+          </template>
+          <template v-else>
+            只监听 127.0.0.1，不对外网开放。
+          </template>
+        </p>
+      </template>
+
+      <!-- ── 数据与维护 ──
+        ★ 展开站点明细时**不要**加 `min-h-0`。
+
+        踩过（2026-10-30：「站点明细 3端看不见」）：当时写的是
+        `showSites ? 'min-h-0 flex-1' : 'shrink-0'`。`min-h-0` 的用途是
+        "让 flex 子项能被压到 0 以下"，加在这里的后果相反 ——
+        父容器是 `flex flex-col`，`min-h-0` 会让它放弃内容撑高，
+        在父级（右栏滚动容器，普通流）里被压成 30px，
+        里面的列表容器算出来 clientHeight=0，整块不可见。
+        展开时只需要"别被 shrink 掉"，用 `shrink-0` 就够；
+        高度由列表的 min-h/max-h 自己决定。 -->
+
       <div class="set-sub mt-3 border-t border-line pt-3">
         <span class="font-medium text-ink-2">备份</span>
         <span>导出成文件带走，换机或重装后导回来</span>
@@ -11714,7 +12056,14 @@ onBeforeUnmount(() => {
         <template v-if="visitedSec('about')">
           <div class="set-head">
             <h2 class="set-title">关于</h2>
-            <span class="set-hint">版本 · 教程指南 · 版本历史 · 项目主页</span>
+            <span class="set-hint">版本 · 教程指南 · 版本历史</span>
+            <button
+              type="button"
+              class="shrink-0 text-[11px] text-accent transition hover:underline"
+              @click="openGuideDoc('https://upchr.github.io/meow/reference/downloads')"
+            >
+              看《版本》说明
+            </button>
           </div>
           <div class="flex flex-wrap items-center gap-2.5 text-xs">
             <span class="text-ink-3">当前版本</span>
@@ -11755,18 +12104,23 @@ onBeforeUnmount(() => {
               教程指南
             </button>
             <button
-              class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:bg-accent-dim"
+              class="set-btn set-btn--primary"
               @click="aboutOpen = true"
             >
               版本历史
             </button>
-            <button
-              class="rounded-md bg-card px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover"
-              @click="openProjectPage"
-            >
-              项目主页
-            </button>
           </div>
+          <button
+            type="button"
+            class="mt-2 flex w-full items-center gap-2 rounded-lg border border-line bg-field/40 px-3 py-2 text-left transition hover:border-accent/40 hover:bg-card-hover"
+            title="打开 GitHub 项目仓库"
+            @click="openProjectPage"
+          >
+            <GithubIcon class="h-4 w-4 text-ink-2" />
+            <span class="min-w-0 flex-1 text-xs leading-relaxed text-ink-2">
+              好用的话，给猫窝点个星星吧<span class="text-accent">⭐</span> 喵喵~
+            </span>
+          </button>
           <div v-if="aboutNotesOpen" class="mt-1.5 max-h-44 overflow-y-auto rounded-md bg-field/60 px-3 py-2" data-tv-scroll tabindex="0">
             <p v-if="aboutNotesBusy" class="text-[11px] text-ink-3">正在拉取…</p>
             <p v-else-if="aboutNotesErr" class="text-[11px] text-ink-3">{{ aboutNotesErr }}</p>
@@ -12189,7 +12543,7 @@ onBeforeUnmount(() => {
             <span class="mb-1 block text-[11px] text-ink-3">后端地址</span>
             <input
               v-model="connDialog.api"
-              class="w-full rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+              class="w-full rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
               placeholder="http://192.168.1.10:30010"
             />
           </div>
@@ -12197,7 +12551,7 @@ onBeforeUnmount(() => {
             <span class="mb-1 block text-[11px] text-ink-3">CatVod 配置地址（可选）</span>
             <input
               v-model="connDialog.config"
-              class="w-full rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+              class="w-full rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
               placeholder="http://192.168.1.10:30010/config.json"
             />
           </div>
@@ -12286,15 +12640,15 @@ onBeforeUnmount(() => {
               <span class="mb-1 block text-[11px] text-ink-3">后端地址</span>
               <input
                 v-model="webScan.api"
-                class="w-full rounded-md border border-line bg-field px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
+                class="w-full rounded-md border border-line bg-card-sunken px-2.5 py-1.5 font-mono text-xs outline-none transition focus:border-accent"
                 placeholder="http://192.168.1.10:30010"
                 @keyup.enter="saveWebScan()"
               />
               <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
                 {{
                   desktop
-                    ? '留空表示由「影视后端」插件自动分配；填了就切到那台后端。'
-                    : '留空 = 同源 /api；填了就切到那台后端。'
+                    ? '不填时：由本机「影视后端」插件自动分配；填了就切到那台后端。'
+                    : '不填：使用当前网页所在的服务；填了就切到那台后端。'
                 }}
               </p>
             </div>

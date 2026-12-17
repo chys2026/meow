@@ -33,6 +33,7 @@ import {
   type Shell,
 } from './shell'
 import { isMeowTvUa } from './ua'
+import { devShellOverride } from './devShell'
 
 export type Form = 'phone' | 'tablet' | 'desktop' | 'tv-large'
 export type Orient = 'portrait' | 'landscape'
@@ -79,13 +80,14 @@ function write(): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
   const { width, height } = dimensions()
-  const shell: Shell = isTauriRuntime()
+  const override = devShellOverride()
+  const shell: Shell = override ?? (isTauriRuntime()
     ? 'tauri'
     : hasTvBridge() || isMeowTvUa()
       ? 'tv'
       : hasIosBridge()
         ? 'ios'
-        : 'web'
+        : 'web')
   // 已经探测到 fpk 的页面不要被下一次 resize 打回 web。
   if (root.dataset.shell !== 'fpk') root.dataset.shell = shell
   root.dataset.form = resolveForm(width, height, hasAnyFinePointer(), shell === 'tv')
@@ -93,6 +95,11 @@ function write(): void {
   // 壳是 tv 但首帧脚本没写上（UA 被改过/调试环境）时补一层；
   // 反方向不清除：?tv=1 调试与 PC 端查看电视样式都依赖它。
   if (shell === 'tv') root.dataset.tv = '1'
+  // 开发期从 TV 切回其它身份时，把首帧写的 data-tv 清掉（真实壳不受影响）
+  else if (override) delete root.dataset.tv
+  // 开发覆盖标记：CSS 用它恢复鼠标指针（真实电视仍然 cursor:none）
+  if (override) root.dataset.dev = '1'
+  else delete root.dataset.dev
 }
 
 /**

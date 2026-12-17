@@ -17,7 +17,7 @@
  *  2. data-tv-scope：TV 方向键收窄到弹层内；
  *  3. 首项 data-tv-first + 渲染后 __meowTvFocus：Vue 重渲染会抹掉焦点 class。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   createPanQr,
   fetchPanStatus,
@@ -62,6 +62,21 @@ let polling = false
 
 const active = computed(() => sites.value.find((s) => s.id === activeId.value) || null)
 const isQr = computed(() => active.value?.kind === 'qr')
+
+/** 网盘首字徽标：不依赖图片资源，TV/老内核也能稳定显示。 */
+const PAN_BADGES: Record<string, string> = {
+  quark: '夸',
+  uc: 'UC',
+  baidu: '百',
+  ali: '阿',
+  cloud123: '123',
+  xunlei: '迅',
+  guangya: '光',
+  cloud189: '天',
+}
+function panBadge(id: string): string {
+  return PAN_BADGES[id] || id.slice(0, 1).toUpperCase()
+}
 
 function stopTimers(): void {
   if (pollTimer) clearInterval(pollTimer)
@@ -211,13 +226,34 @@ function close(): void {
   emit('close')
 }
 
+/* TV 返回键：只在本弹框打开期间接管，关闭后还原下层处理器。 */
+let prevBackHandler: (() => boolean) | null = null
+function takeOverBackKey(): void {
+  const w = window as unknown as { __meowTvConsumeBack?: (() => boolean) | null }
+  prevBackHandler = w.__meowTvConsumeBack || null
+  w.__meowTvConsumeBack = () => {
+    close()
+    return true
+  }
+}
+function releaseBackKey(): void {
+  const w = window as unknown as { __meowTvConsumeBack?: (() => boolean) | null }
+  w.__meowTvConsumeBack = prevBackHandler
+  prevBackHandler = null
+}
+function onEsc(e: KeyboardEvent): void {
+  if (props.open && e.key === 'Escape') close()
+}
+
 watch(
   () => props.open,
   async (v) => {
     if (!v) {
       stopTimers()
+      releaseBackKey()
       return
     }
+    takeOverBackKey()
     await reloadStatus()
     // 优先打开调用方指定的网盘；否则第一个支持登录的
     const want = props.site && sites.value.some((s) => s.id === props.site)
@@ -230,7 +266,12 @@ watch(
   { immediate: true },
 )
 
-onBeforeUnmount(stopTimers)
+onMounted(() => window.addEventListener('keydown', onEsc))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onEsc)
+  releaseBackKey()
+  stopTimers()
+})
 </script>
 
 <template>
@@ -262,27 +303,46 @@ onBeforeUnmount(stopTimers)
         </div>
 
         <div class="flex min-h-0 flex-1 flex-col sm:flex-row">
-          <!-- 左侧：网盘列表（已登录的显示绿字，别让用户重复登录） -->
-          <div class="shrink-0 border-b border-line p-2 sm:w-44 sm:border-b-0 sm:border-r">
-            <div class="flex gap-1.5 overflow-x-auto sm:flex-col sm:overflow-visible">
+          <!-- 左侧：网盘列表（卡片式；移动端两列，桌面端竖排） -->
+          <div class="shrink-0 border-b border-line p-2 sm:w-52 sm:border-b-0 sm:border-r">
+            <div class="mb-1.5 flex items-center gap-2 px-1">
+              <span class="text-[11px] font-medium text-ink-2">选择网盘</span>
+              <span class="text-[10px] text-ink-3">
+                {{ sites.length }} 个 · {{ sites.filter((x) => x.loggedIn).length }} 个已登录
+              </span>
+            </div>
+            <div
+              v-if="sites.length"
+              class="grid max-h-[55vh] grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-1"
+            >
               <button
                 v-for="s in sites"
                 :key="s.id"
                 type="button"
-                class="flex shrink-0 items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition sm:w-full"
-                :class="s.id === activeId ? 'bg-accent text-on-accent' : 'text-ink-2 hover:bg-card-hover'"
+                class="flex min-w-0 items-center gap-2 rounded-lg border px-2 py-2 text-left text-xs transition"
+                :class="
+                  s.id === activeId
+                    ? 'border-accent/40 bg-accent/15 text-accent'
+                    : 'border-line bg-field/30 text-ink-2 hover:border-accent/30 hover:bg-card-hover hover:text-ink'
+                "
                 @click="selectSite(s.id)"
               >
+                <span
+                  class="grid h-6 w-6 shrink-0 place-items-center rounded-md text-[10px] font-medium"
+                  :class="s.id === activeId ? 'bg-accent/20 text-accent' : 'bg-card-hover text-ink-2'"
+                >
+                  {{ panBadge(s.id) }}
+                </span>
                 <span class="min-w-0 flex-1 truncate">{{ s.name }}</span>
                 <span
-                  v-if="s.loggedIn"
                   class="shrink-0 text-[10px]"
-                  :class="s.id === activeId ? 'text-on-accent/80' : 'text-ok'"
+                  :class="s.loggedIn ? (s.id === activeId ? 'text-accent' : 'text-ok') : 'text-ink-3'"
                 >
-                  已登录
+                  {{ s.loggedIn ? '已登录' : '未登录' }}
                 </span>
               </button>
             </div>
+            <p v-else class="px-1 py-2 text-[11px] text-ink-3">正在读取网盘列表…</p>
           </div>
 
           <!-- 右侧：当前网盘的登录方式 -->
@@ -292,6 +352,18 @@ onBeforeUnmount(stopTimers)
             </p>
 
             <template v-if="active">
+              <div class="mb-2 flex items-center gap-2">
+                <span class="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-accent/15 text-[11px] font-medium text-accent">
+                  {{ panBadge(active.id) }}
+                </span>
+                <span class="text-sm font-medium text-ink">{{ active.name }}</span>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[10px]"
+                  :class="active.loggedIn ? 'bg-ok/15 text-ok' : 'bg-field text-ink-3'"
+                >
+                  {{ active.loggedIn ? '已登录' : '未登录' }}
+                </span>
+              </div>
               <p class="mb-3 text-[11px] leading-relaxed text-ink-3">{{ active.hint }}</p>
 
               <!-- 扫码 -->

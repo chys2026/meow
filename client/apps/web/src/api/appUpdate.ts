@@ -128,6 +128,7 @@ export const IOS_RELEASE_URL = 'https://github.com/upchr/meow/releases/latest'
 
 /** 当前运行平台（决定用哪个保留 id / 挑清单里哪一条） */
 import { ref } from 'vue'
+import { devPlatformOverride } from '@/compat/devShell'
 
 /** 当前运行平台（决定用哪个保留 id / 挑清单里哪一条） */
 export type AppPlatform =
@@ -339,6 +340,8 @@ export function currentPlatform(): AppPlatform {
 }
 
 function detectPlatform(): AppPlatform {
+  const devPlatform = devPlatformOverride()
+  if (devPlatform) return devPlatform
   if (isDesktopShell()) {
     // macOS 壳启动后 boot_info 会带上平台身份；拿到前先按旧兜底（不会误导：
     // 更新检查在 boot_info 之后才发）。

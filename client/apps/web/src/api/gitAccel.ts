@@ -73,11 +73,11 @@ const PRESETS: GitProxy[] = [
   },
   {
     id: 'jsdelivr',
-    name: 'jsDelivr（仅索引 / <20MB）',
+    name: 'jsDelivr',
     prefix: 'https://cdn.jsdelivr.net/gh/',
     enabled: true,
     builtin: true,
-    note: '只对 raw.githubusercontent.com 生效',
+    note: '仅索引 / <20MB；只对 raw 生效',
   },
 ]
 
