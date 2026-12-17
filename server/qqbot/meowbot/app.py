@@ -489,6 +489,7 @@ class MeowClient(botpy.Client):
                             cand = await asyncio.to_thread(
                                 operations.generate_memory_candidates,
                                 self.memory, self.metrics, 3,
+                                config=self.config, settings=self.settings,
                             )
                             if cand.get("created"):
                                 log.info("记忆候选：新增 %s 条", cand["created"])
@@ -524,6 +525,45 @@ class MeowClient(botpy.Client):
                             )
                     except Exception:
                         log.debug("语义复核失败", exc_info=True)
+                # 低频后台记忆整理：空闲会话 → 用户档案字段 + 待审核记忆候选；话题 → 模型总结。
+                engine_obj = getattr(self.status, "engine", None) if self.status is not None else None
+                model_healthy = bool(engine_obj._model_healthy()) if engine_obj is not None else False
+                if model_healthy and self.memory is not None:
+                    if (
+                        bool(self.settings.value("memory_consolidate_auto"))
+                        and getattr(self.status, "sessions", None) is not None
+                    ):
+                        try:
+                            cons = await asyncio.to_thread(
+                                operations.consolidate_sessions,
+                                self.memory,
+                                self.status.sessions,
+                                getattr(self.status, "case_memory", None),
+                                self.config,
+                                self.settings,
+                                limit=3,
+                            )
+                            if any(cons.values()):
+                                log.info(
+                                    "会话记忆整理：sessions=%s cases=%s candidates=%s failed=%s",
+                                    cons.get("sessions"), cons.get("cases"),
+                                    cons.get("candidates"), cons.get("failed"),
+                                )
+                        except Exception:
+                            log.debug("会话记忆整理失败", exc_info=True)
+                    if bool(self.settings.value("topic_summary_auto")):
+                        try:
+                            tsum = await asyncio.to_thread(
+                                operations.summarize_topics,
+                                self.memory, self.config, self.settings, 3,
+                            )
+                            if tsum.get("updated") or tsum.get("failed"):
+                                log.info(
+                                    "话题总结：updated=%s failed=%s",
+                                    tsum.get("updated"), tsum.get("failed"),
+                                )
+                        except Exception:
+                            log.debug("话题总结失败", exc_info=True)
                 if bool(self.settings.value("code_sync_auto")):
                     try:
                         st = await asyncio.to_thread(coderelease.status, self.config)
@@ -1010,6 +1050,48 @@ class MeowClient(botpy.Client):
             log.exception("管理员文件导出失败 cmd=%s", cmd)
             await self._send(message, "导出失败，请到控制台查看。", prefer_image=False)
         return True
+
+    def _user_memory_command(self, group_id: str, member_id: str, text: str) -> str:
+        """群友个人记忆命令：只作用于当前群+当前群友，不触碰群记忆/共享知识。"""
+        q = re.sub(r"\s+", "", str(text or "")).lower()
+        if not q:
+            return ""
+        if q in ("忘记我", "忘记我的记忆", "清空我的记忆", "删除我的记忆", "/忘记我", "/forgetme"):
+            notes = 0
+            memory = getattr(self, "memory", None)
+            if memory is not None:
+                try:
+                    notes = memory.delete_user_notes(group_id, member_id)
+                except Exception:
+                    notes = 0
+            case_cleared = 0
+            status = getattr(self, "status", None)
+            case_store = getattr(status, "case_memory", None) if status is not None else None
+            if case_store is not None:
+                try:
+                    case_store.clear(group_id, member_id)
+                    case_cleared = 1
+                except Exception:
+                    case_cleared = 0
+            sessions = getattr(status, "sessions", None) if status is not None else None
+            if sessions is not None:
+                try:
+                    sessions.clear(f"{group_id}:{member_id}")
+                except Exception:
+                    pass
+            detail = f"个人记忆 {notes} 条" + ("和排障档案" if case_cleared else "和短期对话")
+            return f"已清除你在本群的{detail}；群级记忆和共享知识不受影响。"
+        if q in ("我的记忆", "查看我的记忆", "/我的记忆"):
+            memory = getattr(self, "memory", None)
+            if memory is None:
+                return "个人记忆没开。"
+            try:
+                items = memory.list_memories(group_id, user=member_id, limit=100)
+            except Exception:
+                items = []
+            count = len([m for m in items if m.get("kind") == "user_note"])
+            return f"你在本群有 {count} 条个人记忆。发送「忘记我」可全部清除。"
+        return ""
 
     async def _answer_with_ack(
         self,
@@ -1839,6 +1921,21 @@ class MeowClient(botpy.Client):
                 event_log.event(event="admin_file", group=group_id, user=member_id)
                 return
 
+            # 群友个人记忆命令（忘记我 / 我的记忆）：普通群友也能用，只作用于本人。
+            user_memory_reply = self._user_memory_command(group_id, member_id, user_question)
+            if user_memory_reply:
+                await self._send(message, user_memory_reply, prefer_image=False)
+                event_log.event(event="user_memory_command", group=group_id, user=member_id)
+                if self.interactions:
+                    self.interactions.record(
+                        group=group_id,
+                        user=member_id,
+                        question=user_question,
+                        status="command",
+                        delivery="text",
+                    )
+                return
+
             # 管理员记忆/FAQ/看板命令
             admin_reply = await self._admin_command(group_id, member_id, user_question)
             if admin_reply:
@@ -2036,6 +2133,13 @@ class MeowClient(botpy.Client):
 
             if self.interactions:
                 trace = answer.meta.get("tool_trace") or []
+                obs_meta = {}
+                for key in (
+                    "memory_injection", "context_chars", "context_budget_chars",
+                    "history_kept", "agent_steps", "agent_max_steps", "context_kept",
+                ):
+                    if answer.meta.get(key) not in (None, "", [], {}):
+                        obs_meta[key] = answer.meta.get(key)
                 self.interactions.record(
                     group=group_id,
                     user=member_id,
@@ -2057,6 +2161,7 @@ class MeowClient(botpy.Client):
                     top_score=float(answer.meta.get("top_score") or 0),
                     docs=int(answer.meta.get("docs") or 0),
                     reason=str(answer.meta.get("reason") or ""),
+                    meta=json.dumps(obs_meta, ensure_ascii=False) if obs_meta else "",
                 )
 
             metrics = getattr(self, "metrics", None)

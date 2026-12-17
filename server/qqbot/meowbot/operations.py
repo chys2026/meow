@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
@@ -315,7 +316,199 @@ def backup_state(state_dir, keep: int = 5) -> dict:
     return {"path": str(folder), "files": files, "errors": errors}
 
 
-def generate_memory_candidates(memory, metrics, limit: int = 3, group: str = "") -> dict:
+def propose_candidate_smart(
+    memory, group: str, content: str, *, kind: str = "fact",
+    reason: str = "", source: str = "auto", config=None, settings=None,
+    judge: bool = True,
+) -> int:
+    """候选记忆统一入口：先混合找冲突，再用模型判断 duplicate/conflict/supersede。"""
+    if memory is None or not group or len(str(content or "").strip()) < 4:
+        return 0
+    try:
+        conflicts = memory.find_conflicts(group, content, limit=4)
+    except Exception:
+        conflicts = []
+    try:
+        semantic_conflicts = memory.find_conflicts(group, content, limit=4, semantic=True)
+    except Exception:
+        semantic_conflicts = []
+    by_id = {int(c.get("id") or 0): dict(c) for c in conflicts if c.get("id")}
+    for c in semantic_conflicts:
+        cid = int(c.get("id") or 0)
+        if not cid:
+            continue
+        if cid in by_id:
+            by_id[cid].update({k: v for k, v in c.items() if k in ("semantic", "similarity")})
+        else:
+            by_id[cid] = dict(c)
+    merged = list(by_id.values())[:4]
+    judge_status = "heuristic" if merged else ""
+    judge_reason = ""
+    if judge and merged and config is not None:
+        judged = 0
+        for c in merged[:2]:
+            try:
+                verdict = llm.judge_memory_conflict(
+                    config, str(c.get("content") or ""), content, settings
+                )
+            except Exception:
+                verdict = None
+            if not verdict:
+                continue
+            relation = str(verdict.get("relation") or "independent")
+            c["relation"] = relation
+            c["reason"] = str(verdict.get("reason") or "")
+            if relation in ("conflict", "supersede"):
+                c["opposite"] = True
+            if relation != "independent":
+                judged += 1
+                judge_status = "model"
+                judge_reason = f"{relation}: {c['reason']}"[:300]
+        if merged and not judged and judge_status != "model":
+            judge_status = "heuristic"
+    cid = memory.propose_candidate(
+        group, content, kind=kind, reason=reason, source=source,
+        conflicts=merged, judge_status=judge_status, judge_reason=judge_reason,
+    )
+    return int(cid or 0)
+
+
+def summarize_topics(memory, config, settings=None, limit: int = 3) -> dict:
+    """把近期多人话题整理成结构化摘要（结论/未解决点），只更新话题表。"""
+    result = {"topics": 0, "updated": 0, "failed": 0}
+    if memory is None or config is None:
+        return result
+    try:
+        items = memory.topics_needing_summary(limit=limit)
+    except Exception:
+        return result
+    result["topics"] = len(items)
+    for item in items:
+        try:
+            summary = llm.summarize_topic(
+                config, str(item.get("group") or ""), item.get("messages") or [], settings
+            )
+        except Exception:
+            summary = None
+        if not summary:
+            result["failed"] += 1
+            continue
+        try:
+            ok = memory.update_topic_summary(
+                int(item["id"]),
+                title=summary.get("title") or "",
+                summary=summary.get("summary") or "",
+                conclusion=summary.get("conclusion") or "",
+                unresolved=summary.get("unresolved") or "",
+            )
+        except Exception:
+            ok = False
+        if ok:
+            result["updated"] += 1
+        else:
+            result["failed"] += 1
+    return result
+
+
+def consolidate_sessions(
+    memory, sessions, case_store, config, settings=None, *,
+    limit: int = 3, idle_min: float = 1800.0, days: int = 7,
+) -> dict:
+    """低频后台整理：把空闲会话总结成用户档案字段 + 待审核记忆候选。"""
+    result = {"sessions": 0, "cases": 0, "candidates": 0, "failed": 0}
+    if memory is None or sessions is None or config is None:
+        return result
+    if not llm.deployments(config, settings):
+        return result
+    try:
+        convs = sessions.recent_conversations(limit=30, days=days)
+    except Exception:
+        return result
+    now = time.time()
+    tried = 0
+    for conv in convs:
+        if tried >= max(1, int(limit)):
+            break
+        key = str(conv.get("key") or "")
+        if ":" not in key:
+            continue
+        updated_ts = float(conv.get("updated_ts") or 0)
+        if now - updated_ts < idle_min:
+            continue
+        try:
+            if updated_ts <= memory.consolidation_mark(key):
+                continue
+        except Exception:
+            pass
+        turns = conv.get("turns") or []
+        if len(turns) < 4:
+            continue
+        group, user = key.split(":", 1)
+        if not group or not user:
+            continue
+        tried += 1
+        lines = []
+        for msg in turns[-20:]:
+            role = "群友" if msg.get("role") == "user" else "MeowBot"
+            text = " ".join(str(msg.get("content") or "").split())[:400]
+            if text:
+                lines.append(f"{role}：{text}")
+        transcript = "\n".join(lines)
+        existing = ""
+        if case_store is not None:
+            try:
+                rec = case_store.get(group, user)
+                if rec:
+                    existing = rec.get("summary") or json.dumps(rec.get("slots") or {}, ensure_ascii=False)
+            except Exception:
+                existing = ""
+        try:
+            out = llm.consolidate_session(config, transcript, existing, settings)
+        except Exception:
+            out = None
+        if not out:
+            result["failed"] += 1
+            # 失败的也先标记，避免每小时反复烧模型；下个会话有更新会重新触发。
+            try:
+                memory.mark_consolidated(key, updated_ts)
+            except Exception:
+                pass
+            continue
+        result["sessions"] += 1
+        fields = {
+            k: v for k, v in out.items()
+            if k in ("topic", "platform", "version", "symptom", "tried", "missing", "notes")
+            and str(v or "").strip()
+        }
+        summary = str(out.get("summary") or "").strip()
+        if case_store is not None and (fields or summary):
+            try:
+                case_store.update(group, user, fields, summary=summary[:1200])
+                result["cases"] += 1
+            except Exception:
+                pass
+        for cand in (out.get("memory_candidates") or [])[:2]:
+            try:
+                cid = propose_candidate_smart(
+                    memory, group, cand, kind="fact",
+                    reason=f"后台整理会话（{len(turns) // 2} 轮）",
+                    source="auto_consolidate", config=config, settings=settings,
+                )
+            except Exception:
+                cid = 0
+            if cid:
+                result["candidates"] += 1
+        try:
+            memory.mark_consolidated(key, updated_ts)
+        except Exception:
+            pass
+    return result
+
+
+def generate_memory_candidates(
+    memory, metrics, limit: int = 3, group: str = "",
+    *, config=None, settings=None,
+) -> dict:
     """从近期已审核 FAQ / 高频问题沉淀候选记忆，交给管理员确认后再生效。"""
     result = {"created": 0, "candidates": []}
     if memory is None or metrics is None:
@@ -338,12 +531,10 @@ def generate_memory_candidates(memory, metrics, limit: int = 3, group: str = "")
             item_group = m.group(1) if m else str(group or "").strip()
         if not item_group:
             continue
-        if memory.find_conflicts(item_group, content):
-            continue
-        cid = memory.propose_candidate(
-            item_group, content, kind="faq",
+        cid = propose_candidate_smart(
+            memory, item_group, content, kind="faq",
             reason=f"来自已审核 FAQ 草稿 #{item.get('id')}（出现 {item.get('cluster_count', 1)} 次）",
-            source="auto_faq",
+            source="auto_faq", config=config, settings=settings,
         )
         if cid:
             result["created"] += 1

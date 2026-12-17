@@ -528,7 +528,7 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     200,
                     {
                         "items": memory.list_memories(
-                            group, limit=200, include_expired=True
+                            group, limit=200, include_expired=True, include_superseded=True
                         ),
                         "stats": memory.stats(group),
                         "shared": memory.list_shared_memories(limit=100),
@@ -976,6 +976,12 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                     else {"up": 0, "down": 0, "items": []}
                 )
                 item["neighbors"] = status.interactions.neighbors(iid)
+                try:
+                    item["meta"] = json.loads(item.get("meta") or "{}")
+                except (TypeError, ValueError):
+                    item["meta"] = {}
+                if not isinstance(item["meta"], dict):
+                    item["meta"] = {}
                 item["raw"] = {
                     key: value
                     for key, value in item.items()
@@ -1556,8 +1562,36 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                                 str(body.get("user") or ""),
                                 str(body.get("question") or ""),
                                 is_admin=bool(body.get("is_admin")),
+                                current_version=getattr(
+                                    getattr(status, "config", None), "version", ""
+                                ),
                             )
                         )
+                    elif action == "memory.forget_user":
+                        memory = getattr(status, "memory", None)
+                        if memory is None:
+                            raise ValueError("群记忆未启用")
+                        group = str(body.get("group") or "")
+                        user = str(body.get("user") or "")
+                        if not group or not user:
+                            raise ValueError("缺少群或用户")
+                        count = memory.delete_user_notes(group, user)
+                        case_store = getattr(status, "case_memory", None)
+                        if case_store is not None:
+                            try:
+                                case_store.clear(group, user)
+                            except Exception:
+                                pass
+                        sessions = getattr(status, "sessions", None)
+                        if sessions is not None:
+                            try:
+                                sessions.clear(f"{group}:{user}")
+                            except Exception:
+                                pass
+                        result.update({
+                            "ok": True, "count": count,
+                            "message": f"已清除该用户个人记忆 {count} 条及排障档案",
+                        })
                     elif action == "memory.candidate_approve":
                         memory = getattr(status, "memory", None)
                         if memory is None:

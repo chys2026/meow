@@ -147,6 +147,37 @@ class SessionStore:
             )
             self._db.commit()
 
+    def clear(self, key: str) -> int:
+        """清除某个 (群, 人) 的短期会话历史。"""
+        if not key:
+            return 0
+        with self._lock:
+            cur = self._db.execute("DELETE FROM sessions WHERE key=?", (key,))
+            self._db.commit()
+            return int(cur.rowcount or 0)
+
+    def recent_conversations(self, limit: int = 30, days: int = 7) -> list[dict]:
+        """供后台记忆整理读取最近会话（含完整 turns）。"""
+        cutoff = time.time() - max(1, int(days)) * 86400
+        try:
+            with self._lock:
+                rows = self._db.execute(
+                    "SELECT key,turns,updated_ts FROM sessions WHERE updated_ts>=?"
+                    " ORDER BY updated_ts DESC LIMIT ?",
+                    (cutoff, max(1, min(100, int(limit)))),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for key, raw, ts in rows:
+            try:
+                turns = json.loads(raw or "[]")
+            except ValueError:
+                turns = []
+            if isinstance(turns, list) and turns:
+                out.append({"key": str(key), "turns": turns, "updated_ts": float(ts or 0)})
+        return out
+
     def prune(self) -> int:
         cutoff = time.time() - max(86400, self.ttl * 4)
         with self._lock:

@@ -85,6 +85,7 @@ class Embedder:
         self.meta_path = self.state_dir / f"embeddings-{safe_model}.json"
         self.bin_path = self.state_dir / f"embeddings-{safe_model}.bin"
         self._lock = threading.Lock()
+        self._query_cache: dict[str, tuple[float, array.array]] = {}
         self._vectors: dict[str, array.array] = {}
         self.dim = 0
         self._load()
@@ -164,10 +165,22 @@ class Embedder:
     def embed_query(self, text: str) -> array.array | None:
         if not self.available() or not text.strip():
             return None
+        key = " ".join(str(text).split())[:500]
+        now = time.time()
+        with self._lock:
+            cached = self._query_cache.get(key)
+            if cached and now - cached[0] < 300:
+                return cached[1]
         vectors = embed_texts(self.config, [text])
         if not vectors:
             return None
-        return _unit(vectors[0])
+        vec = _unit(vectors[0])
+        with self._lock:
+            if len(self._query_cache) >= 128:
+                oldest = min(self._query_cache, key=lambda k: self._query_cache[k][0])
+                self._query_cache.pop(oldest, None)
+            self._query_cache[key] = (now, vec)
+        return vec
 
     @staticmethod
     def dot(a: array.array, b: array.array) -> float:

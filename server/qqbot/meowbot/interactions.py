@@ -17,14 +17,14 @@ KEEP_DAYS = 7
 COLUMNS = (
     "id", "ts", "group", "user", "question", "status", "tools", "hits", "top",
     "llm_ms", "total_ms", "reply_len", "images", "delivery", "quote", "note", "answer",
-    "reply_id", "card_path", "top_score", "docs", "reason",
+    "reply_id", "card_path", "top_score", "docs", "reason", "meta",
 )
 
 # SELECT 顺序与 COLUMNS 对齐（group_openid/user_openid 在库里叫别名）
 SELECT_SQL = (
     "SELECT id, ts, group_openid, user_openid, question, status, tools, hits, top,"
     " llm_ms, total_ms, reply_len, images, delivery, quote, note, answer,"
-    " reply_id, card_path, top_score, docs, reason FROM interactions"
+    " reply_id, card_path, top_score, docs, reason, meta FROM interactions"
 )
 
 
@@ -62,7 +62,8 @@ class InteractionStore:
                 card_path    TEXT NOT NULL DEFAULT '',
                 top_score    REAL NOT NULL DEFAULT 0,
                 docs         INTEGER NOT NULL DEFAULT 0,
-                reason       TEXT NOT NULL DEFAULT ''
+                reason       TEXT NOT NULL DEFAULT '',
+                meta         TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_interactions_ts ON interactions(ts);
             CREATE INDEX IF NOT EXISTS idx_interactions_group ON interactions(group_openid, ts);
@@ -79,6 +80,7 @@ class InteractionStore:
             "ALTER TABLE interactions ADD COLUMN top_score REAL NOT NULL DEFAULT 0",
             "ALTER TABLE interactions ADD COLUMN docs INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE interactions ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE interactions ADD COLUMN meta TEXT NOT NULL DEFAULT ''",
         ):
             try:
                 self._db.execute(ddl)
@@ -109,14 +111,15 @@ class InteractionStore:
         top_score: float = 0.0,
         docs: int = 0,
         reason: str = "",
+        meta: str = "",
     ) -> int:
         try:
             with self._lock:
                 cur = self._db.execute(
                     "INSERT INTO interactions(ts, group_openid, user_openid, question, status, tools,"
                     " hits, top, llm_ms, total_ms, reply_len, images, delivery, quote, note, answer,"
-                    " reply_id, card_path, top_score, docs, reason)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " reply_id, card_path, top_score, docs, reason, meta)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         time.time(),
                         group or "",
@@ -139,6 +142,7 @@ class InteractionStore:
                         float(top_score or 0),
                         int(docs or 0),
                         reason or "",
+                        (meta or "")[:8000],
                     ),
                 )
                 self._db.commit()

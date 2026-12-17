@@ -113,12 +113,15 @@ MEM_KIND_LABEL = {
     "faq": "FAQ 摘要",
     "config": "配置备注",
     "user": "群友备注",
+    "user_note": "个人偏好",
+    "note": "备注",
 }
 
 MEM_VIEW_LABEL = {
     "active": "生效中",
     "expired": "已过期",
     "deleted": "回收站",
+    "superseded": "已被覆盖",
     "all": "全部",
 }
 
@@ -612,6 +615,16 @@ async function openDetail(id){
       : '无';
     const img = d.card_url ? `<img class="dimg" src="${d.card_url}" alt="回答卡片">` : '';
     const trace = d.note ? (() => { try { return JSON.stringify(JSON.parse(d.note), null, 2); } catch (e) { return d.note; } })() : '';
+    const obs = d.meta || {};
+    const mi = obs.memory_injection || null;
+    const miItems = (mi && Array.isArray(mi.items)) ? mi.items : [];
+    const miHtml = mi ? `<h4>记忆注入</h4>
+      <div class="muted" style="font-size:12px">约 ${mi.chars || 0} 字 · 记忆 ${esc(JSON.stringify(mi.memory_ids || []))} · 话题 ${esc(JSON.stringify(mi.topic_ids || []))} · 共享 ${esc(JSON.stringify(mi.shared_ids || []))}</div>
+      ${miItems.length ? `<details style="margin-top:4px" open><summary>注入明细（${miItems.length} 条）</summary>
+        <table class="compact"><tr><th>类型</th><th>作用域</th><th>#</th><th>内容</th><th>来源</th><th>命中原因</th><th>字数</th><th>分数</th></tr>
+        ${miItems.map(x => `<tr><td>${esc(x.type || '')}</td><td>${esc(x.scope || '')}</td><td>#${x.id ?? '-'}</td><td>${esc(String(x.content || '').slice(0, 140))}</td><td>${esc(x.source || x.kind || '')}</td><td>${esc(x.reason || '')}</td><td>${x.chars ?? '-'}</td><td>${x.score ?? '-'}</td></tr>`).join('')}
+        </table></details>` : '<div class="muted" style="font-size:12px">本轮未注入记忆</div>'}` : '';
+    const ctxLine = (obs.context_chars || obs.context_budget_chars) ? `<div class="muted" style="font-size:12px">上下文 ${obs.context_chars || '-'} / ${obs.context_budget_chars || '-'} 字 · 保留历史 ${obs.history_kept ?? '-'} 条 · Agent ${obs.agent_steps ?? '-'} 步</div>` : '';
     const nb = d.neighbors || {};
     const nav = `<div class="row-actions" style="margin:12px 0">
       <button class="btn sm" ${nb.prev?'':'disabled'} onclick="openDetail(${nb.prev || 0})">← 上一条</button>
@@ -624,6 +637,8 @@ async function openDetail(id){
       <h4>问题</h4><pre class="dtext">${esc(d.question)}</pre>
       <h4>回答</h4><pre class="dtext">${esc(d.answer || '（未记录）')}</pre>
       ${trace ? `<h4>工具轨迹</h4><pre class="dtext">${esc(trace)}</pre>` : ''}
+      ${miHtml}
+      ${ctxLine}
       ${img}
       ${nav}
       <h4>指标</h4>
@@ -1110,8 +1125,15 @@ async function memoryPreview(group, btn){
   if (out) out.innerHTML = '<span class="muted">生成中…</span>';
   try {
     const d = await postAction('memory.preview', {group, user, question});
+    const items = d.items || [];
+    const itemRows = items.map(x => `<tr><td>${esc(x.type || '')}</td><td>${esc(x.scope || '')}</td><td>#${x.id ?? '-'}</td>` +
+      `<td>${esc(String(x.content || '').slice(0, 140))}</td><td>${esc(x.source || x.kind || '')}</td><td>${esc(x.reason || '')}</td><td>${x.chars ?? '-'}</td><td>${x.score ?? '-'}</td></tr>`).join('');
+    const detail = items.length
+      ? `<details style="margin-top:6px"><summary>注入明细（${items.length} 条）</summary>` +
+        `<table class="compact"><tr><th>类型</th><th>作用域</th><th>#</th><th>内容</th><th>来源</th><th>命中原因</th><th>字数</th><th>分数</th></tr>${itemRows}</table></details>`
+      : '';
     if (out) out.innerHTML = `<div class="muted" style="font-size:12px">约 ${d.chars || 0} 字 / ${d.approx_tokens || 0} tokens · 记忆 ${esc(JSON.stringify(d.memory_ids || []))} · 主题 ${esc(JSON.stringify(d.topic_ids || []))} · 共享 ${esc(JSON.stringify(d.shared_ids || []))}${d.relationship ? ' · 关系：' + esc(d.relationship) : ''}</div>
-      <pre class="dtext" style="margin-top:6px;max-height:320px;overflow:auto">${esc(d.text || '（无注入内容）')}</pre>`;
+      <pre class="dtext" style="margin-top:6px;max-height:320px;overflow:auto">${esc(d.text || '（无注入内容）')}</pre>${detail}`;
   } catch(e){ if (out) out.innerHTML = '<span class="err">预览失败：' + esc(e.message) + '</span>'; toast('预览失败：' + e.message, true); }
   if (btn) btn.disabled = false;
 }
@@ -3393,12 +3415,22 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         elif mem_view == "expired":
             memory_items = [
                 m for m in memory_obj.list_memories(insight_group, include_expired=True, limit=200)
-                if m.get("expired")
+                if m.get("expired") and not m.get("superseded_by")
             ]
         elif mem_view == "deleted":
             memory_items = memory_obj.list_memories(insight_group, deleted_only=True, limit=100)
+        elif mem_view == "superseded":
+            memory_items = [
+                m for m in memory_obj.list_memories(
+                    insight_group, include_expired=True, include_superseded=True, limit=200
+                )
+                if m.get("superseded_by")
+            ]
         else:
-            memory_items = memory_obj.list_memories(insight_group, include_expired=True, include_deleted=True, limit=150)
+            memory_items = memory_obj.list_memories(
+                insight_group, include_expired=True, include_deleted=True,
+                include_superseded=True, limit=150,
+            )
     else:
         memory_items = []
     mem_rows = []
@@ -3408,15 +3440,19 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             flags.append("📌 置顶")
         if m.get("deleted"):
             flags.append("🗑️ 回收站")
+        elif m.get("superseded_by"):
+            flags.append("🔁 已被新版本覆盖")
         elif m.get("expired"):
             flags.append("⌛ 已过期")
         elif m.get("expiring_soon"):
             flags.append("⏳ 即将过期")
-        flag_html = " ".join(f'<span class="pill {"warn" if ("过期" in f or "回收站" in f) else "off"}">{html.escape(f)}</span>' for f in flags)
+        flag_html = " ".join(f'<span class="pill {"warn" if ("过期" in f or "回收站" in f or "覆盖" in f) else "off"}">{html.escape(f)}</span>' for f in flags)
         if m.get("deleted"):
             ops_html = (
                 f'<button class="btn sm" onclick="memoryRestore({m["id"]},{group_json},this)">恢复</button>'
             )
+        elif m.get("superseded_by"):
+            ops_html = '<span class="muted" style="font-size:11px">历史记录</span>'
         else:
             ops_html = (
                 f'<button class="btn ghost sm" onclick="openMemoryEdit({m["id"]},{group_json})">编辑</button> '
@@ -3425,11 +3461,18 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
                 f'<button class="btn danger sm" onclick="insightsAction(\'memory.delete\',{{id:{m["id"]},group:{group_json}}},this)">删除</button>'
             )
         user_txt = f'<div class="muted" style="font-size:11px">{html.escape(str(m.get("user") or "")[-8:])}</div>' if m.get("user") else ""
+        ver_txt = f' v{html.escape(str(m.get("version")))}' if m.get("version") else ""
+        superseded_txt = ""
+        if m.get("superseded_by"):
+            superseded_txt = (
+                f'<div class="muted" style="font-size:11px;color:var(--warn)">'
+                f'{html.escape(str(m.get("superseded_reason") or "被新记忆覆盖"))} → #{int(m["superseded_by"])}</div>'
+            )
         mem_rows.append(
-            f'<tr><td><input type="checkbox" class="mem-check" value="{m["id"]}" {"disabled" if m.get("deleted") else ""}></td>'
+            f'<tr><td><input type="checkbox" class="mem-check" value="{m["id"]}" {"disabled" if (m.get("deleted") or m.get("superseded_by")) else ""}></td>'
             f'<td>#{m["id"]}</td>'
-            f'<td>{html.escape(MEM_KIND_LABEL.get(str(m.get("kind")), str(m.get("kind") or "")))}</td>'
-            f'<td>{html.escape(str(m["content"])[:240])} {flag_html}{user_txt}</td>'
+            f'<td>{html.escape(MEM_KIND_LABEL.get(str(m.get("kind")), str(m.get("kind") or "")))}{ver_txt}</td>'
+            f'<td>{html.escape(str(m["content"])[:240])} {flag_html}{user_txt}{superseded_txt}</td>'
             f'<td>{html.escape(str(m.get("source") or ""))}</td>'
             f'<td>{_ts(m.get("updated_ts") or 0)}</td>'
             f'<td style="white-space:nowrap">{ops_html}</td></tr>'
@@ -3442,13 +3485,18 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
             else f'{label} ({mem_stats.get("memories" if k == "active" else k, 0)})'
         )
         + "</a>"
-        for k, label in (("active", "生效中"), ("expired", "已过期"), ("deleted", "回收站"), ("all", "全部"))
+        for k, label in (
+            ("active", "生效中"), ("expired", "已过期"), ("superseded", "已被覆盖"),
+            ("deleted", "回收站"), ("all", "全部"),
+        )
     )
     user_stats = memory_obj.list_user_stats(insight_group, limit=20) if memory_obj is not None and insight_group else []
     user_rows = "".join(
         f'<tr><td>…{html.escape(str(u.get("user") or "")[-8:])}</td><td>{html.escape(str(u.get("relation") or ""))}</td>'
         f'<td>{u.get("msg_count", 0)}</td><td>{_ts(u.get("last_ts") or 0)}</td>'
-        f'<td>{html.escape(str(u.get("notes") or "")[:120])}</td></tr>'
+        f'<td>{html.escape(str(u.get("notes") or "")[:120])}</td>'
+        f'<td><button class="btn danger sm" onclick="insightsAction(\'memory.forget_user\','
+        f'{{group:{group_json},user:{json.dumps(str(u.get("user") or ""))}}},this)">清除个人记忆</button></td></tr>'
         for u in user_stats
     )
     shared_items = memory_obj.list_shared_memories(100) if memory_obj is not None else []
@@ -3481,8 +3529,8 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
         '</div>'
         + '<div class="panel"><div class="panel-head"><div><h2>群友画像</h2>'
         '<p>根据群消息自动累计的发言数、关系与备注；可用于排查冷启动/老熟人差异。</p></div></div>'
-        '<table class="compact"><tr><th>群友</th><th>关系</th><th>发言数</th><th>最近发言</th><th>备注</th></tr>'
-        + (user_rows or '<tr><td colspan=5 class="muted">这个群还没有用户画像</td></tr>')
+        '<table class="compact"><tr><th>群友</th><th>关系</th><th>发言数</th><th>最近发言</th><th>备注</th><th>操作</th></tr>'
+        + (user_rows or '<tr><td colspan=6 class="muted">这个群还没有用户画像</td></tr>')
         + '</table></div>'
         + '<div class="panel"><div class="panel-head"><div><h2>跨群共享知识</h2>'
         '<p>例如通用安装步骤、产品常识。所有群可见；写入时会自动移除 openid、QQ/手机号、@昵称等隐私。</p></div></div>'
@@ -3510,16 +3558,40 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
                 conflicts = memory_obj.find_conflicts(insight_group, c["content"])
             except Exception:
                 conflicts = []
-        conflict_html = (
-            f'<div class="muted" style="font-size:11px;color:var(--warn)">可能冲突：'
-            + html.escape(" / ".join(str(x["content"])[:60] for x in conflicts[:2]))
-            + "</div>"
-            if conflicts
-            else ""
-        )
+        conflicts = list(c.get("conflicts") or [])
+        if not conflicts and memory_obj is not None:
+            try:
+                conflicts = memory_obj.find_conflicts(insight_group, c["content"])
+            except Exception:
+                conflicts = []
+        conflict_lines = []
+        for x in conflicts[:3]:
+            relation = str(x.get("relation") or "")
+            tag = f"[{relation}] " if relation else ""
+            sem = f"（语义 {x.get('semantic')}）" if x.get("semantic") is not None else ""
+            conflict_lines.append(
+                f"{tag}#{x.get('id', '-')} {str(x.get('content') or '')[:60]}{sem}"
+                + (f"：{x.get('reason')}" if x.get("reason") else "")
+            )
+        if conflict_lines:
+            conflict_html = (
+                '<div class="muted" style="font-size:11px;color:var(--warn)">可能冲突/相似：'
+                + html.escape(" / ".join(conflict_lines))
+                + "</div>"
+            )
+        else:
+            conflict_html = ""
+        judge_html = ""
+        if c.get("judge_status"):
+            judge_html = (
+                f'<div class="muted" style="font-size:11px">冲突判断：{html.escape(str(c.get("judge_status")))}'
+                + (f" · {html.escape(str(c.get('judge_reason')))}" if c.get("judge_reason") else "")
+                + "</div>"
+            )
         candidate_rows.append(
             f'<tr><td>#{c["id"]}</td><td>{html.escape(str(c["content"])[:240])}'
-            f'<div class="muted" style="font-size:11px">{html.escape(str(c.get("reason") or ""))}</div>{conflict_html}</td>'
+            f'<div class="muted" style="font-size:11px">{html.escape(str(c.get("reason") or ""))}</div>'
+            f'{conflict_html}{judge_html}</td>'
             f'<td style="white-space:nowrap">'
             f'<button class="btn primary sm" onclick="insightsAction(\'memory.candidate_approve\','
             f'{{id:{c["id"]},group:{group_json}}},this)">通过</button> '
