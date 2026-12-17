@@ -42,7 +42,6 @@ SKIP_DIRS = {
     "__pycache__", ".worktree", ".mirror", ".cache", ".box-agent", ".box-agent-scratch",
     ".pytest_cache", ".zcode", "default-sources", "py-scripts", "park-sources",
     "research", "reverse", "smoke", "release", "screenshots", ".screenshots", ".tmp", "null",
-    "site", "tmp",
 }
 _IDENT_STOP = {
     "the", "and", "for", "not", "with", "this", "that", "from", "into", "true", "false",
