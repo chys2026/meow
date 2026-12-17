@@ -165,6 +165,8 @@ def _emoji_fallback(cluster: str) -> str:
     for key in (cluster, cluster.replace("\ufe0f", ""), cluster[0]):
         if key in EMOJI_MAP:
             return EMOJI_MAP[key]
+    if "\u20e3" in cluster:
+        return cluster[0]  # 键帽退化成 1/#/*
     return ""
 
 
@@ -194,6 +196,9 @@ def _glyph_missing(font, ch: str) -> bool:
 
 def _cluster_regular_ok(cluster: str, font) -> bool:
     """emoji 序列是否可完全交给普通字体渲染（跳过变体/ZWJ/肤色等组合符）。"""
+    if "\u20e3" in cluster:
+        # 键帽 1️⃣ 的 U+20E3 普通字体没有字形，交给 emoji 字体或退化回基础字符
+        return False
     for ch in cluster:
         if _is_emoji_modifier(ch) or ch in ("\ufe0e", "\ufe0f"):
             continue

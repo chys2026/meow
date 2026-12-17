@@ -150,6 +150,12 @@ class RenderTest(unittest.TestCase):
         self.assertIn("✅", safe)
         runs = render._runs("热 🥵 啊", font, font, font, font, emoji_bank=bank)
         self.assertTrue(any(r.emoji for r in runs))
+        # 键帽 1️⃣ 不能被普通字体拆成 1 + 缺字
+        self.assertFalse(render._cluster_regular_ok("1️⃣", font))
+        if bank.supports("1️⃣"):
+            self.assertIn("1️⃣", render._prepare_text("1️⃣", font, bank))
+        else:
+            self.assertEqual(render._prepare_text("1️⃣", font, bank), "1")
         png = self._render("确实热 🥵 开个空调 ☀️\n\n1. 第一步 🚀\n\n参考：\n1. 文档\nhttps://a.test/x")
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
 
