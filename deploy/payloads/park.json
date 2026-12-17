@@ -31,6 +31,8 @@
     "park-host.js",
     "hgx-engine.js",
     "hgx-host.js",
+    "hpp-engine.js",
+    "hpp-host.js",
     "sync-http.js",
     "sync-http-worker.js"
   ],
@@ -40,6 +42,8 @@
     "park-host.js",
     "hgx-engine.js",
     "hgx-host.js",
+    "hpp-engine.js",
+    "hpp-host.js",
     "sync-http.js",
     "sync-http-worker.js",
     "package.json"

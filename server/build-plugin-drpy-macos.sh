@@ -27,7 +27,8 @@ find "$OUT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || 
 
 # 打包后自检：这些文件少一个，drpy 都可能启动崩溃或整类源失效。
 for f in server.js worker.js host.js sync-http.js sync-http-worker.js \
-         park-engine.js park-host.js hgx-engine.js hgx-host.js; do
+         park-engine.js park-host.js hgx-engine.js hgx-host.js \
+         hpp-engine.js hpp-host.js; do
     [ -f "$OUT/$f" ] || { echo "drpy 插件缺 $f" >&2; exit 1; }
 done
 

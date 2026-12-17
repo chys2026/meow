@@ -24,7 +24,8 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $required = @('server.js', 'worker.js', 'host.js',
               'sync-http.js', 'sync-http-worker.js',
               'park-engine.js', 'park-host.js',
-              'hgx-engine.js', 'hgx-host.js')
+              'hgx-engine.js', 'hgx-host.js',
+              'hpp-engine.js', 'hpp-host.js')
 
 # ★ 不再手写“要复制哪些文件”的清单：整棵源码树复制，只排除测试/本机依赖/缓存。
 #   2026-12-12 的 0.9.26 事故就是清单漏了 sync-http*.js；只要新增文件还在

@@ -26,6 +26,8 @@
     "park-host.js",
     "hgx-engine.js",
     "hgx-host.js",
+    "hpp-engine.js",
+    "hpp-host.js",
     "package.json",
     "package-lock.json",
     "manifest.json"
@@ -40,6 +42,8 @@
     "park-host.js",
     "hgx-engine.js",
     "hgx-host.js",
+    "hpp-engine.js",
+    "hpp-host.js",
     "package.json",
     "package-lock.json"
   ],
@@ -53,6 +57,8 @@
     "park-host.js",
     "hgx-engine.js",
     "hgx-host.js",
+    "hpp-engine.js",
+    "hpp-host.js",
     "lib/*",
     "package.json",
     "package-lock.json"

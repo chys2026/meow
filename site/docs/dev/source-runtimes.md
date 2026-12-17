@@ -83,13 +83,16 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 
 和 `var rule` 的声明式规则不等价，不能做格式转换 —— 这一点和当年 Park 的结论相同。
 
-### 1.3 前缀用 `hgx:`，不用 `hpp:`
+### 1.3 前缀：`hgx:`（HGhubX v1）与 `hpp:`（HPP）
 
-`HPP` 在本仓库已指 Hentai-Park 插件（见 [配置系统](./config-system.md) 与 Fongmi 交接文档），
+`hgx:` = HGhubX v1 源包（`{schemaVersion,manifest,code}`，单包一源），引擎文件
+`hgx-engine.js` / `hgx-host.js`，源目录 `hgx-sources`，配置字段 `hgxSources`，
+移动端地址键 `hgxRuntimeAddr`。
 
-再用 `hpp:` 会歧义。统一用 `hgx:`（HGhubX），引擎文件 `hgx-engine.js` / `hgx-host.js`，
-
-源目录 `hgx-sources`，配置字段 `hgxSources`，移动端地址键 `hgxRuntimeAddr`。
+`hpp:` = HGhub Plugin Protocol（Minireel/HGhub 的 HPP 1.0，单文件 ES 模块：
+`export const meta` + `export default function (hg)`，能力是异步的）。2026-12-17 接入：
+引擎文件 `hpp-engine.js` / `hpp-host.js`，源目录 `hpp-sources`，配置字段 `hppSources`；
+与 `hgx:` 共用同一份运行时与回落顺序（`hgxRuntimeAddr` → `drpyRuntimeAddr` → `jsRuntime`）。
 
 ## 二、现状盘点（1.5.8）
 

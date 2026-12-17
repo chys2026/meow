@@ -6511,7 +6511,9 @@ public class ApiServer {
                 // Hentai-Park 源（drpy 内置 Park 引擎）：`park:<key>` 指源镜像上的 <key>.js
                 || a.startsWith("park:")
                 // HGhubX v1 源包（drpy 内置 HGhubX 引擎）：`hgx:<manifest.id>`
-                || a.startsWith("hgx:");
+                || a.startsWith("hgx:")
+                // HPP 插件（HGhub Plugin Protocol，drpy 内置 HPP 引擎）：`hpp:<meta.id>`
+                || a.startsWith("hpp:");
     }
 
     /**
@@ -7205,11 +7207,13 @@ public class ApiServer {
             if (parkBase.isEmpty()) parkBase = jsBase;
         }
         /*
-         * HGhubX 同样随 drpy 走；移动端把 hgxRuntimeAddr 指到 node 载荷（19332）。
+         * HGhubX / HPP 同样随 drpy 走；移动端把 hgxRuntimeAddr 指到 node 载荷（19332）。
          * 不配时回落 jsRuntime —— 但 QuickJS 跑不了带同步 HTTP 的包，所以
          * TV/iOS 的网关必须写这个键（见 GatewayServer.ensureParkRuntime）。
+         * hpp:（HGhub Plugin Protocol）与 hgx: 走同一份运行时与同一套回落顺序。
          */
-        boolean isHgx = api != null && api.trim().toLowerCase().startsWith("hgx:");
+        boolean isHgx = api != null && (api.trim().toLowerCase().startsWith("hgx:")
+                || api.trim().toLowerCase().startsWith("hpp:"));
         // 同 park：先 drpy，再 jsRuntime（iOS 的 jsRuntime 是 pyrt，跑不了 hgx 引擎）
         String hgxBase = "";
         if (isHgx) {
@@ -20115,6 +20119,42 @@ public class ApiServer {
         }
     }
 
+    /**
+     * 同步 HPP 插件：{base}/index.json 列 {@code <id>.js} 文件名，逐个拉到 {appData}/hpp-sources。
+     *
+     * <p>与 Park / HGhubX 同一套语义（源服务提供、客户端落盘、重导即更新）。
+     * 只做最轻的静态校验：必须同时含 {@code export const meta} 与 {@code export default}
+     * （HPP 插件是单文件 ES 模块）；单个坏文件只跳过，不阻断导入。
+     */
+    private static int syncHppSources(String base, List<String> proxies) {
+        int ok = 0;
+        try {
+            String b = base.trim().replaceAll("/$", "");
+            String idx = fetchTextAccel(b + "/index.json", 15000, proxies);
+            if (idx == null || idx.trim().isEmpty()) return 0;
+            JSONArray files = new JSONArray(idx);
+            java.io.File dir = core.DataPaths.file("hpp-sources");
+            if (!dir.isDirectory() && !dir.mkdirs()) return 0;
+            for (int i = 0; i < files.length(); i++) {
+                String name = files.optString(i, "").trim();
+                // 文件名白名单：<id>.js（id 可含点，如 bfzy.source）
+                if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.js")) continue;
+                String txt = fetchTextAccel(b + "/" + name, 20000, proxies);
+                if (txt == null || txt.trim().isEmpty()) continue;
+                if (!txt.contains("export const meta") || !txt.contains("export default")) {
+                    core.LogBuffer.warn("import", "hpp 插件 " + name + " 跳过：缺少 export const meta / export default");
+                    continue;
+                }
+                java.nio.file.Files.write(new java.io.File(dir, name).toPath(),
+                        txt.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                ok++;
+            }
+        } catch (Throwable t) {
+            core.LogBuffer.warn("import", "hpp-sources 同步失败：" + t);
+        }
+        return ok;
+    }
+
     /** 原子写缓存：先写 .tmp 再改名，避免半份 JSON 把列表读坏。 */
     private static void depotCacheWrite(JSONObject o) {        try {
             java.io.File f = core.DataPaths.file(DEPOT_CACHE);
@@ -20325,7 +20365,7 @@ public class ApiServer {
                     || !doc.optString("spiderJvm", "").trim().isEmpty();
             o.put("ownSpider", ownSpider);
             java.util.Set<String> known = jarSpiderClasses();
-            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0;
+            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0;
             for (int i = 0; i < sites.length(); i++) {
                 JSONObject s = sites.optJSONObject(i);
                 if (s == null) continue;
@@ -20345,6 +20385,10 @@ public class ApiServer {
                 }
                 if (apiLow.startsWith("hgx:")) {
                     hgx++;
+                    continue;
+                }
+                if (apiLow.startsWith("hpp:")) {
+                    hpp++;
                     continue;
                 }
                 if (apiLow.endsWith(".py")) {
@@ -20393,6 +20437,7 @@ public class ApiServer {
             o.put("scriptPy", scriptPy);
             o.put("park", park);
             o.put("hgx", hgx);
+            o.put("hpp", hpp);
             /*
              * 本端能不能解加密源包：iOS 恒 false（见 Jars.guardSupported）。
              * 前端/文案据此把「本端不支持」和「源包坏了」分开说。
@@ -20414,15 +20459,15 @@ public class ApiServer {
             boolean rtPy = rtUp && scriptPy > 0
                     && (runtimeSupportsPy() || pyRuntimeUsable());
             /*
-             * park:/hgx: 只认 Node 引擎（判据见 nodeEngineUsable）。
+             * park:/hgx:/hpp: 只认 Node 引擎（判据见 nodeEngineUsable）。
              * 以前这两类根本没进统计，摊上"四个桶全 0"就被读成"仓坏了"。
              */
-            boolean engineUp = (park > 0 || hgx > 0) && nodeEngineUsable();
+            boolean engineUp = (park > 0 || hgx > 0 || hpp > 0) && nodeEngineUsable();
             o.put("runtime", rtUp ? "up" : (script > 0 ? "down" : "na"));
             o.put("runtimePy", rtUp ? (rtPy ? "yes" : "no") : "unknown");
-            o.put("nodeEngine", (park + hgx) > 0 ? (engineUp ? "up" : "down") : "na");
+            o.put("nodeEngine", (park + hgx + hpp) > 0 ? (engineUp ? "up" : "down") : "na");
             int scriptUsable = rtUp ? (script - scriptPy) + (rtPy ? scriptPy : 0) : 0;
-            int engineUsable = engineUp ? park + hgx : 0;
+            int engineUsable = engineUp ? park + hgx + hpp : 0;
             int usable = inJar + dir + scriptUsable + engineUsable;
             /*
              * 给人看的一句话。用户不需要知道 csp_ 是什么，只需要知道
@@ -20434,7 +20479,7 @@ public class ApiServer {
              *   hintDetail = 长解释，留给 title
              */
             o.put("usable", usable);
-            int needNode = (engineUp ? 0 : park + hgx) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
+            int needNode = (engineUp ? 0 : park + hgx + hpp) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
             int needPy = rtUp ? (rtPy ? 0 : scriptPy) : scriptPy;
             /*
              * 本机现用 jar 覆盖不到的类：切到这个仓会换成它自带的源包。
@@ -20462,7 +20507,7 @@ public class ApiServer {
             if (needNode > 0) gaps.add(needNode + " 站缺 Node 运行时");
             if (needPy > 0) gaps.add(needPy + " 站缺 Python 运行时");
             boolean nothingKnown = known == null && csp > 0
-                    && dir == 0 && script == 0 && park == 0 && hgx == 0;
+                    && dir == 0 && script == 0 && park == 0 && hgx == 0 && hpp == 0;
             if (nothingKnown) {
                 // 本机没有内置 jar，也没有任何能直接判定的站：老实说"不知道"
                 o.put("hint", "判断不了（缺源包）");
@@ -21184,9 +21229,10 @@ public class ApiServer {
                 // ★ park: 是"运行时里的源 key"，不是相对路径 —— 补全会把它拼到
                 //   config 地址上（实测 18no 导入后变成
                 //   http://host/packs/18no/park:xhamster，CMS 分支 404）。
-                //   hgx: 同理（它是包 id，源包由 syncHgxSources 落到 hgx-sources）。
+                //   hgx: 同理（它是包 id，源包由 syncHgxSources 落到 hgx-sources）；
+                //   hpp: 同理（插件 id，插件由 hpp-sources 落盘）。
                 if (!api.startsWith("http") && !api.startsWith("js:") && !api.startsWith("park:")
-                        && !api.startsWith("hgx:")) {
+                        && !api.startsWith("hgx:") && !api.startsWith("hpp:")) {
                     api = resolveUrl(configBase, api);
                 }
             } else if (api.startsWith("node:")) {
@@ -21577,6 +21623,16 @@ public class ApiServer {
             if (!hgxSrc.isEmpty()) {
                 int nHgx = syncHgxSources(hgxSrc, proxies);
                 core.LogBuffer.info("import", "hgx-sources 同步 " + nHgx + " 个包 ← " + hgxSrc);
+            }
+
+            /*
+             * HPP 插件（HGhub Plugin Protocol）：与 hgxSources 平级的 hppSources。
+             * 插件是单文件 ES 模块，由导入期落到 {appData}/hpp-sources，站点的 api 是 `hpp:<meta.id>`。
+             */
+            String hppSrc = doc.optString("hppSources", "").trim();
+            if (!hppSrc.isEmpty()) {
+                int nHpp = syncHppSources(hppSrc, proxies);
+                core.LogBuffer.info("import", "hpp-sources 同步 " + nHpp + " 个插件 ← " + hppSrc);
             }
 
             // 重建站点表。loadMultiInstances 只在 main() 里跑一次，导入后必须再跑，
