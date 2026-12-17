@@ -35,6 +35,12 @@ describe('玻璃材质分级', () => {
     expect(tokens).toContain('.glass-dialog::before {\n    opacity: 1;')
   })
 
+  it('添加片库弹框单独加厚一档（0.96），不拉高全局弹层', () => {
+    expect(tokens).toContain('.glass-dialog.glass-dialog-dense::before')
+    expect(tokens).toContain('opacity: 0.96')
+    expect(libraryDlg).toContain('glass-dialog glass-dialog-dense')
+  })
+
   it('三个内容弹层用同一个类，不再各自写实底/透明度', () => {
     for (const [name, src] of [
       ['SourceConfigDialog', sourceDlg],
