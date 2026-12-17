@@ -770,7 +770,25 @@ function onSearchClick(ev: MouseEvent) {
   if (v.trim()) submit()
 }
 
+/**
+ * 离开搜索页去详情时主动释放页面级返回钩子。
+ *
+ * <p>踩过（2026-12-17 用户报「搜索页进详情后要按两次返回」）：`__meowTvPageBack`
+ * 是全局单例，正常由 onBeforeUnmount 清理；但 Vue 路由切换是异步的，详情页
+ * 先挂载、搜索页后卸载时，第一下返回可能仍打到已不可见的搜索页处理器
+ * （它只认 `!idle`，会把返回吃掉并改写搜索词）。这里在导航前显式释放，
+ * 卸载时的那次清理继续保留（幂等）。
+ */
+function releaseTvPageBack() {
+  const w = window as unknown as { __meowTvPageBack?: () => boolean }
+  if (w.__meowTvPageBack === handleTvBackHere) {
+    w.__meowTvPageBack = undefined
+    window.dispatchEvent(new Event('meow:tv-pageback'))
+  }
+}
+
 function openHit(h: Hit) {
+  releaseTvPageBack()
   router.push({
     name: 'detail',
     params: { site: h.site, id: h.vod_id },
@@ -806,6 +824,8 @@ watch(
  * 搜索页」。原来一按返回就整页退掉，用户想改个词得重新进来。
  */
 function handleTvBackHere(): boolean {
+  // 只在搜索页生效：万一有卸载时序残留，也不能在详情页吃掉返回
+  if (route.name !== 'search') return false
   if (!idle.value) {
     keyword.value = ''
     void router.replace({ name: 'search' })

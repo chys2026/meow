@@ -39,7 +39,8 @@ for f in package.json package-lock.json; do
   [ -f "$OUT/$f" ] || { echo "[drpy] 载荷缺 $f" >&2; exit 2; }
 done
 for f in server.js worker.js host.js sync-http.js sync-http-worker.js \
-         park-engine.js park-host.js hgx-engine.js hgx-host.js; do
+         park-engine.js park-host.js hgx-engine.js hgx-host.js \
+         hpp-engine.js hpp-host.js; do
   [ -f "$OUT/$f" ] || { echo "[drpy] 载荷缺 $f" >&2; exit 2; }
 done
 

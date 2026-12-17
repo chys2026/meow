@@ -27,19 +27,15 @@ const emit = defineEmits<{
   (e: 'saved'): void
 }>()
 
-/** 存盘类型。本地目录与 Alist 本轮未实现，标为不可选而不是假装能用。 */
+/** 存盘类型。alist 走 Alist/OpenList 的 JSON 接口（不依赖它们可选开启的 WebDAV）。 */
 const TYPES = [
   { id: 'webdav', label: 'Webdav', hint: '群晖/威联通/Alist 自带的 WebDAV 接口' },
   { id: 'smb', label: 'SMB', hint: 'Windows 共享 / NAS 的 SMB 共享（smb://主机/共享名）' },
   { id: 'local', label: '本地目录', hint: '后端所在机器上的绝对路径' },
   {
     id: 'alist',
-    label: 'Alist网页',
-    disabled: true,
-    // Alist 自带 WebDAV 接口，用 Webdav 类型填 http://主机:5244/dav 现在就能用。
-    // 单独做一个"走 Alist JSON 接口"的类型没有额外收益，所以这里不实现，
-    // 但提示要指对路——写"排到下版"会让人一直等一个不会来的功能。
-    hint: '不需要单独的类型：Alist 自带 WEBDAV，请选「Webdav」填 http://主机:5244/dav',
+    label: 'Alist / OpenList',
+    hint: 'Alist 或 OpenList 的服务地址（如 http://192.168.1.19:5244）；用账号密码或后台令牌登录',
   },
 ]
 
@@ -53,6 +49,8 @@ const form = ref<{
   user: string
   pass: string
   domain: string
+  token: string
+  dirPass: string
 }>({
   name: '',
   base: '',
@@ -60,6 +58,8 @@ const form = ref<{
   user: '',
   pass: '',
   domain: '',
+  token: '',
+  dirPass: '',
 })
 const busy = ref(false)
 const msg = ref('')
@@ -110,10 +110,11 @@ const basePlaceholder = computed(() => {
   if (type.value === 'local') {
     return localBackend ? 'D:/影视  或  /mnt/media' : '服务器上的路径，例如 /vol02/1000-0-xxx/电影'
   }
+  if (type.value === 'alist') return 'http://192.168.1.19:5244'
   return 'http://192.168.1.19:5005/'
 })
 
-/** 只有 SMB/WebDAV 需要账号；本地目录留空即可 */
+/** SMB/WebDAV/Alist 都要账号或令牌（Alist 可留空走游客）；本地目录不需要 */
 const needsAuth = computed(() => type.value !== 'local')
 
 /**
@@ -135,6 +136,11 @@ function normalizeBase(raw: string): string {
     return v.replace(/\/+$/, '')
   }
   if (type.value === 'webdav') {
+    if (!/^https?:\/\//i.test(v)) v = 'http://' + v.replace(/^\/+/, '')
+    return v.replace(/\/+$/, '')
+  }
+  if (type.value === 'alist') {
+    // 服务地址就是首页地址（不用带 /dav 或 /api）；漏写协议补 http://
     if (!/^https?:\/\//i.test(v)) v = 'http://' + v.replace(/^\/+/, '')
     return v.replace(/\/+$/, '')
   }
@@ -170,6 +176,8 @@ const baseHint = computed(() => {
   }
   if (type.value === 'webdav')
     return '可只填 192.168.1.19:5005（自动补 http://）；群晖/威联通/Alist 填到 /dav 这一层'
+  if (type.value === 'alist')
+    return '填服务地址（不用带 /dav 或 /api），或直接粘贴 /s/<分享ID> 分享链接；根路径可写 /阿里云盘/电影 或留空'
   return ''
 })
 
@@ -384,12 +392,16 @@ async function lsNet(rel: string) {
   try {
     const r = await browseLibrary(
       {
+        // 编辑时把原 id 带上：密码/令牌留空由后端用已保存的值补（fillSecrets）
+        ...(editId.value ? { id: editId.value } : {}),
         type: type.value,
         base: pickerBase.value,
         root: '',
         user: form.value.user,
         domain: form.value.domain,
         ...(form.value.pass ? { pass: form.value.pass } : {}),
+        ...(form.value.token ? { token: form.value.token } : {}),
+        ...(form.value.dirPass ? { dirPass: form.value.dirPass } : {}),
       },
       rel,
     )
@@ -611,7 +623,8 @@ async function test() {
   msg.value = ''
   try {
     const r = await testLibrary({
-      id: 'probe',
+      // 编辑时用原 id（后端补已保存的密码/令牌）；新增用占位 id
+      id: editId.value || 'probe',
       name: form.value.name,
       type: type.value,
       base: form.value.base,
@@ -619,6 +632,8 @@ async function test() {
       root: form.value.root,
       domain: form.value.domain,
       ...(form.value.pass ? { pass: form.value.pass } : {}),
+      ...(form.value.token ? { token: form.value.token } : {}),
+      ...(form.value.dirPass ? { dirPass: form.value.dirPass } : {}),
     })
     msgOk.value = !!r.ok
     msg.value = r.ok ? `连接成功（根目录 ${r.entries ?? 0} 项）` : r.msg || '连接失败'
@@ -640,7 +655,7 @@ async function save() {
     const all = cur.libs || []
     // 编辑时保留原 id：id 变了后端会当成新增，旧条目还留在配置里
     const id = editId.value || 'lib' + Date.now().toString(36)
-    const item: Partial<LibraryInfo> & { pass?: string } = {
+    const item: Partial<LibraryInfo> & { pass?: string; token?: string; dirPass?: string } = {
       id,
       name: form.value.name || form.value.base,
       type: type.value,
@@ -649,8 +664,10 @@ async function save() {
       root: form.value.root,
       ...(form.value.domain ? { domain: form.value.domain } : {}),
     }
-    // 密码留空 = 不改。后端只在本字段出现时覆盖，所以空串绝不能发出去。
+    // 密码/令牌留空 = 不改。后端只在本字段出现时覆盖，所以空串绝不能发出去。
     if (form.value.pass) item.pass = form.value.pass
+    if (form.value.token) item.token = form.value.token
+    if (form.value.dirPass) item.dirPass = form.value.dirPass
     // 整表提交：编辑要把原条目替换掉，而不是再追加一条同 id 的
     const others = all.filter((x) => x.id !== id)
     await saveLibrary([...others, item])
@@ -738,6 +755,8 @@ onMounted(async () => {
       user: l.user || '',
       pass: '',
       domain: l.domain || '',
+      token: '',
+      dirPass: '',
     }
     stage.value = 'form'
     // 数据回来晚于 tv-nav 第一次落焦：再钉一次到名称输入框
@@ -770,7 +789,7 @@ onBeforeUnmount(() => {
         data-tv-scope
         role="dialog"
         aria-modal="true"
-        class="glass-dialog max-h-dialog-lg dialog-enter flex w-full max-w-[34rem] flex-col overflow-hidden rounded-panel border border-line-hover shadow-2xl"
+        class="glass-dialog glass-dialog-dense max-h-dialog-lg dialog-enter flex w-full max-w-[34rem] flex-col overflow-hidden rounded-panel border border-line-hover shadow-2xl"
         @click="tvInputDelegate"
       >
       <div class="flex shrink-0 items-center gap-2 border-b border-line px-4 py-3">
@@ -792,22 +811,15 @@ onBeforeUnmount(() => {
           <button
             v-for="(o, i) in TYPES"
             :key="o.id"
-            :ref="(el) => { if (i === 0 && !o.disabled) firstEl = el as HTMLElement | null }"
-            :data-tv-first="i === 0 && !o.disabled ? '' : null"
+            :ref="(el) => { if (i === 0) firstEl = el as HTMLElement | null }"
+            :data-tv-first="i === 0 ? '' : null"
             type="button"
-            class="w-full rounded-lg px-4 py-3 text-sm transition focus:outline-none"
-            :class="
-              o.disabled
-                ? 'cursor-not-allowed bg-card text-ink-3 opacity-60'
-                : 'bg-card text-ink hover:bg-card-hover focus:ring-2 focus:ring-accent'
-            "
-            :disabled="o.disabled"
+            class="w-full rounded-lg bg-card px-4 py-3 text-sm text-ink transition hover:bg-card-hover focus:outline-none focus:ring-2 focus:ring-accent"
             :title="o.hint"
-            @click="!o.disabled && pick(o.id)"
+            @click="pick(o.id)"
           >
             <!-- 后端不在本机时叫「服务器目录」：base 是后端那台机器上的路径 -->
             {{ o.id === 'local' && !localBackend ? '服务器目录' : o.label }}
-            <span v-if="o.disabled" class="ml-1.5 text-[11px] opacity-80">（下版）</span>
           </button>
         </div>
         <button
@@ -914,6 +926,30 @@ onBeforeUnmount(() => {
           </label>
         </div>
 
+        <!-- Alist/OpenList 令牌：与账号密码二选一；编辑时留空 = 用已保存的 -->
+        <label v-if="type === 'alist'" class="block">
+          <span class="text-xs text-ink-3">令牌（可选，填了就不必填账号密码）</span>
+          <input
+            v-model="form.token"
+            data-tv-input-owner
+            type="password"
+            :placeholder="isEdit ? '留空 = 不修改' : 'Alist/OpenList 后台「设置 → 其他」里的令牌'"
+            class="mt-1 w-full rounded-md border border-line bg-field px-3 py-2 font-mono text-sm outline-none focus:border-accent/60"
+          />
+        </label>
+
+        <!-- Alist/OpenList 加密目录的密码；与账号密码不是一回事 -->
+        <label v-if="type === 'alist'" class="block">
+          <span class="text-xs text-ink-3">目录密码（可选，留空 = 不修改）</span>
+          <input
+            v-model="form.dirPass"
+            data-tv-input-owner
+            type="password"
+            :placeholder="isEdit ? '留空 = 不修改' : '打开加密目录时的密码；公开目录留空'"
+            class="mt-1 w-full rounded-md border border-line bg-field px-3 py-2 text-sm outline-none focus:border-accent/60"
+          />
+        </label>
+
         <!-- 域只有 SMB 用得上：域账号填这里的 DOMAIN，用户名只写账号名 -->
         <label v-if="type === 'smb'" class="block">
           <span class="text-xs text-ink-3">域（可留空）</span>
@@ -937,7 +973,11 @@ onBeforeUnmount(() => {
             浏览…
           </button>
           <span class="text-[length:var(--fs-mini)] text-ink-3">
-            只填主机时先列共享；选中共享再列目录，选中目录会填到「根路径」
+            {{
+              type === 'smb'
+                ? '只填主机时先列共享；选中共享再列目录，选中目录会填到「根路径」'
+                : '填好地址与账号/令牌后可先浏览目录，选中目录会填到「根路径」'
+            }}
           </span>
         </div>
 
@@ -949,12 +989,12 @@ onBeforeUnmount(() => {
             rel="noopener"
             class="text-accent hover:underline"
           >查看《片库》说明</a>
-          （SMB 要写到共享名，WebDAV 填到 /dav 这一层）。
+          （SMB 要写到共享名，WebDAV 填到 /dav 这一层；Alist/OpenList 填服务地址）。
         </p>
 
         <p v-if="msg" class="text-xs" :class="msgOk ? 'text-ok' : 'text-hot'">{{ msg }}</p>
         <p class="text-[11px] leading-relaxed text-ink-3">
-          密码存在后端数据目录，不会显示回页面，也不会进 git。
+          密码与令牌存在后端数据目录，不会显示回页面，也不会进 git。
         </p>
 
         <div class="flex items-center gap-2 pt-1">

@@ -259,7 +259,7 @@ public final class LibraryRoutes {
                     Api.sendJson(ex, 403, "{\"code\":-1,\"msg\":" + JSONObject.quote(String.valueOf(e)) + "}");
                     return;
                 }
-            } else if ("smb".equals(ptype)) {
+            } else if ("smb".equals(ptype) || "alist".equals(ptype)) {
                 int gwPort = core.Transcode.apiPort;
                 if (gwPort <= 0) {
                     Api.sendJson(ex, 502, "{\"code\":-1,\"msg\":\"api port unknown\"}");
@@ -310,6 +310,42 @@ public final class LibraryRoutes {
          * 处理（走 /api/proxy/stream，302 与防盗链都由代理层负责）。
          * 必须在 libId 判空之前：它本身就带 lib+path。
          */
+        if ("search".equals(action)) {
+            String sLib = Api.trimToEmpty(q.get("lib"));
+            String sPath = Api.trimToEmpty(q.get("path"));
+            String wd = Api.trimToEmpty(q.get("wd"));
+            if (sLib.isEmpty() || wd.isEmpty()) {
+                Api.sendJson(ex, 400, "{\"code\":-1,\"msg\":\"lib and wd required\"}");
+                return;
+            }
+            JSONObject slib;
+            try {
+                slib = core.Library.findLib(sLib);
+            } catch (Exception e) {
+                slib = null;
+            }
+            if (slib == null) {
+                Api.sendJson(ex, 404, "{\"code\":-1,\"msg\":\"unknown library\"}");
+                return;
+            }
+            int limit = 80;
+            try {
+                limit = Integer.parseInt(Api.trimToEmpty(q.get("limit")));
+            } catch (Exception ignored) {
+            }
+            limit = Math.max(1, Math.min(limit, 200));
+            try {
+                Api.sendJson(ex, 200, searchWithTimeout(sLib, sPath, wd, limit).toString());
+            } catch (IllegalArgumentException e) {
+                Api.sendJson(ex, 400, new JSONObject().put("code", -1)
+                        .put("msg", String.valueOf(e.getMessage())).toString());
+            } catch (Exception e) {
+                Api.sendJson(ex, 200, new JSONObject().put("ok", false)
+                        .put("msg", core.Library.explain(e)).toString());
+            }
+            return;
+        }
+
         if ("strm".equals(action)) {
             String sLib = Api.trimToEmpty(q.get("lib"));
             String sPath = Api.trimToEmpty(q.get("path"));
@@ -398,6 +434,24 @@ public final class LibraryRoutes {
      * 不设上限就把请求线程一起挂死，用户在弹窗里看到的是"永远转圈"。
      * 超时回一句人话，比无限等待有用。
      */
+    /** 片库搜索加 12 秒上限：扫描兜底可能很慢，超时返回部分结果而不是挂死请求。 */
+    private static JSONObject searchWithTimeout(String libId, String rel, String wd, int limit)
+            throws Exception {
+        java.util.concurrent.Future<JSONObject> f = LS_POOL.submit(
+                () -> core.Library.search(libId, rel, wd, limit));
+        try {
+            return f.get(12, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            f.cancel(true);
+            return new JSONObject().put("ok", true).put("list", new JSONArray())
+                    .put("truncated", true).put("msg", "搜索超时，结果可能不完整");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable c = e.getCause();
+            if (c instanceof IllegalArgumentException) throw (IllegalArgumentException) c;
+            throw new Exception(c == null ? e : c);
+        }
+    }
+
     private static JSONObject lsWithTimeout(String rootId, String rel, boolean withFiles)
             throws Exception {
         java.util.concurrent.Future<JSONObject> f = LS_POOL.submit(
@@ -478,6 +532,10 @@ public final class LibraryRoutes {
             sendSmbLibraryFile(ex, lib, path);
             return;
         }
+        if ("alist".equals(libType)) {
+            sendAlistLibraryFile(ex, lib, path);
+            return;
+        }
         String url;
         try {
             url = core.Library.joinUrl(lib.optString("base", ""),
@@ -494,8 +552,6 @@ public final class LibraryRoutes {
             Api.sendJson(ex, 400, "{\"code\":-1,\"msg\":\"bad url\"}");
             return;
         }
-        String range = ex.getRequestHeaders().getFirst("Range");
-        if (range != null && !range.isEmpty()) rb.header("Range", range);
         String user = lib.optString("user", "");
         String pass = lib.optString("pass", "");
         if (!user.isEmpty() || !pass.isEmpty()) {
@@ -503,6 +559,19 @@ public final class LibraryRoutes {
                     .encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8));
             rb.header("Authorization", "Basic " + token);
         }
+        pipeUpstreamHttp(ex, rb);
+    }
+
+    /**
+     * 把上游 HTTP 文件流原样代理给客户端（Range / 206 / Content-Range 透传）。
+     *
+     * <p>WebDAV 与 Alist 共用：上游可能是 NAS 的 WebDAV，也可能是 Alist 的 /d/
+     * （它内部再 302 到网盘或自己吐流，OkHttp 跟随重定向时保留 Range）。
+     */
+    private static void pipeUpstreamHttp(HttpExchange ex, okhttp3.Request.Builder rb)
+            throws IOException {
+        String range = ex.getRequestHeaders().getFirst("Range");
+        if (range != null && !range.isEmpty()) rb.header("Range", range);
 
         okhttp3.Response resp;
         try {
@@ -543,6 +612,34 @@ public final class LibraryRoutes {
             } catch (Exception ignoredClose) {
             }
         }
+    }
+
+    /**
+     * Alist / OpenList 文件流：先现取 /d/&lt;path&gt;?sign=...（每次都要，sign 有时效），
+     * 再由后端代理并透传 Range。
+     *
+     * <p>为什么不让前端直接拿 /d/ 链接：① 浏览器直连 Alist 会撞 CORS（hls.js 等
+     * fetch 型播放器拿不到响应头）；② 开了签名校验的目录 sign 会过期，前端缓存
+     * 旧链接会 401；③ 内网 Alist 常只有 HTTP，同源代理也避免混合内容被浏览器拦。
+     */
+    public static void sendAlistLibraryFile(HttpExchange ex, JSONObject lib, String rel)
+            throws IOException {
+        String url;
+        try {
+            url = core.Library.alistFileUrl(lib, rel);
+        } catch (Exception e) {
+            Api.sendJson(ex, 502, "{\"code\":-1,\"msg\":"
+                    + JSONObject.quote(core.Library.explain(e)) + "}");
+            return;
+        }
+        okhttp3.Request.Builder rb;
+        try {
+            rb = new okhttp3.Request.Builder().url(url).get();
+        } catch (Exception e) {
+            Api.sendJson(ex, 400, "{\"code\":-1,\"msg\":\"bad url\"}");
+            return;
+        }
+        pipeUpstreamHttp(ex, rb);
     }
     /**
      * 本地目录里的文件。
@@ -946,6 +1043,16 @@ public final class LibraryRoutes {
                     return;
                 }
             }
+        } else if ("alist".equals(type)) {
+            // Alist 的 /d/ 地址要现取 sign、且可能 302 到网盘；交给内部回环流统一代理
+            //（Range 原样转发，ffmpeg seek 才有效），不把 token/sign 暴露给 ffmpeg 命令行。
+            int p = core.Transcode.apiPort;
+            if (p <= 0) {
+                Api.sendJson(ex, 502, "{\"code\":-1,\"msg\":\"api port unknown\"}");
+                return;
+            }
+            source = "http://127.0.0.1:" + p + "/api/library/stream?lib="
+                    + urlEnc(libId) + "&path=" + urlEnc(libPath);
         } else {
             Api.sendJson(ex, 400,
                     "{\"code\":-1,\"msg\":\"WebDAV 片库请直接用 src 传流地址\"}");

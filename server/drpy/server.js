@@ -310,6 +310,8 @@ function authorized(req) {
 const parkEngine = require('./park-engine')
 // HGhubX 引擎：包跟源链走（HGXRT_SOURCE_BASE / HGXRT_SOURCES），与 Park 共用进程
 const hgxEngine = require('./hgx-engine')
+// HPP 引擎（HGhub Plugin Protocol）：单文件 ES 模块，跟源链走（HPPRT_SOURCE_BASE / HPPRT_SOURCES）
+const hppEngine = require('./hpp-engine')
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now()
@@ -422,6 +424,26 @@ const server = http.createServer(async (req, res) => {
         console.log(`[drpy] hgx ${site}/${action} -> ${String(text).length}B`)
       }
       send(res, 200, text || '{}')
+      return
+    }
+    /*
+     * hpp: 前缀 = HGhub Plugin Protocol 插件（单文件 ES 模块，Minireel/HGhub 格式）。
+     * 与 park/hgx 一样不进 worker：插件代码要在引擎自己的 vm 上下文里跑（内部限时）。
+     * 错误自己兜成 {code:-1,msg}，避免落到下面的通用 catch 被打成 "drpy overloaded"。
+     */
+    if (api.startsWith('hpp:')) {
+      try {
+        const out = await hppEngine.handle(api.slice(4), action, body)
+        text = typeof out === 'string' ? out : JSON.stringify(out)
+        stat.ok++
+        if (process.env.DRPY_DEBUG === '1') {
+          console.log(`[drpy] hpp ${site}/${action} -> ${String(text).length}B`)
+        }
+        send(res, 200, text || '{}')
+      } catch (e) {
+        stat.failed++
+        send(res, 200, JSON.stringify({ code: -1, msg: String((e && e.message) || e) }))
+      }
       return
     }
     text = await runInWorker(api, ext, action, body)

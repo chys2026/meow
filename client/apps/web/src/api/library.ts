@@ -3,7 +3,7 @@ import { apiBase, isDesktop, request } from './index'
 /**
  * 本地 / NAS 片库的前端接口。
  *
- * 后端把 WebDAV 目录映射成「目录 → 文件」两级结构，不伪装成 spider 的五方法：
+ * 后端把 WebDAV / SMB / 本地 / Alist 目录映射成「目录 → 文件」两级结构，不伪装成 spider 的五方法：
  * 片库没有在线源那种 vod_id / play_from 语义，硬套会让播放页充满特判。
  * 浏览沿用同一套 UI，但数据从 `/api/library` 取。
  */
@@ -21,11 +21,19 @@ export interface LibraryEntry {
 export interface LibraryInfo {
   id: string
   name: string
-  /** webdav | smb | local（alist 尚未实现） */
+  /** webdav | smb | local | alist（alist = Alist / OpenList，走 JSON 接口） */
   type: string
   base: string
   user: string
   hasPass: boolean
+  /** Alist/OpenList 是否已保存令牌（真值不回显） */
+  hasToken?: boolean
+  /** Alist/OpenList 是否已保存加密目录密码（真值不回显） */
+  hasDirPass?: boolean
+  /** 仅在保存/测试/浏览的表单里提交；后端不回显 */
+  token?: string
+  /** Alist/OpenList 加密目录密码；仅在表单里提交，后端不回显 */
+  dirPass?: string
   root: string
   /** SMB 域账号的域；其它类型为空串 */
   domain?: string
@@ -68,6 +76,30 @@ export function fetchLibraryDir(lib: string, path: string): Promise<LibraryList>
   return req<LibraryList>(`/api/library?${q}`)
 }
 
+export interface LibrarySearchResult {
+  ok: boolean
+  msg?: string
+  list: LibraryEntry[]
+  truncated?: boolean
+  total?: number
+}
+
+/**
+ * 片库搜索：从 `path` 往下找文件名/目录名包含 `wd` 的条目。
+ *
+ * 后端优先用 AList 的搜索索引（一次请求），索引不可用/分享链接/其它类型
+ * 退化成有预算的逐层扫描，所以结果可能带 `truncated`（没扫完）。
+ */
+export function searchLibrary(
+  lib: string,
+  path: string,
+  wd: string,
+  limit = 80,
+): Promise<LibrarySearchResult> {
+  const q = new URLSearchParams({ action: 'search', lib, path, wd, limit: String(limit) })
+  return req<LibrarySearchResult>(`/api/library?${q}`)
+}
+
 /** 保存整个库列表（后端按 id 覆盖写）。 */
 export async function saveLibrary(libs: Partial<LibraryInfo>[]): Promise<boolean> {
   const r = await fetch(`${apiBase()}/api/library`, {
@@ -99,7 +131,7 @@ export async function testLibrary(
 }
 
 /**
- * 保存前浏览候选片库（#5）：SMB/WebDAV 填完地址先列目录再选 root。
+ * 保存前浏览候选片库（#5）：SMB/WebDAV/Alist 填完地址先列目录再选 root。
  * 失败返回 `{ok:false,msg}`（后端已翻译成中文成因），不抛异常。
  */
 export async function browseLibrary(

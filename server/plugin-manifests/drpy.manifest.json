@@ -23,7 +23,10 @@
     "PARKRT_SOURCES": "{appData}/data/park-sources",
     "_hgxrt_why": "HGhubX 源包目录与 storage 状态目录：包由 ApiServer.syncHgxSources 下到 {dataDir}/hgx-sources；状态必须持久（源自己写 KV），放 {appData}/data/hgx-state。",
     "HGXRT_SOURCES": "{appData}/data/hgx-sources",
-    "HGXRT_STATE": "{appData}/data/hgx-state"
+    "HGXRT_STATE": "{appData}/data/hgx-state",
+    "_hpprt_why": "HPP 插件目录与 storage 状态目录：插件由 ApiServer.syncHppSources 下到 {dataDir}/hpp-sources；状态必须持久（插件自己写 KV），放 {appData}/data/hpp-state。",
+    "HPPRT_SOURCES": "{appData}/data/hpp-sources",
+    "HPPRT_STATE": "{appData}/data/hpp-state"
   },
   "inject": {
     "target": "{appData}/data/policy.json",
