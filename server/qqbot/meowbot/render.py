@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
 log = logging.getLogger("meowbot.render")
 
@@ -58,8 +58,8 @@ REPO = "github.com/upchr/meow"
 CMD_RE = re.compile(r"^(docker|java|curl|pwsh|powershell|sudo|\./|adb|ffmpeg|git|uname)\b")
 NO_LINE_START = "，。、；：！？）」』】…"
 
-# 字体里没有彩色 emoji，直接画会变方框；常见表情先映射成字体支持的文字/符号，
-# 其余无法识别的 emoji 在 _font_safe_text 里按实际字形剔除，避免再出缺字方框。
+# 优先用彩色 emoji 字体（容器 Noto Color Emoji / 本地 Segoe UI Emoji）直接渲染；
+# 字体缺失或个别字形不支持时，再回退到下面的文本/符号映射，最后才剔除，保证不出方框。
 EMOJI_MAP = {
     "😮‍💨": "", "❤️": "♥", "❤": "♥",
     "🎉": "！", "🎊": "！", "💥": "！",
@@ -76,6 +76,20 @@ EMOJI_MAP = {
     "☀️": "", "☀": "", "🍧": "", "🥶": "",
 }
 
+EMOJI_CANDIDATES = (
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "C:/Windows/Fonts/seguiemj.ttf",
+)
+EMOJI_BITMAP_SIZES = (109, 128, 137, 160)
+_HAS_RAQM = bool(features.check("raqm"))
+
+_EMOJI_SINGLE = {
+    0x203C, 0x2049, 0x2122, 0x2139, 0x2194, 0x2195, 0x2196, 0x2197, 0x2198,
+    0x2199, 0x21A9, 0x21AA, 0x2328, 0x23CF, 0x24C2, 0x25AA, 0x25AB, 0x25B6,
+    0x25C0, 0x25FB, 0x25FC, 0x25FD, 0x25FE, 0x2934, 0x2935, 0x3030, 0x303D,
+    0x3297, 0x3299,
+}
+
 
 def _plain_emoji(text: str) -> str:
     for emoji, repl in EMOJI_MAP.items():
@@ -90,6 +104,276 @@ def _is_emoji_modifier(ch: str) -> bool:
         or 0x1F3FB <= cp <= 0x1F3FF
         or 0xE0020 <= cp <= 0xE007F
     )
+
+
+def _is_emoji_base(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x1F000 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or 0x2300 <= cp <= 0x23FF
+        or 0x2B00 <= cp <= 0x2BFF
+        or cp in _EMOJI_SINGLE
+    )
+
+
+def _emoji_cluster_at(text: str, i: int) -> tuple[str, int]:
+    """从 i 起取出一个完整 emoji 序列（含变体选择符/肤色/ZWJ 组合/国旗）。"""
+    n = len(text)
+    ch = text[i]
+    if ch in "#*0123456789" and text[i + 1 : i + 3] == "\ufe0f\u20e3":
+        return text[i : i + 3], i + 3
+    if not _is_emoji_base(ch):
+        return "", i
+    j = i + 1
+    if 0x1F1E6 <= ord(ch) <= 0x1F1FF and j < n and 0x1F1E6 <= ord(text[j]) <= 0x1F1FF:
+        return text[i : j + 1], j + 1
+    while j < n:
+        cp = ord(text[j])
+        if (
+            cp in (0xFE0E, 0xFE0F, 0x20E3)
+            or 0x1F3FB <= cp <= 0x1F3FF
+            or 0xE0020 <= cp <= 0xE007F
+        ):
+            j += 1
+            continue
+        if cp == 0x200D and j + 1 < n and _is_emoji_base(text[j + 1]):
+            j += 2
+            continue
+        break
+    return text[i:j], j
+
+
+def _emoji_parts(cluster: str) -> list[str]:
+    """不依赖 raqm 时 FreeType 不做 ZWJ/肤色整形，拆成可独立绘制的 emoji 逐段画。"""
+    if _HAS_RAQM:
+        return [cluster]
+    if "\u200d" not in cluster and not any(0x1F3FB <= ord(c) <= 0x1F3FF for c in cluster):
+        return [cluster]
+    parts: list[str] = []
+    for piece in cluster.split("\u200d"):
+        cleaned = "".join(
+            c for c in piece
+            if not (0x1F3FB <= ord(c) <= 0x1F3FF or 0xE0020 <= ord(c) <= 0xE007F)
+        )
+        if cleaned:
+            parts.append(cleaned)
+    return parts or [cluster]
+
+
+def _emoji_fallback(cluster: str) -> str:
+    for key in (cluster, cluster.replace("\ufe0f", ""), cluster[0]):
+        if key in EMOJI_MAP:
+            return EMOJI_MAP[key]
+    return ""
+
+
+def _missing_mask(font) -> bytes:
+    cached = getattr(font, "_meow_missing", None)
+    if cached is not None:
+        return cached
+    try:
+        mask = bytes(font.getmask("\U0010FFFF"))
+    except Exception:
+        mask = b""
+    try:
+        setattr(font, "_meow_missing", mask)
+    except Exception:
+        pass
+    return mask
+
+
+def _glyph_missing(font, ch: str) -> bool:
+    missing = _missing_mask(font)
+    try:
+        mask = bytes(font.getmask(ch))
+    except Exception:
+        mask = b""
+    return not mask or mask == missing
+
+
+def _cluster_regular_ok(cluster: str, font) -> bool:
+    """emoji 序列是否可完全交给普通字体渲染（跳过变体/ZWJ/肤色等组合符）。"""
+    for ch in cluster:
+        if _is_emoji_modifier(ch) or ch in ("\ufe0e", "\ufe0f"):
+            continue
+        if _glyph_missing(font, ch):
+            return False
+    return True
+
+
+class _EmojiFont:
+    """单个字号的彩色 emoji 字体。
+
+    COLR 字体（Segoe UI Emoji）直接按目标字号画；Noto Color Emoji 是 CBDT 位图字体，
+    Pillow/FreeType 只允许原生 109px，所以先按原生字号画成小图再缩放到目标字号。
+    """
+
+    def __init__(self, path: str, size: int):
+        self.path = path
+        self.size = size
+        self._patches: dict[str, Image.Image | None] = {}
+        self._support: dict[str, bool] = {}
+        self._scalable = True
+        self._native = size
+        self._font = None
+        try:
+            self._font = ImageFont.truetype(path, size)
+        except Exception:
+            for native in EMOJI_BITMAP_SIZES:
+                try:
+                    self._font = ImageFont.truetype(path, native)
+                    self._native = native
+                    self._scalable = False
+                    break
+                except Exception:
+                    continue
+            if self._font is None:
+                raise RenderError(f"无法加载 emoji 字体：{path}")
+        try:
+            self._missing = bytes(self._font.getmask("\U0010FFFF"))
+        except Exception:
+            self._missing = b""
+
+    def supports(self, text: str) -> bool:
+        hit = self._support.get(text)
+        if hit is not None:
+            return hit
+        ok = True
+        for part in _emoji_parts(text):
+            try:
+                mask = bytes(self._font.getmask(part))
+            except Exception:
+                mask = b""
+            if not mask or mask == self._missing:
+                ok = False
+                break
+        self._support[text] = ok
+        return ok
+
+    def getlength(self, text: str) -> float:
+        parts = _emoji_parts(text)
+        if self._scalable:
+            return float(sum(self._font.getlength(p) for p in parts))
+        scale = self.size / self._native
+        return float(sum(self._font.getlength(p) for p in parts) * scale)
+
+    def _patch(self, text: str) -> Image.Image | None:
+        if text in self._patches:
+            return self._patches[text]
+        pad = max(8, self._native // 8)
+        w = max(self._native, int(self._font.getlength(text)) + pad * 2)
+        h = self._native * 2
+        canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        try:
+            ImageDraw.Draw(canvas).text(
+                (pad, pad), text, font=self._font, fill=(255, 255, 255, 255), embedded_color=True
+            )
+        except Exception:
+            log.warning("emoji 绘制失败：%r", text, exc_info=True)
+            self._patches[text] = None
+            return None
+        box = canvas.getbbox()
+        if not box:
+            self._patches[text] = None
+            return None
+        patch = canvas.crop(box)
+        scale = self.size / self._native
+        patch = patch.resize(
+            (max(1, round(patch.width * scale)), max(1, round(patch.height * scale))),
+            Image.LANCZOS,
+        )
+        self._patches[text] = patch
+        return patch
+
+    def draw(self, img, draw, x: float, y: float, text: str, *, anchor: str = "ls", color=(0, 0, 0)) -> None:
+        cx = x
+        for part in _emoji_parts(text):
+            if self._scalable:
+                draw.text(
+                    (cx, y), part, font=self._font, fill=color, anchor=anchor, embedded_color=True
+                )
+                cx += self._font.getlength(part)
+                continue
+            patch = self._patch(part)
+            if patch is None:
+                continue
+            py = y - patch.height * 0.90 if anchor == "ls" else y
+            img.paste(patch, (int(round(cx)), int(round(py))), patch)
+            cx += self._font.getlength(part) * self.size / self._native
+
+
+class _EmojiBank:
+    """按字号复用彩色 emoji 字体（render_png 里正文/标题/参考等字号不同）。"""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._probe = _EmojiFont(path, BODY)
+        self._fonts: dict[int, _EmojiFont] = {BODY: self._probe}
+
+    def at(self, size: int) -> _EmojiFont:
+        size = int(size)
+        if size not in self._fonts:
+            try:
+                self._fonts[size] = _EmojiFont(self.path, size)
+            except Exception:
+                self._fonts[size] = self._probe
+        return self._fonts[size]
+
+    def supports(self, text: str) -> bool:
+        return self._probe.supports(text)
+
+
+def _load_emoji_bank() -> _EmojiBank | None:
+    for path in EMOJI_CANDIDATES:
+        if not Path(path).exists():
+            continue
+        try:
+            return _EmojiBank(path)
+        except Exception as exc:
+            log.warning("彩色 emoji 字体加载失败（%s）：%s", path, exc)
+    return None
+
+
+def _prepare_text(text: str, font, emoji_bank: _EmojiBank | None = None) -> str:
+    """渲染前文本清理：彩色 emoji 优先保留（交给 _EmojiFont 画）；普通字体本身
+    支持的文字/符号原样保留；两者都不支持时回退到 EMOJI_MAP 映射，仍不行才剔除。"""
+    if not text:
+        return text
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n\t":
+            out.append(ch)
+            i += 1
+            continue
+        if ch in " \u00a0":
+            if not (out and out[-1] == " "):
+                out.append(ch)
+            i += 1
+            continue
+        cluster, end = _emoji_cluster_at(text, i)
+        if cluster:
+            i = end
+            if _cluster_regular_ok(cluster, font):
+                out.append(cluster.replace("\ufe0f", ""))
+                continue
+            if emoji_bank is not None and emoji_bank.supports(cluster):
+                out.append(cluster)
+                continue
+            out.append(_emoji_fallback(cluster))
+            continue
+        if _is_emoji_modifier(ch):
+            i += 1
+            continue
+        if ch.isascii() or not _glyph_missing(font, ch):
+            out.append(ch)
+            i += 1
+            continue
+        out.append(EMOJI_MAP.get(ch, ""))
+        i += 1
+    return "".join(out)
 
 
 def _font_safe_text(text: str, font: ImageFont.FreeTypeFont) -> str:
@@ -152,6 +436,7 @@ class Run:
     font: ImageFont.FreeTypeFont
     color: tuple
     chip: bool = False
+    emoji: bool = False
 
 
 @dataclass
@@ -203,29 +488,64 @@ def _bold(draw, xy, text, font, fill) -> None:
 URL_RE = re.compile(r"https?://[^\s，。；）)]+")
 
 
-def _runs(text, base, mono, chip_font, chip_cjk):
+def _draw_run(img, draw, xy, tok: str, run: Run, *, anchor: str | None = None, bold: bool = False) -> None:
+    if run.emoji:
+        run.font.draw(img, draw, xy[0], xy[1], tok, anchor=anchor or "la", color=run.color)
+        return
+    draw.text(xy, tok, font=run.font, fill=run.color, anchor=anchor)
+    if bold:
+        draw.text((xy[0] + 1, xy[1]), tok, font=run.font, fill=run.color, anchor=anchor)
+
+
+def _emoji_split(text, base_font, color, *, chip: bool = False, emoji_bank=None) -> list[Run]:
+    """把文本切成普通 run 和彩色 emoji run；普通字体已支持的符号仍走普通字体。"""
+    if not text:
+        return []
+    if emoji_bank is None:
+        return [Run(text, base_font, color, chip=chip)]
+    runs: list[Run] = []
+    buf = ""
+    i = 0
+    while i < len(text):
+        cluster, end = _emoji_cluster_at(text, i)
+        if cluster and not _cluster_regular_ok(cluster, base_font) and emoji_bank.supports(cluster):
+            if buf:
+                runs.append(Run(buf, base_font, color, chip=chip))
+                buf = ""
+            ef = emoji_bank.at(int(getattr(base_font, "size", BODY)))
+            runs.append(Run(cluster, ef, color, chip=chip, emoji=True))
+            i = end
+            continue
+        buf += text[i]
+        i += 1
+    if buf:
+        runs.append(Run(buf, base_font, color, chip=chip))
+    return runs
+
+
+def _runs(text, base, mono, chip_font, chip_cjk, emoji_bank=None):
     out = []
     for i, part in enumerate(re.split(r"`([^`]+)`", text)):
         if not part:
             continue
         if i % 2 == 1:
             font = chip_font if all(ord(c) < 128 for c in part) else chip_cjk
-            out.append(Run(part, font, CHIP_INK, chip=True))
+            out.extend(_emoji_split(part, font, CHIP_INK, chip=True, emoji_bank=emoji_bank))
         else:
             # 行内链接用主题色标出来，避免和正文混在一起
             pos = 0
             for m in URL_RE.finditer(part):
                 if m.start() > pos:
-                    out.append(Run(part[pos : m.start()], base, INK))
-                out.append(Run(m.group(0), base, LINK_INK))
+                    out.extend(_emoji_split(part[pos : m.start()], base, INK, emoji_bank=emoji_bank))
+                out.extend(_emoji_split(m.group(0), base, LINK_INK, emoji_bank=emoji_bank))
                 pos = m.end()
             if pos < len(part):
-                out.append(Run(part[pos:], base, INK))
+                out.extend(_emoji_split(part[pos:], base, INK, emoji_bank=emoji_bank))
     return out
 
 
 def _tokens(run: Run):
-    if run.chip:
+    if run.chip or run.emoji:
         return [run.text]
     out, buf = [], ""
     for ch in run.text:
@@ -290,10 +610,11 @@ def _needs_cjk(text: str) -> bool:
     return any(ord(c) > 127 for c in (text or ""))
 
 
-def _code_runs(text: str, mono_font, cjk_font) -> list[Run]:
+def _code_runs(text: str, mono_font, cjk_font, emoji_bank=None) -> list[Run]:
     """代码块按 ASCII / 非 ASCII 切 run：英文保持等宽，中文用中文字体避免方框。"""
+    color = (55, 65, 81)
     if not _needs_cjk(text):
-        return [Run(text, mono_font, (55, 65, 81))]
+        return [Run(text, mono_font, color)]
     runs: list[Run] = []
     buf = ""
     ascii_part = None
@@ -303,10 +624,10 @@ def _code_runs(text: str, mono_font, cjk_font) -> list[Run]:
             buf += ch
             ascii_part = is_ascii
         else:
-            runs.append(Run(buf, mono_font if ascii_part else cjk_font, (55, 65, 81)))
+            runs.extend(_emoji_split(buf, mono_font if ascii_part else cjk_font, color, emoji_bank=emoji_bank))
             buf, ascii_part = ch, is_ascii
     if buf:
-        runs.append(Run(buf, mono_font if ascii_part else cjk_font, (55, 65, 81)))
+        runs.extend(_emoji_split(buf, mono_font if ascii_part else cjk_font, color, emoji_bank=emoji_bank))
     return runs
 
 
@@ -501,7 +822,7 @@ def parse(raw: str) -> list[Item]:
     return items
 
 
-def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
+def _build(items, fonts, url_fonts, url_cjk_fonts=None, emoji_bank=None) -> list[Block]:
     reg, mono, chip_font, chip_cjk, ref_reg, ref_mono, code_font, heading_font = fonts[:8]
     code_cjk_font = fonts[8] if len(fonts) > 8 else reg
     blocks: list[Block] = []
@@ -515,7 +836,7 @@ def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
             if blocks and blocks[-1].kind not in ("gap", "sep"):
                 blocks.append(Block("gap", height=HEAD_GAP))
             for line, _ in _wrap(
-                _runs(item.text, heading_font, mono, chip_font, chip_cjk), CONTENT_W
+                _runs(item.text, heading_font, mono, chip_font, chip_cjk, emoji_bank=emoji_bank), CONTENT_W
             ):
                 blocks.append(Block("heading", [line], height=56))
         elif item.kind == "url":
@@ -527,22 +848,26 @@ def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
                 else url_fonts
             )
             url_font, url_lines = _wrap_url_lines(item.text, CONTENT_W - 28, chosen_url_fonts)
+            url_blocks = []
+            for ln in url_lines:
+                runs = _emoji_split(ln, url_font, LINK_INK, emoji_bank=emoji_bank)
+                url_blocks.append([(r, r.text) for r in runs])
             blocks.append(
                 Block(
                     "url",
-                    [[(Run(ln, url_font, LINK_INK), ln)] for ln in url_lines],
+                    url_blocks,
                     height=len(url_lines) * URL_LH + 22,
                 )
             )
             if next_kind not in ("url", "gap", ""):
                 blocks.append(Block("gap", height=12))
         elif item.kind == "p":
-            for line, _ in _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W):
+            for line, _ in _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk, emoji_bank=emoji_bank), CONTENT_W):
                 blocks.append(Block("p", [line], height=LH))
         elif item.kind == "step":
             indent = 32 if item.number == "•" else 44
             for i, (line, _) in enumerate(
-                _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk), CONTENT_W - indent)
+                _wrap(_runs(item.text, reg, mono, chip_font, chip_cjk, emoji_bank=emoji_bank), CONTENT_W - indent)
             ):
                 blocks.append(Block("step", [line], item.number if i == 0 else "", LH, indent=indent))
             if next_kind == "step":
@@ -558,7 +883,7 @@ def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
             inner = CONTENT_W - indent - 40
             wrapped = []
             for raw in item.lines:
-                wrapped.extend(_wrap(_code_runs(raw, code_font, code_cjk_font), inner))
+                wrapped.extend(_wrap(_code_runs(raw, code_font, code_cjk_font, emoji_bank=emoji_bank), inner))
             blocks.append(
                 Block("code", [l for l, _ in wrapped], height=len(wrapped) * LH_CODE + 36, indent=indent)
             )
@@ -570,7 +895,9 @@ def _build(items, fonts, url_fonts, url_cjk_fonts=None) -> list[Block]:
             blocks.append(Block("sep", height=27))
             blocks.append(Block("refhead", height=LH_REF))
             for raw in item.lines:
-                runs = _runs(raw.replace("`", ""), ref_reg, ref_mono, ref_mono, ref_reg)
+                runs = _runs(
+                    raw.replace("`", ""), ref_reg, ref_mono, ref_mono, ref_reg, emoji_bank=emoji_bank
+                )
                 for run in runs:
                     run.color = (122, 132, 152)
                 for line, _ in _wrap(runs, CONTENT_W):
@@ -628,9 +955,9 @@ def render_png(
     reg_path = _pick(FONT_CANDIDATES, font_path)
     mono_path = _pick(MONO_CANDIDATES, mono_path)
 
-    body = _plain_emoji(text or "").strip()
     reg = _f(reg_path, BODY)
-    body = _font_safe_text(body, reg)
+    emoji_bank = _load_emoji_bank()
+    body = _prepare_text((text or "").strip(), reg, emoji_bank)
     title = ""
     if body.startswith("# "):
         first, _, rest = body.partition("\n")
@@ -653,6 +980,7 @@ def render_png(
         ),
         url_fonts,
         url_cjk_fonts,
+        emoji_bank,
     )
 
     header_h = 46
@@ -703,6 +1031,8 @@ def render_png(
     x0 = card_x + CARD_PAD_X
     if title:
         title_font = _f(reg_path, 38)
+        # 标题用固定普通字体绘制，emoji 走文字映射/剔除
+        title = _font_safe_text(_plain_emoji(title), title_font).strip()
         _bold(draw, (x0, y + 6), title, title_font, INK)
         y += title_h
     for block in blocks:
@@ -727,7 +1057,7 @@ def render_png(
             for line in block.lines:
                 tx = cx + 20
                 for run, tok in line:
-                    draw.text((tx, ty + (LH_CODE - CODE) // 2), tok, font=run.font, fill=run.color)
+                    _draw_run(img, draw, (tx, ty + (LH_CODE - CODE) // 2), tok, run)
                     tx += run.font.getlength(tok)
                 ty += LH_CODE
             y += block.height
@@ -738,8 +1068,7 @@ def render_png(
             base_y = y + 32
             for run, tok in line:
                 tw = run.font.getlength(tok)
-                draw.text((tx, base_y), tok, font=run.font, fill=HEAD_INK, anchor="ls")
-                draw.text((tx + 1, base_y), tok, font=run.font, fill=HEAD_INK, anchor="ls")
+                _draw_run(img, draw, (tx, base_y), tok, run, anchor="ls", bold=True)
                 tx += tw + (12 if run.chip else 0)
             y += block.height
             continue
@@ -752,7 +1081,7 @@ def render_png(
             for line in block.lines:
                 tx = x0 + 14
                 for run, tok in line:
-                    draw.text((tx, ty), tok, font=run.font, fill=run.color, anchor="ls")
+                    _draw_run(img, draw, (tx, ty), tok, run, anchor="ls")
                     tx += run.font.getlength(tok)
                 ty += URL_LH
             y += block.height
@@ -770,7 +1099,7 @@ def render_png(
             tw = run.font.getlength(tok)
             if run.chip:
                 draw.rounded_rectangle([tx - 6, base_y - BODY, tx + tw + 6, base_y + 8], radius=8, fill=CHIP_BG)
-            draw.text((tx, base_y), tok, font=run.font, fill=run.color, anchor="ls")
+            _draw_run(img, draw, (tx, base_y), tok, run, anchor="ls")
             tx += tw + (12 if run.chip else 0)
         y += block.height
 

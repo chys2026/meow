@@ -16,9 +16,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && apt-get install -y --no-install-recommends ripgrep ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-# 卡片字体：文泉驿 MicroHei（TTC，Apache-2.0）+ DejaVu Sans Mono（命令块）
+# 卡片字体：文泉驿 MicroHei（TTC，Apache-2.0）+ DejaVu Sans Mono（命令块）+ Noto Color Emoji（彩色 emoji）
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-wqy-microhei fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends fonts-wqy-microhei fonts-dejavu-core fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
 COPY server/qqbot/bot.py ./bot.py

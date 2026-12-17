@@ -130,6 +130,36 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("⚠", safe)
         self.assertNotIn("👍", safe)
 
+    def test_emoji_fallback_text_when_no_color_font(self):
+        font = render._f(FONT, 31)
+        safe = render._prepare_text("✅ 安装成功 ❌ 失败 ⚠️ 注意 👍 好用", font, None)
+        self.assertIn("√", safe)
+        self.assertIn("×", safe)
+        self.assertIn("注意", safe)
+        self.assertIn("赞", safe)
+        self.assertNotIn("✅", safe)
+
+    def test_color_emoji_kept_and_drawn_when_font_available(self):
+        bank = render._load_emoji_bank()
+        if bank is None:
+            self.skipTest("本机没有彩色 emoji 字体")
+        font = render._f(FONT, 31)
+        safe = render._prepare_text("确实热 ☀️ 开空调 🥵 ✅ 完成", font, bank)
+        self.assertIn("☀", safe)
+        self.assertIn("🥵", safe)
+        self.assertIn("✅", safe)
+        runs = render._runs("热 🥵 啊", font, font, font, font, emoji_bank=bank)
+        self.assertTrue(any(r.emoji for r in runs))
+        png = self._render("确实热 🥵 开个空调 ☀️\n\n1. 第一步 🚀\n\n参考：\n1. 文档\nhttps://a.test/x")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_render_without_emoji_font_still_works(self):
+        from unittest import mock
+
+        with mock.patch.object(render, "EMOJI_CANDIDATES", ()):
+            png = self._render("确实热 ☀️ 开个空调 🥵 ✅ 完成\n参考：\nhttps://a.test/x")
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
     def test_unsupported_emoji_removed_before_draw(self):
         # 模型输出常见彩色 emoji（如 🥵/☀️）字体缺字会画成方框；按字体字形剔除。
         font = render._f(FONT, 31)
