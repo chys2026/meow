@@ -3483,7 +3483,7 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
 
     # ---- Outbox / 任务中心 / 审计 ----
     ostats = outbox_obj.stats() if outbox_obj is not None else (snap.get("outbox") or {})
-    outbox_rows_src = outbox_obj.recent(20) if outbox_obj is not None else []
+    outbox_rows_src = outbox_obj.recent(20, only_pending=True) if outbox_obj is not None else []
     outbox_rows = "".join(
         f'<tr><td>#{o.get("id")}</td><td>{_ts(o.get("created_ts") or 0)}</td>'
         f'<td>{html.escape(_group_name(o.get("group") or "") or "-")}</td>'
@@ -3526,11 +3526,12 @@ def render_page(status, tab: str = "overview", params: dict | None = None) -> st
     )
     ops_section = (
         '<div class="panel"><div class="panel-head"><div><h2>补发队列（Outbox）</h2>'
-        f'<p>待补发 {int(ostats.get("pending") or 0)} · 死信 {int(ostats.get("dead") or 0)} · 已送达 {int(ostats.get("delivered") or 0)}。'
-        '模型/网关恢复后会自动补发；死信可在这里人工重试或丢弃。</p></div>'
+        f'<p>待补发 {int(ostats.get("pending") or 0)} · 死信 {int(ostats.get("dead") or 0)} · 24h 内已送达 {int(ostats.get("delivered") or 0)}。'
+        '发送前会先落盘一条记录，成功后标记已送达并保留 24h 留痕，所以数据库里能看到全部消息；'
+        '下面只列待补发/死信，正常已送达的不占队列。模型/网关恢复后自动补发；死信可人工重试或丢弃。</p></div>'
         '<div class="panel-actions"><button class="btn ghost sm" onclick="outboxRetry(0,this)">全部重试</button></div></div>'
         '<table class="compact"><tr><th>#</th><th>创建</th><th>群</th><th>问题</th><th>次数</th><th>状态</th><th>操作</th></tr>'
-        + (outbox_rows or '<tr><td colspan=7 class="muted">补发队列为空</td></tr>')
+        + (outbox_rows or '<tr><td colspan=7 class="muted">当前没有待补发或死信消息</td></tr>')
         + '</table></div>'
         + '<div class="panel"><div class="panel-head"><div><h2>任务中心</h2>'
         '<p>最近 30 条处理任务：正在回答、完成或失败都会记录，用来判断是否卡住/超时。</p></div></div>'

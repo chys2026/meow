@@ -227,9 +227,24 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
                 issues.append("语义复核异常率偏高 50%+")
             guard_fb = int(dash.get("faq_guard_fallback") or 0)
             if dash.get("total", 0) >= 5 and guard_fb >= 3 and (dash.get("faq_guard_fallback_rate") or 0) >= 0.3:
-                issues.append(
-                    f"FAQ 守门回退偏多 {guard_fb}/{dash.get('total')}（模型答案被固定卡片替换）"
+                # 只在近 3 小时仍有少量新回答且回退率仍高时才报“需要处理”；
+                # 否则 24h 窗口里的历史回退（例如部署修复前）只作为观察项，避免旧告警常驻。
+                recent_rows = metrics.recent_evals(limit=100, days=1)
+                cutoff = time.time() - 3 * 3600
+                recent = [r for r in recent_rows if float(r.get("ts") or 0) >= cutoff]
+                recent_fb = sum(
+                    1 for r in recent if "faq_guard_fallback" in (r.get("issues") or [])
                 )
+                if recent and recent_fb >= 1 and recent_fb / len(recent) >= 0.3:
+                    issues.append(
+                        f"FAQ 守门回退偏多：近3小时 {recent_fb}/{len(recent)}，"
+                        f"近24小时 {guard_fb}/{dash.get('total')}（模型答案被固定卡片替换）"
+                    )
+                else:
+                    warnings.append(
+                        f"近 24 小时有 {guard_fb}/{dash.get('total')} 次 FAQ 守门回退，"
+                        "但近 3 小时无新回退（属历史记录，继续观察）"
+                    )
         except Exception:
             pass
     engine = getattr(status, "engine", None)
