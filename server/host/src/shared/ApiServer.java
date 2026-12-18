@@ -2871,8 +2871,15 @@ public class ApiServer {
         if (cached != null) return cached;
         JSONObject e = new JSONObject();
         try {
-            String androidRelease = androidVersionRelease();
-            boolean android = !androidRelease.isEmpty();
+            String vm = sysProp("java.vm.name");
+            String vendor = sysProp("java.vendor");
+            /*
+             * 不能只靠 Class.forName("android.os.Build$VERSION") 判断是否 Android：
+             * PC 插件 fat jar / 依赖里可能带 android 桩类，桌面 HotSpot 也能反射成功，
+             * 把 Windows 误报成「Android 14」。必须以运行时本身为准（Dalvik/ART 或 The Android Project）。
+             */
+            boolean android = isAndroidRuntime(vm, vendor);
+            String androidRelease = android ? androidVersionRelease() : "";
             String osName = sysProp("os.name");
             if (android) {
                 e.put("os", "Android");
@@ -2892,9 +2899,7 @@ public class ApiServer {
             String javaVer = sysProp("java.version");
             if (javaVer.isEmpty() || "0".equals(javaVer)) javaVer = sysProp("java.vm.version");
             if (!javaVer.isEmpty()) e.put("java", javaVer);
-            String vendor = sysProp("java.vendor");
             if (!vendor.isEmpty()) e.put("javaVendor", vendor);
-            String vm = sysProp("java.vm.name");
             if (!vm.isEmpty()) e.put("vm", vm);
             e.put("deploy", android ? "embedded" : detectDeployKind());
         } catch (Throwable ignored) {
@@ -2902,6 +2907,14 @@ public class ApiServer {
         }
         BACKEND_ENV_CACHE = e;
         return e;
+    }
+
+    /** 运行时是不是 Android（Dalvik / ART / The Android Project）。 */
+    private static boolean isAndroidRuntime(String vmName, String vendor) {
+        String vm = String.valueOf(vmName == null ? "" : vmName).toLowerCase();
+        String vd = String.valueOf(vendor == null ? "" : vendor).toLowerCase();
+        return vm.contains("dalvik") || vm.equals("art") || vm.startsWith("art ")
+                || vd.contains("android");
     }
 
     /** Android 系统发行版本（Build.VERSION.RELEASE）；非 Android 返回空串。 */
