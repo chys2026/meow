@@ -538,6 +538,9 @@ export interface IosNativeClosed {
   ended: boolean
   /** 关掉原生后要跳去的路由（搜索/设置这类入口），空 = 不跳 */
   nav?: string
+  /** 原生播放失败时的稳定码/文案；正常退出为空 */
+  errorCode?: string
+  errorMessage?: string
 }
 
 /**
@@ -554,6 +557,8 @@ export function onIosNativeClosed(cb: (r: IosNativeClosed) => void): () => void 
       durationSec: Number(o.durationSec) || 0,
       ended: o.ended === true,
       nav: typeof o.nav === 'string' ? o.nav : '',
+      errorCode: typeof o.errorCode === 'string' ? o.errorCode : undefined,
+      errorMessage: typeof o.errorMessage === 'string' ? o.errorMessage : undefined,
     })
   }
   return () => {

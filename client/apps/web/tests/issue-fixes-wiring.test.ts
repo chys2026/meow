@@ -94,7 +94,7 @@ describe('#16：线路预检 + 看门狗分档 + 成功率排序', () => {
 
   it('前端预检只跳 dead，unknown（超时/老后端）继续播', () => {
     expect(API).toContain('export async function probeLine')
-    expect(PLAY).toContain("if (pf === 'dead')")
+    expect(PLAY).toContain("if (pf.state === 'dead')")
     // parse=1 的线路不预检（地址不是最终流）
     expect(PLAY).toContain('!needsParse(r)')
   })

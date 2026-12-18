@@ -331,6 +331,22 @@ export const RATE_RESTORE_BUFFER_SEC = 20    // 缓冲到 20 s 才恢复倍速
 - 改代理头：`proxyStream()`、后端白名单、`hopError` 文案要一起看。
   以上改完跑 `npx vitest run`。
 
+## 九、播放错误与日志/诊断契约（2026-12-18）
+
+- 统一对象：`playError.ts` 的 `PlayFailure`（`code/stage/source/httpStatus/retryable/userMessage/detail/line/traceId/actions`）。
+  主文案只读 `userMessage`；原始 `detail` 只进"技术详情"和复制诊断。
+- 错误码命名空间：`PLAY_RESOLVE_*`、`PLAY_PARSE_*`、`PLAY_PROBE_*`、`PLAY_HTTP_*`、`PLAY_HLS_*`、
+  `PLAY_MEDIA_*`、`PLAY_TRANSCODE_*`、`PLAY_NATIVE_*`、`PLAY_PROXY_FAKE`。
+- 502 只有带后端 `X-Meow-Fake-Stream: 1` 或 `fakeStream:true` 标记才判假流；普通 502 走上游/代理错误。
+- 错误页首屏展示错误码、trace 短 ID、平台/版本、线路、阶段与 HTTP 状态；`复制诊断` 生成
+  `meow.playFailure.v1` JSON（不含完整 URL/token）。`needsParser` 不再是覆盖真实错误的独立分支。
+- 线路尝试按 `site|vod|ep` 存 sessionStorage，自动换线只追加；手动重试/手动换线才重置。
+- 日志贯通：最终失败写 `logEvent('error','play',...)`（日志页可见）与
+  `reportClientLog('warn',...,'play')`（后端 `LogBuffer` 可见）；`play_fail` 事件带
+  `errorCode/stage/source/retryable/line/traceId/httpCode`，后端 `StateRoutes` 白名单落盘。
+  诊断包包含 `diag/player-events.jsonl` 末尾片段；日志页/诊断客户端快照合并持久化的 `netFail`。
+- 新增错误码/映射先改 `playError.ts`，再跑 `play-error-contract.test.ts` 与全量 `npx vitest run`。
+
 ## 相关
 
 - 弹幕同步：[弹幕](./danmaku.md)

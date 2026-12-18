@@ -118,6 +118,11 @@ export interface PlayResult {
   format?: string
   danmaku?: string
   msg?: string
+  /** 可选的稳定失败/警告码（后端新版本提供） */
+  code?: string
+  stage?: string
+  detail?: string
+  retryable?: boolean
   jx?: number
   /**
    * 以下字段由后端 `normalizePlay` 原样透传，**单位是毫秒**（CatVod 契约）。

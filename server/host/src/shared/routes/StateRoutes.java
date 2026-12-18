@@ -556,6 +556,19 @@ public final class StateRoutes {
         rec.put("pixfmt", clip(in.optString("pixfmt", ""), 24));
         rec.put("host", clip(in.optString("host", ""), 80));
         rec.put("msg", clip(in.optString("msg", ""), 200));
+        rec.put("httpCode", in.optInt("httpCode", 0));
+        rec.put("stallKind", clip(in.optString("stallKind", ""), 24));
+        rec.put("step", in.optInt("step", 0));
+        rec.put("action", clip(in.optString("action", ""), 24));
+        rec.put("ahead", Math.round(in.optDouble("ahead", 0) * 10) / 10.0);
+        rec.put("errorCode", clip(in.optString("errorCode", ""), 48));
+        rec.put("stage", clip(in.optString("stage", ""), 24));
+        rec.put("source", clip(in.optString("source", ""), 24));
+        rec.put("retryable", in.optBoolean("retryable", false));
+        rec.put("line", clip(in.optString("line", ""), 60));
+        rec.put("traceId", clip(in.optString("traceId", ""), 64));
+        rec.put("mediaErrorCode", in.optInt("mediaErrorCode", 0));
+        rec.put("nativeCode", clip(in.optString("nativeCode", ""), 64));
         synchronized (EVENTS_LOCK) {
             appendEventLine(rec.toString());
         }

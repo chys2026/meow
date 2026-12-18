@@ -98,6 +98,9 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
     private var errorLabel: UILabel?
     /// 关掉原生后让父页面跳去的路由（搜索/设置这类入口）。空 = 不跳
     private var pendingNav = ""
+    /// 原生失败码/文案：关闭时一起回传，父页面才能进统一错误链路/日志
+    private var pendingErrorCode = ""
+    private var pendingErrorMessage = ""
     /// `nav` 哨兵：用户按的是「返回」，父页面应 router.back() 而不是弹退出面板
     private static let backMarker = "__back__"
     /// tick 计数（pushState 降频用：起播时 4Hz，稳定后 2Hz）
@@ -315,6 +318,9 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
     /// 注入 JS 字符串里的引号转义
     private static func jsQuote(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
             .replacingOccurrences(of: "'", with: "\\'")
     }
 
@@ -1264,6 +1270,8 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
      */
     private func showFatal(_ text: String) {
         guard errorLabel == nil, !didFinish else { return }
+        pendingErrorCode = "PLAY_NATIVE_VLC_ERROR"
+        pendingErrorMessage = text
         LaunchLog.write("[vlc] fatal: \(text) state=\(String(describing: player.state)) "
                         + "url=\(mediaUrl.absoluteString.prefix(160))")
         let l = UILabel()
@@ -1434,12 +1442,18 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
         ShellOrientation.apply("portrait")
 
         let nav = Self.jsQuote(pendingNav)
+        let errCode = Self.jsQuote(pendingErrorCode)
+        let errMsg = Self.jsQuote(pendingErrorMessage)
         let js = "window.__meowVlcClosed&&window.__meowVlcClosed({"
             + "\"positionSec\":\(Int(pos / 1000)),"
             + "\"durationSec\":\(Int(total / 1000)),"
             + "\"ended\":\(ended),"
-            + "\"nav\":\"\(nav)\"})"
+            + "\"nav\":\"\(nav)\","
+            + "\"errorCode\":\"\(errCode)\","
+            + "\"errorMessage\":\"\(errMsg)\"})"
         pendingNav = ""
+        pendingErrorCode = ""
+        pendingErrorMessage = ""
         hostWebView?.evaluateJavaScript(js, completionHandler: nil)
         LaunchLog.write("[vlc] close pos=\(Int(pos / 1000))s ended=\(ended)")
 

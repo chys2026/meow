@@ -92,9 +92,10 @@ describe('错误页人性化（T2~T6）', () => {
     expect(player).not.toContain('解码错误：${data.details}')
   })
 
-  it('看门狗与回调都改用 parseHlsError 的 human', () => {
+  it('看门狗与回调都改用统一 hlsFailure / parseHlsError 映射', () => {
     expect(player).toContain('lastHlsParsed.value = parseHlsError(data)')
-    expect(player.match(/parseHlsError\(/g)?.length).toBeGreaterThanOrEqual(6)
+    expect(player).toContain('const hlsFail = hlsFailure(data)')
+    expect(player).toContain('failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)')
   })
 
   it('T3：起播确认 emit started，PlayView 收到就无条件清错误状态', () => {
@@ -102,13 +103,15 @@ describe('错误页人性化（T2~T6）', () => {
     expect(play).toContain('@started="onPlayStarted"')
     const i = play.indexOf('function onPlayStarted')
     const body = play.slice(i, i + 400)
-    expect(body).toContain("error.value = ''")
-    expect(body).toContain("playError.value = ''")
-    expect(body).toContain("hopError.value = ''")
+    expect(body).toContain('clearFailureState()')
+    const clear = play.indexOf('function clearFailureState')
+    expect(play.slice(clear, clear + 260)).toContain("failure.value = null")
   })
 
   it('T4：错误页列线路清单，主按钮直接指向可用线路', () => {
-    expect(play).toContain('const lineAttempts = ref<Array<{ name: string; human: string }>>([])')
+    expect(play).toContain('const lineAttempts = ref<LineAttempt[]>(readAttempts())')
+    expect(play).toContain('interface LineAttempt')
+    expect(play).toContain('code?: string')
     expect(play).toContain('切换到「{{ nextLineCandidate.name }}」')
     // 旧统计口吻两句都要从**模板**里消失（注释里的交接说明不算）
     expect(play).not.toContain('条线路均失败，通常是源站整体不可用')
@@ -130,7 +133,8 @@ describe('错误页人性化（T2~T6）', () => {
 
   it('T7：最终失败落 play_fail 诊断事件（带真实 HTTP 码）', () => {
     expect(player).toContain("kind: 'play_fail'")
-    expect(player).toContain('httpCode: lastHttpCode || undefined')
+    expect(player).toContain('errorCode: f.code')
+    expect(player).toContain('httpCode: f.httpStatus')
     const ev = read('client', 'apps', 'web', 'src', 'api', 'playerEvents.ts')
     expect(ev).toContain("'play_fail'")
     expect(ev).toContain('httpCode?: number')

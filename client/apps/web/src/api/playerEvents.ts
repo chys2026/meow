@@ -42,17 +42,32 @@ export interface PlayerEvent {
   ahead?: number
   /** 关联的 HTTP 状态码（play_fail / buffer_stall 带 403/404 等真实值） */
   httpCode?: number
+  /** 稳定播放错误码（PLAY_*），用于日志/诊断与 AI 定位 */
+  errorCode?: string
+  stage?: string
+  source?: string
+  retryable?: boolean
+  line?: string
+  traceId?: string
+  mediaErrorCode?: number
+  nativeCode?: string
 }
 
 const lastSent = new Map<string, number>()
 const THROTTLE_MS = 30_000
+/** 最终失败允许按线路/错误码分别记录，避免自动换线被 30 秒总节流吞掉 */
+const FINAL_THROTTLE_MS = 1_500
 
 export function reportPlayerEvent(ev: PlayerEvent): void {
   try {
     if (!ev || !ev.kind) return
-    const key = `${ev.kind}|${ev.site || ''}|${ev.vod || ''}`
+    const finalFail = ev.kind === 'play_fail'
+    const key = finalFail
+      ? `${ev.kind}|${ev.site || ''}|${ev.vod || ''}|${ev.line || ''}|${ev.errorCode || ''}`
+      : `${ev.kind}|${ev.site || ''}|${ev.vod || ''}`
     const now = Date.now()
-    if (now - (lastSent.get(key) || 0) < THROTTLE_MS) return
+    const windowMs = finalFail ? FINAL_THROTTLE_MS : THROTTLE_MS
+    if (now - (lastSent.get(key) || 0) < windowMs) return
     lastSent.set(key, now)
     const body = JSON.stringify({ ...ev, ts: now })
     void fetch(`${apiBase()}/api/state/player-events`, {

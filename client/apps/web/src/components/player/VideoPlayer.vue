@@ -98,8 +98,17 @@ import { dmQualityStats, dmQualityWarn } from './dmQuality'
 import { isDesktopShell } from '@/api/appUpdate'
 import { beginWindowDrag, toggleMaximizeOnDblClick } from '@/composables/useWindowDrag'
 import { createIdleCursor } from './idleCursor'
-import type { PlayErrorKind, PlayErrorPayload } from './playError'
-import { parseHlsError, type ParsedHlsError } from './playError'
+import type { PlayErrorKind, PlayErrorPayload, PlayFailure } from './playError'
+import {
+  createPlayFailure,
+  fakeStreamFailure,
+  failureToPayload,
+  hlsFailure,
+  isFakeStreamResponse,
+  mediaErrorFailure,
+  parseHlsError,
+  type ParsedHlsError,
+} from './playError'
 import { hasNativeHls, looksLikeHls } from './mediaKind'
 import {
   decodeSeriesCandidateCache,
@@ -1306,6 +1315,7 @@ function reloadSrc() {
  */
 function retryNow() {
   errorMsg.value = ''
+  lastFailure.value = null
   recoverAttempts = 0
   reloadSrc()
 }
@@ -2074,6 +2084,15 @@ const lastHlsFatal = ref(false)
  * `lastHlsError` 字符串保留原文，继续喂诊断面板。
  */
 const lastHlsParsed = ref<ParsedHlsError | null>(null)
+/** 最近一次失败的结构化对象（错误页/诊断/上报共用） */
+const lastFailure = ref<PlayFailure | null>(null)
+const errorHint = computed(() => {
+  const f = lastFailure.value
+  if (!f) return '可以重试或换一条线路'
+  if (f.code === 'PLAY_PROXY_FAKE') return '换一条线路试试'
+  if (f.retryable) return '可以重试、换一条线路，或查看诊断信息'
+  return '换一条线路试试'
+})
 
 /** 带宽估算的展示格式（入参单位 kbps） */
 function fmtBandwidth(kbps: number): string {
@@ -2234,6 +2253,7 @@ function collectDebug() {
           lastError: lastHlsError.value || null,
           // 致命与否决定面板里的颜色与措辞：非致命是"抖动"，不该显示成红色故障
           lastFatal: lastHlsFatal.value,
+          lastFailure: lastFailure.value,
           errFatal: hlsErrCount.value.fatal,
           errWarn: hlsErrCount.value.warn,
         }
@@ -2886,12 +2906,16 @@ function armProgressWatchdog() {
         host: srcHost(),
         stallKind: kind,
       })
-      failPlay(
-        lastHlsError.value
-          ? `无法播放：${lastHlsError.value}\n（这条线路没有数据了，换一条试试）`
-          : '这条线路没有数据了（20 秒没有收到任何字节），换一条试试',
-        'stall',
-      )
+      const stallFailure = lastFailure.value || createPlayFailure({
+        code: 'PLAY_STALL',
+        kind: 'stall',
+        stage: 'hls_fragment',
+        source: 'origin',
+        retryable: true,
+        userMessage: '这条线路没有数据了（20 秒没有收到任何字节），换一条试试',
+        detail: lastHlsError.value || 'no bytes for 20s',
+      })
+      failPlay(stallFailure.userMessage, stallFailure.kind, stallFailure)
       return
     }
 
@@ -2997,14 +3021,35 @@ function onStartupTimeout() {
    * 删掉按看门狗位置猜的括号。妈祖案例：manifestLoadError(403) 旧文案
    * "该地址可能已失效"是猜的，新文案"已被源站拒绝（403）"是它自己说的。
    */
-  const parsed = lastHlsParsed.value
+  const parsed = lastFailure.value || lastHlsParsed.value
   if (parsed) {
-    failPlay(parsed.human, parsed.kind)
+    const f = 'userMessage' in parsed
+      ? parsed as PlayFailure
+      : createPlayFailure({
+          code: 'PLAY_HLS_ERROR',
+          kind: parsed.kind,
+          stage: parsed.stage,
+          source: parsed.source,
+          httpStatus: parsed.httpCode || undefined,
+          retryable: parsed.retryable,
+          userMessage: parsed.human,
+          detail: parsed.detail,
+        })
+    failPlay(f.userMessage, f.kind, f)
     return
   }
   // 没有播放器错误：基本就是慢或断
   failPlay('起播超时：清单/首帧一直没就绪\n可能是源站太慢、地址已失效，或需要换线路',
-    'timeout')
+    'timeout',
+    createPlayFailure({
+      code: 'PLAY_STARTUP_TIMEOUT',
+      kind: 'timeout',
+      stage: 'hls_manifest',
+      source: 'origin',
+      retryable: true,
+      userMessage: '起播超时：清单/首帧一直没就绪',
+      detail: 'startup watchdog timeout',
+    }))
 }
 
 /** 假死超时：分片一个都没进来（或原生直链拿到 metadata 但不出画面） */
@@ -3012,21 +3057,49 @@ function onStallTimeout() {  stallTimer = null
   const v = video.value
   if (!v) return
   if (v.currentTime > 0 || v.readyState >= 3) return
-  const parsed = lastHlsParsed.value
+  const parsed = lastFailure.value || lastHlsParsed.value
+  const parsedFailure = parsed
+    ? ('userMessage' in parsed
+      ? parsed as PlayFailure
+      : createPlayFailure({
+          code: 'PLAY_HLS_ERROR',
+          kind: parsed.kind,
+          stage: parsed.stage,
+          source: parsed.source,
+          httpStatus: parsed.httpCode || undefined,
+          retryable: parsed.retryable,
+          userMessage: parsed.human,
+          detail: parsed.detail,
+        }))
+    : null
 
   // HLS 路径：readyState 恒 0，只能看分片计数
   if (hls.value) {
     if (fragLoadedCount > 0) return
-    failPlay(parsed ? parsed.human
-      : '这条线路 12 秒内一个分片都没加载成功，换一条试试',
-    parsed ? parsed.kind : 'stall')
+    const f = parsedFailure || createPlayFailure({
+      code: 'PLAY_HLS_NO_FRAGMENT',
+      kind: 'stall',
+      stage: 'hls_fragment',
+      source: 'origin',
+      retryable: true,
+      userMessage: '这条线路 12 秒内一个分片都没加载成功，换一条试试',
+      detail: 'no fragment loaded within stall watchdog',
+    })
+    failPlay(f.userMessage, f.kind, f)
     return
   }
   // 原生路径：拿到 metadata 才算"假死"；连 metadata 都没有的交给起播那条
   if (v.readyState < 1) return
-  failPlay(parsed ? parsed.human
-    : '这条线路拿到信息但一直没画面（12 秒无进展），换一条试试',
-  parsed ? parsed.kind : 'stall')
+  const f = parsedFailure || createPlayFailure({
+    code: 'PLAY_NATIVE_NO_FRAME',
+    kind: 'stall',
+    stage: 'native',
+    source: 'native',
+    retryable: true,
+    userMessage: '这条线路拿到信息但一直没画面（12 秒无进展），换一条试试',
+    detail: 'metadata ready but no frame within stall watchdog',
+  })
+  failPlay(f.userMessage, f.kind, f)
 }
 
 /**
@@ -3072,6 +3145,7 @@ function setupSource(url: string) {
   // 的自愈判据基于旧时间点，引擎要么白开一次、要么一直冻着
   dmFrozenForBuffer = false
   errorMsg.value = ''
+  lastFailure.value = null
   buffering.value = true
   // 起播耗时采集：从换源到第一帧真正可播
   loadStartedAt.value = performance.now()
@@ -3166,6 +3240,25 @@ function setupSource(url: string) {
         const dashjs = (mod as any).default || mod
         if (!dashjs?.MediaPlayer) return
         const player = dashjs.MediaPlayer().create()
+        const errEvent = dashjs?.MediaPlayer?.events?.ERROR || 'error'
+        player.on(errEvent, (e: any) => {
+          const raw = e?.error || e || {}
+          const rawCode = Number(raw.code ?? raw.errorCode ?? 0)
+          const text = String(raw.message || raw.error?.message || e?.message || '')
+          const mediaKind = rawCode === 3 || rawCode === 4 || /decode|codec|mediasource/i.test(text)
+          const failure = createPlayFailure({
+            code: 'PLAY_DASH_FAILED',
+            kind: mediaKind ? 'media' : 'network',
+            stage: 'dash',
+            source: 'browser',
+            retryable: !mediaKind,
+            userMessage: mediaKind
+              ? '当前浏览器解不了这条 DASH 流的编码，换一条线路试试'
+              : 'DASH 线路加载失败，换一条线路试试',
+            detail: `dash error=${rawCode || 'unknown'}${text ? ` | ${text}` : ''}`.slice(0, 1000),
+          })
+          failPlay(failure.userMessage, failure.kind, failure)
+        })
         player.initialize(v, url, false)
         dash.value = player
       })
@@ -3364,6 +3457,8 @@ function setupSource(url: string) {
         (data.fatal ? ' [fatal]' : '')
       lastHlsFatal.value = !!data.fatal
       lastHlsParsed.value = parseHlsError(data)
+      const hlsFail = hlsFailure(data)
+      lastFailure.value = hlsFail
       /*
        * 猜错方向了：这个地址不是清单（MP4/TS 等单文件），hls.js 解析不了。
        *
@@ -3378,6 +3473,7 @@ function setupSource(url: string) {
         lastHlsError.value = ''
         // 回退原生后看门狗的文案别再用"清单层"的解析结果（那是 hls 路径的）
         lastHlsParsed.value = null
+        lastFailure.value = null
         v.src = url
         v.load()
         armWatchdogs()
@@ -3425,7 +3521,7 @@ function setupSource(url: string) {
         // 先记 span 再 failPlay：emit error 会让父组件同步 endTrace，
         // 放后面会写进已收尾的链路（403/404 这条最重要的证据就丢了）
         noteHlsSpan(data)
-        failPlay(parseHlsError(data).human, 'http')
+        failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)
         return
       }
       /*
@@ -3450,7 +3546,13 @@ function setupSource(url: string) {
        * （见 ApiServer 的 looksVideoUrl 判定），这里直接说人话并让上层换线路。
        */
       if (data.response?.code === 502) {
-        failPlay('这条线路是假的（源站把视频换成了占位图），换一条线路', 'fake')
+        if (isFakeStreamResponse(data)) {
+          const fake = fakeStreamFailure(undefined, `fakeStream=true | ${hlsFail.detail}`)
+          failPlay(fake.userMessage, fake.kind, fake)
+        } else {
+          // 代理超时/上游 502 不是假流，保留真实 502 文案和诊断细节
+          failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)
+        }
         return
       }
       /*
@@ -3466,7 +3568,7 @@ function setupSource(url: string) {
       const code = data.response?.code || 0
       if (code > 0) lastHttpCode = code
       if (code >= 400 && code < 500 && code !== 403) {
-        failPlay(parseHlsError(data).human, 'http')
+        failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)
         return
       }
       // 网络/媒体错误先尝试恢复，但要计次：
@@ -3477,7 +3579,7 @@ function setupSource(url: string) {
           h.startLoad()
           return
         }
-        failPlay(parseHlsError(data).human, 'network')
+        failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)
         return
       }
       /*
@@ -3494,12 +3596,11 @@ function setupSource(url: string) {
           h.recoverMediaError()
           return
         }
-        const pr = parseHlsError(data)
-        failPlay(pr.kind === 'media' ? pr.human : '浏览器解不了这条流的编码，换一条线路试试', 'media')
+        const pr = hlsFail
+        failPlay(pr.kind === 'media' ? pr.userMessage : '浏览器解不了这条流的编码，换一条线路试试', 'media', pr)
         return
       }
-      const pr = parseHlsError(data)
-      failPlay(pr.human, pr.kind)
+      failPlay(hlsFail.userMessage, hlsFail.kind, hlsFail)
     })
     hls.value = h
     })()
@@ -3580,7 +3681,7 @@ function noteHlsSpan(data: {
   })
 }
 
-function failPlay(detail: string, kind: PlayErrorKind = 'unknown') {
+function failPlay(detail: string, kind: PlayErrorKind = 'unknown', failure?: PlayFailure) {
   /*
    * ★ 已缓冲播放中，迟到的网络类错误不打断（2026-11-15 修3）。
    *
@@ -3620,7 +3721,18 @@ function failPlay(detail: string, kind: PlayErrorKind = 'unknown') {
    */
   clearStartupWatchdog()
   buffering.value = false
-  errorMsg.value = `播放失败：${detail}`
+  const f = failure || createPlayFailure({
+    code: `PLAY_${String(kind).toUpperCase()}`,
+    kind,
+    stage: kind === 'media' ? 'media' : kind === 'http' ? 'hls_manifest' : 'unknown',
+    source: kind === 'media' ? 'browser' : 'unknown',
+    retryable: kind === 'network' || kind === 'timeout' || kind === 'stall' || kind === 'unknown',
+    userMessage: detail.replace(/^播放失败：/, ''),
+    detail,
+  })
+  if (!f.traceId) f.traceId = currentTraceId() || undefined
+  lastFailure.value = f
+  errorMsg.value = f.userMessage.startsWith('播放失败') ? f.userMessage : `播放失败：${f.userMessage}`
   /*
    * T7（2026-12-05）：最终失败落诊断事件。
    *
@@ -3635,10 +3747,16 @@ function failPlay(detail: string, kind: PlayErrorKind = 'unknown') {
     ep: props.title,
     pos: video.value?.currentTime || 0,
     host: srcHost(),
-    msg: detail.slice(0, 120),
-    httpCode: lastHttpCode || undefined,
+    msg: f.userMessage.slice(0, 120),
+    httpCode: f.httpStatus || (f.kind === 'http' ? lastHttpCode : 0) || undefined,
+    errorCode: f.code,
+    stage: f.stage,
+    source: f.source,
+    retryable: f.retryable,
+    line: props.lineName,
+    traceId: currentTraceId() || undefined,
   })
-  emit('error', { kind, msg: errorMsg.value })
+  emit('error', failureToPayload(f))
 }
 
 function destroyHls() {
@@ -3675,6 +3793,7 @@ function stopPlayback() {
   destroyHls()
   stopMedia()
   errorMsg.value = ''
+  lastFailure.value = null
 }
 
 function stopMedia() {
@@ -9110,7 +9229,16 @@ onMounted(() => {
      * 走与 web 看门狗完全相同的失败链（换线 / 转码 / 重试），不再只能干等。
      */
     ;(window as unknown as { __meowVlcStalled?: () => void }).__meowVlcStalled = () => {
-      failPlay('原生播放 12 秒没有进展（这条线路可能已失效），正在尝试换线', 'stall')
+      const failure = createPlayFailure({
+        code: 'PLAY_NATIVE_STALL',
+        kind: 'stall',
+        stage: 'native',
+        source: 'native',
+        retryable: true,
+        userMessage: '原生播放 12 秒没有进展（这条线路可能已失效），正在尝试换线',
+        detail: '__meowVlcStalled: 12s no progress',
+      })
+      failPlay(failure.userMessage, failure.kind, failure)
     }
     /*
      * 把「视频所在容器链」的背景清成透明（2026-11-27 真机实报「只有声音、
@@ -9425,15 +9553,12 @@ onMounted(() => {
      *   真正的失败（网络/解码/格式）都带 MediaError，交给下面按 code 分类。
      */
     if (code === undefined || code === null) return
-    const map: Record<number, string> = {
-      1: '加载被中断',
-      2: '网络错误',
-      3: '解码失败',
-      4: '格式不支持或地址已失效',
-    }
-    // MediaError: 1 abort / 2 network / 3 decode / 4 src-not-supported
-    const kind: PlayErrorKind = code === 2 ? 'network' : code === 3 ? 'media' : code === 4 ? 'src' : 'unknown'
-    failPlay(map[code ?? 0] || `媒体错误 ${code ?? '未知'}`, kind)
+    const failure = mediaErrorFailure(v.error || { code }, {
+      networkState: v.networkState,
+      readyState: v.readyState,
+      host: srcHost(),
+    })
+    failPlay(failure.userMessage, failure.kind, failure)
   })
   window.addEventListener('keydown', onKey)
   // TV 壳把遥控器方向键全拦下来交给 tv-nav 做焦点移动，播放器就再也收不到
@@ -10637,7 +10762,8 @@ defineExpose({
       <div class="max-w-md">
         <div class="text-3xl opacity-40">⚠️</div>
         <div class="mt-3 text-sm text-hot">{{ errorMsg }}</div>
-        <div class="mt-1.5 text-xs text-ink-3">该线路可能已失效</div>
+        <div v-if="lastFailure" class="mt-1 text-[11px] text-ink-3">[{{ lastFailure.code }}]</div>
+        <div class="mt-1.5 text-xs text-ink-3">{{ errorHint }}</div>
 
         <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
           <button

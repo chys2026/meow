@@ -264,6 +264,30 @@ public final class TraceRoutes {
             logs.put("items", LogBuffer.query("", "", 0, 2000));
             put(zip, "logs.json", logs.toString());
 
+            /*
+             * 播放器事件是独立 JSONL（diag/player-events.jsonl），不属于
+             * LogBuffer；诊断包如果不带它，“这一集为什么失败/卡死”在包里
+             * 就只剩一条泛化日志。只取末尾 500 行，避免 2MB 文件把包撑大。
+             */
+            try {
+                java.nio.file.Path pf = core.DataPaths.file(
+                        routes.StateRoutes.PLAYER_EVENTS_FILE).toPath();
+                if (java.nio.file.Files.isRegularFile(pf)) {
+                    String raw = new String(java.nio.file.Files.readAllBytes(pf),
+                            StandardCharsets.UTF_8);
+                    String[] lines = raw.split("\r?\n");
+                    int from = Math.max(0, lines.length - 500);
+                    StringBuilder tail = new StringBuilder();
+                    for (int i = from; i < lines.length; i++) {
+                        if (lines[i].isEmpty()) continue;
+                        tail.append(lines[i]).append('\n');
+                    }
+                    put(zip, "player-events.jsonl", tail.toString());
+                }
+            } catch (Throwable ignored) {
+                // 诊断包缺一个可选文件不能影响其它现场
+            }
+
             JSONObject traces = new JSONObject();
             traces.put("stats", TraceStore.stats());
             traces.put("items", TraceStore.query("", 0, "", null, "", 100));

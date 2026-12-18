@@ -4409,8 +4409,7 @@ public class ApiServer {
                 || msg.contains("未登录") || msg.contains("Cookie"))) {
             return msg.length() > 120 ? msg.substring(0, 120) + "…" : msg;
         }
-        String cls = root.getClass().getSimpleName();
-        if (msg.isEmpty()) return "源站异常：" + cls;
+        if (msg.isEmpty()) return "源站异常（未知原因）";
         String s = msg.length() > 120 ? msg.substring(0, 120) + "…" : msg;
         return "源站异常：" + s;
     }
@@ -7820,7 +7819,8 @@ public class ApiServer {
             case "home":
                 return "{\"class\":[],\"filters\":{}}";
             case "play":
-                return "{\"parse\":0,\"url\":\"\",\"msg\":\"该源未提供播放地址\"}";
+                return "{\"parse\":0,\"url\":\"\",\"msg\":\"该源未提供播放地址\","
+                        + "\"code\":\"PLAY_RESOLVE_NO_URL\",\"stage\":\"resolve\",\"retryable\":true}";
             case "action":
                 return "";
             default:
@@ -7916,7 +7916,11 @@ public class ApiServer {
                         return new JSONObject()
                                 .put("parse", 1)
                                 .put("url", "")
-                                .put("msg", "该线路暂不可用：" + cause.getClass().getSimpleName())
+                                .put("msg", "该线路暂不可用：" + friendlySourceError(cause))
+                                .put("code", "PLAY_RESOLVE_EXCEPTION")
+                                .put("stage", "resolve")
+                                .put("retryable", true)
+                                .put("detail", cause.getClass().getSimpleName())
                                 .toString();
                     }
                 }
@@ -8334,7 +8338,9 @@ public class ApiServer {
             if (unsupported == 0) msg = "配置里没有 parses 表，无法解析";
             else if (hasBrowser) msg = "配置里的 " + unsupported + " 条解析器都依赖 WebView 嗅探，服务端跑不了";
             else msg = "配置里的 " + unsupported + " 条解析器类型服务端跑不了";
-            sendJson(ex, 200, new JSONObject().put("ok", false).put("msg", msg).toString());
+            sendJson(ex, 200, new JSONObject().put("ok", false)
+                    .put("code", "PARSE_NO_CANDIDATE")
+                    .put("msg", msg).put("attempts", new JSONArray()).toString());
             return;
         }
 
@@ -8346,6 +8352,7 @@ public class ApiServer {
                 futures.add(pool.submit(() -> tryParse(e, webUrl, flag, all, site)));
             }
             JSONObject lastError = null;
+            JSONArray attempts = new JSONArray();
             long deadline = System.currentTimeMillis() + PARSE_TIMEOUT_MS;
             for (Future<JSONObject> f : futures) {
                 long left = deadline - System.currentTimeMillis();
@@ -8360,15 +8367,28 @@ public class ApiServer {
                     sendJson(ex, 200, r.toString());
                     return;
                 }
-                if (r != null) lastError = r;
+                if (r != null) {
+                    lastError = r;
+                    try {
+                        attempts.put(new JSONObject()
+                                .put("name", r.optString("from", ""))
+                                .put("code", r.optString("code", "PARSE_FAILED"))
+                                .put("msg", r.optString("msg", ""))
+                                .put("httpStatus", r.optInt("httpStatus", 0)));
+                    } catch (Exception ignored) {
+                        /* 单条明细失败不影响总结果 */
+                    }
+                }
             }
             JSONObject out = lastError == null ? new JSONObject() : lastError;
             out.put("ok", false);
             if (!out.has("msg")) out.put("msg", "所有解析器都没返回可用地址");
-            // 告诉前端到底试了几个、还有几个是浏览器类没试——
+            out.put("code", out.optString("code", "PARSE_FAILED"));
+            // 告诉前端到底试了几个、每个解析器为什么失败——
             // 否则用户只看到"解析失败"，无法判断是源问题还是能力不足。
             // type 0 现在也会被尝试（服务端页面嗅探），所以不再统计"跳过的浏览器解析器"。
             out.put("tried", candidates.size());
+            out.put("attempts", attempts);
             sendJson(ex, 200, out.toString());
         } finally {
             pool.shutdownNow();
@@ -8411,7 +8431,8 @@ public class ApiServer {
             }
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) {
-                out.put("ok", false).put("msg", "解析接口 HTTP " + code);
+                out.put("ok", false).put("msg", "解析接口 HTTP " + code)
+                        .put("code", "PARSE_HTTP_" + code).put("httpStatus", code);
                 return out;
             }
             String text = read(c.getInputStream());
@@ -8419,7 +8440,9 @@ public class ApiServer {
         } catch (Exception ex) {
             // android-json 的 put 抛受检异常，catch 里不能再抛
             try {
-                out.put("ok", false).put("msg", "解析失败：" + ex.getClass().getSimpleName());
+                out.put("ok", false).put("msg", "解析器请求失败")
+                        .put("code", "PARSE_EXCEPTION")
+                        .put("detail", ex.getClass().getSimpleName());
             } catch (Exception ignored) {
                 /* 构造错误响应都失败就只能返回空对象 */
             }
@@ -17690,6 +17713,9 @@ public class ApiServer {
                     + " -> " + ct);
             // 手工拼 JSON：android-json 的 put 抛受检 JSONException，
             // 在这条 path 上再加 try/catch 只会把代码弄乱（sendError 同理）。
+            applyCors(ex);
+            ex.getResponseHeaders().set("X-Meow-Fake-Stream", "1");
+            ex.getResponseHeaders().set("Access-Control-Expose-Headers", "X-Meow-Fake-Stream");
             sendText(ex, 502, "{\"code\":-1,\"fakeStream\":true,\"msg\":"
                     + JSONObject.quote("该线路返回的不是视频（" + ct + "），请换线路") + "}",
                     "application/json; charset=utf-8");

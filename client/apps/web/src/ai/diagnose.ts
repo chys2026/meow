@@ -76,7 +76,12 @@ interface PlayerDebug {
   paused?: boolean
   buffered?: number
   lastError?: string | null
-  hls?: { level?: number; levels?: number; bandwidth?: number }
+  hls?: {
+    level?: number
+    levels?: number
+    bandwidth?: number
+    lastFailure?: { code?: string; stage?: string; httpStatus?: number }
+  }
   play?: { line?: string; elapsedMs?: number; retries?: number }
   danmaku?: { count?: number }
   [k: string]: unknown
@@ -108,6 +113,10 @@ export interface DiagSources {
   errors?: Array<{ message: string; url?: string }>
   backendLogs?: Array<{ level: string; tag?: string; text: string }>
   route?: string
+  /** 当前统一错误码 / 阶段 / HTTP 状态（有 PlayFailure 时由播放页传入） */
+  errorCode?: string
+  stage?: string
+  httpStatus?: number
   /** 起播看门狗是否已到期（播放页在 20s 未起播时会置位） */
   watchdogFired?: boolean
   /** 样式探针结果：'' 表示正常，其它表示异常描述 */
@@ -186,6 +195,9 @@ export function collectSources(extra: Partial<DiagSources> = {}): DiagSources {
     search,
     nativeApi,
     route: location.hash || '',
+    errorCode: dbg?.hls?.lastFailure?.code,
+    stage: dbg?.hls?.lastFailure?.stage,
+    httpStatus: dbg?.hls?.lastFailure?.httpStatus,
     ...extra,
   }
 }

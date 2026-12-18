@@ -65,6 +65,8 @@ public class EmbedPlayerHost extends FrameLayout {
             new java.lang.ref.WeakReference<>(null);
     private OkHttpClient http;
     private Runnable onClosed;
+    /** 最近一次原生播放错误（回传网页进统一失败/日志链路） */
+    private String lastErrorCode = "", lastErrorMessage = "";
     private boolean showing = false;
     /** 进度回传坐标（meta 解析而来；缺了就不回传，照抄原生页的静默语义）。 */
     private String pSite = "", pVod = "", pEp = "", pFlag = "", pEpUrl = "", pApiBase = "";
@@ -88,6 +90,19 @@ public class EmbedPlayerHost extends FrameLayout {
         return showing;
     }
 
+    public String lastErrorCode() {
+        return lastErrorCode;
+    }
+
+    public String lastErrorMessage() {
+        return lastErrorMessage;
+    }
+
+    public void clearLastError() {
+        lastErrorCode = "";
+        lastErrorMessage = "";
+    }
+
     /**
      * 接管播放。{@code headersJson} 是 <code>k=v&k=v</code> 或 JSON 对象串
      * （与 openNative 同构）；{@code metaJson} 与 openNativeFull 的 meta 同构
@@ -97,6 +112,7 @@ public class EmbedPlayerHost extends FrameLayout {
         Activity act = resolveActivity();
         if (act == null) return;
         this.onClosed = closed;
+        clearLastError();
         Map<String, String> headers = parseHeaders(headersJson);
         parseMeta(metaJson);
         hint.setText(pEp.isEmpty() ? "" : "Embed · " + pEp);
@@ -116,7 +132,9 @@ public class EmbedPlayerHost extends FrameLayout {
         player.addListener(new androidx.media3.common.Player.Listener() {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                showTransientHint("播放出错：" + errorCodeName(error));
+                lastErrorCode = "PLAY_NATIVE_EXO_" + error.errorCode;
+                lastErrorMessage = "播放出错：" + errorCodeName(error);
+                showTransientHint(lastErrorMessage);
             }
         });
         view.setPlayer(player);

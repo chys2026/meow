@@ -76,7 +76,7 @@ describe('假死看门狗：已有 metadata 但 currentTime 恒 0', () => {
      */
     const i = code.indexOf('function onStallTimeout')
     expect(i).toBeGreaterThan(-1)
-    const body = code.slice(i, i + 900)
+    const body = code.slice(i, i + 1800)
     // 判据必须是"没进展"
     expect(body).toContain('v.currentTime > 0')
     // 必须要求已拿到 metadata（否则交给起播那条）
@@ -166,7 +166,7 @@ describe('4xx 快速判死：不能误杀正在播的流', () => {
      * lastHlsParsed（交接清单 T1，错误页人性化），codeOnly 后仍在
      * 同一个处理器内，但旧窗口刚好装不下。
      */
-    const body = code.slice(i, i + 1400)
+    const body = code.slice(i, i + 2200)
     expect(body).toMatch(/httpCode !== 403/)
   })
 })

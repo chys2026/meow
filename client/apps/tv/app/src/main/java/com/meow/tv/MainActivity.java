@@ -1791,9 +1791,15 @@ public class MainActivity extends Activity {
     /** 原生层关闭（返回键/出错）→ 回网页：焦点还给 WebView + 通知前端恢复 UI。 */
     private void onEmbedClosed() {
         if (web != null) {
+            String code = embed != null ? embed.lastErrorCode() : "";
+            String msg = embed != null ? embed.lastErrorMessage() : "";
+            if (embed != null) embed.clearLastError();
             web.requestFocus();
             web.evaluateJavascript(
-                    "(function(){try{window.dispatchEvent(new Event('meow-embed-closed'))}catch(e){}})()",
+                    "(function(){try{window.dispatchEvent(new CustomEvent('meow-embed-closed',"
+                            + "{detail:{errorCode:" + org.json.JSONObject.quote(code)
+                            + ",errorMessage:" + org.json.JSONObject.quote(msg) + "}}))}"
+                            + "catch(e){}})()",
                     null);
         }
     }
@@ -1976,6 +1982,15 @@ public class MainActivity extends Activity {
             web.evaluateJavascript(
                     "(function(){try{window.__meowWebviewResume&&window.__meowWebviewResume()}catch(e){}})()",
                     null);
+            String[] nativeErr = NativePlayerActivity.consumePendingError();
+            if (nativeErr != null) {
+                web.evaluateJavascript(
+                        "(function(){try{window.dispatchEvent(new CustomEvent('meow-native-error',"
+                                + "{detail:{errorCode:" + org.json.JSONObject.quote(nativeErr[0])
+                                + ",errorMessage:" + org.json.JSONObject.quote(nativeErr[1]) + "}}))}"
+                                + "catch(e){}})()",
+                        null);
+            }
         }
         // 配置页拨完开关回来时，这里是唯一让新状态生效的时机
         if (prefs != null) syncDebugServer();

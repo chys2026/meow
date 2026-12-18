@@ -1125,19 +1125,32 @@ export async function fetchPlay(
   }
 }
 
+export interface ProbeLineResult {
+  state: 'ok' | 'dead' | 'unknown'
+  /** 后端预检拿到的 HTTP 状态（拿不到时不填） */
+  status?: number
+  ms?: number
+  /** 机器可读原因：timeout / network / scheme / unsafe / HTTP_... */
+  code?: string
+  msg?: string
+}
+
 /**
  * 起播前线路预检（#16）：后端 GET Range: bytes=0-1，2 秒判死活。
  *
  * <p>为什么不让浏览器直接 fetch 源站：源站基本不给 CORS，跨域请求一律
  * TypeError，分不出"死链"和"没带 CORS 的活链"。后端探活只看状态码，
  * `dead` 才跳过；`unknown`（超时/私网/非 http）继续正常播放，不误杀。
+ *
+ * <p>2026-12-18：保留状态码/耗时/原因，错误页和复制诊断不再只得到一句
+ * "预检失败（地址打不开）"。
  */
 export async function probeLine(
   url: string,
   header?: string | Record<string, string>,
   timeoutMs = 3000,
-): Promise<'ok' | 'dead' | 'unknown'> {
-  if (!/^https?:/i.test(url)) return 'unknown'
+): Promise<ProbeLineResult> {
+  if (!/^https?:/i.test(url)) return { state: 'unknown', code: 'scheme' }
   const q = new URLSearchParams({ url })
   const h = typeof header === 'string' ? header : header ? JSON.stringify(header) : ''
   if (h) q.set('header', h)
@@ -1145,11 +1158,30 @@ export async function probeLine(
   const timer = setTimeout(() => ctl.abort(), timeoutMs)
   try {
     const r = await fetch(`${apiBase()}/api/line/probe?${q}`, { signal: ctl.signal })
-    if (!r.ok) return 'unknown'
-    const j = (await r.json()) as { state?: string }
-    return j.state === 'dead' ? 'dead' : j.state === 'ok' ? 'ok' : 'unknown'
-  } catch {
-    return 'unknown'
+    if (!r.ok) {
+      return { state: 'unknown', status: r.status, code: `HTTP_${r.status}`, msg: `HTTP ${r.status}` }
+    }
+    const j = (await r.json()) as {
+      state?: string
+      status?: number
+      ms?: number
+      reason?: string
+      msg?: string
+    }
+    return {
+      state: j.state === 'dead' ? 'dead' : j.state === 'ok' ? 'ok' : 'unknown',
+      status: Number(j.status) || undefined,
+      ms: Number(j.ms) || undefined,
+      code: typeof j.reason === 'string' ? j.reason : undefined,
+      msg: typeof j.msg === 'string' ? j.msg : undefined,
+    }
+  } catch (e) {
+    const name = (e as { name?: string })?.name || ''
+    return {
+      state: 'unknown',
+      code: name === 'AbortError' ? 'timeout' : 'network',
+      msg: name === 'AbortError' ? `timeout ${timeoutMs}ms` : String((e as Error)?.message || e),
+    }
   } finally {
     clearTimeout(timer)
   }
@@ -1226,8 +1258,11 @@ export interface ParseResponse {
   header?: string
   from?: string
   msg?: string
+  code?: string
   /** 本次实际尝试的解析器数量 */
   tried?: number
+  /** 每个解析器的失败明细（新后端） */
+  attempts?: Array<{ name?: string; code?: string; msg?: string; httpStatus?: number }>
   /** 配置里需要浏览器、本次未尝试的数量 */
   skippedBrowser?: number
 }

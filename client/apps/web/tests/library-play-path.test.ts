@@ -90,8 +90,11 @@ describe('片库转码兜底：必须用 lib+path', () => {
     const i = code.indexOf('async function tryLibraryTranscode')
     const body = code.slice(i, i + 2600)
     // 2026-11-20 起文案收口到 library.ts 的 transcodeErrorMessage（按后端 code 映射），
-    // PlayView 只负责把结果渲染出来，所以这里锁"委托"而不是锁具体句子。
-    expect(body).toContain('transcodeErrorMessage(r)')
+    // PlayView 只负责把结果渲染出来；2026-12-18 统一收进 transcodeFailure()。
+    expect(body).toContain('transcodeFailure(r)')
+    const helper = code.indexOf('function transcodeFailure')
+    expect(helper).toBeGreaterThan(-1)
+    expect(code.slice(helper, helper + 700)).toContain('transcodeErrorMessage')
     const lib = readFileSync(join(WEB, 'src', 'api', 'library.ts'), 'utf8')
     const j = lib.indexOf("case 'no_ffmpeg'")
     expect(j).toBeGreaterThan(-1)

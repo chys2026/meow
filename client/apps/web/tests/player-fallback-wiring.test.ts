@@ -20,7 +20,9 @@ describe('PlayView 错误兜底', () => {
 
   it('转码失败不覆盖播放器给的原因', () => {
     expect(play).toContain('hopError.value')
-    expect(play).toContain('error.value = playError.value')
+    // 统一 PlayFailure 后主文案由 userMessage 承载，但仍优先保留播放器原因
+    expect(play).toContain('userMessage: playError.value')
+    expect(play).toContain('finalizePlayFailure')
     // 旧写法：把 r.error 直接当主文案（"找不到 ffmpeg" 盖掉真实原因）。
     // 只匹配真正的赋值行，注释里提到旧代码不算。
     expect(play).not.toMatch(/^\s*error\.value = r\.error/m)

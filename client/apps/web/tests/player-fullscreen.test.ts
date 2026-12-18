@@ -44,7 +44,7 @@ describe('播放页换集保持全屏', () => {
     expect(play).toContain('v-if="loading && !src && !iosNativeLayer"')
     // 换集途中 play.value 可能是尚未解析的加密串；这个分支也必须只在
     // 还没有可播地址时出现，否则一样会把播放器卸载。
-    expect(play).toContain('v-else-if="needsParser && !src"')
+    expect(play).toContain('v-else-if="needsParser && !src && !error"')
     // 旧写法：任何 loading 都替换整页 —— 一旦回退，PC 全屏会再次丢失
     expect(play).not.toContain('<div v-if="loading" class="grid h-full place-items-center">')
   })

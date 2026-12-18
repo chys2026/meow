@@ -18,6 +18,7 @@ import {
   proxyDanmaku,
   proxyDanmakuByUrl,
   proxyStream,
+  reportClientLog,
   sanitizeCastHeader,
 } from '@/api'
 import {
@@ -43,14 +44,15 @@ import { detectCodecCaps } from '@/utils/codecCaps'
 import { transcodeBadge, transcodeMediaInfo, type MediaSourceInfo } from '@/utils/mediaInfo'
 import { fmtSeekClock, transcodeRestartStart } from '@/utils/transcodeSeek'
 import type { CastEpisode, MediaProbeResult } from '@/api/library'
-import { embedPlay, hasEmbedPlayer, hasIosNativePlayer, hasNativePlayer, isIosNativeLayer, iosNativeOpen, nativeCodecCaps, onIosNativeClosed, openIosNative, openNative, syncNativeDanmakuStats } from '@/api/nativeBridge'
-import { logEvent } from '@/api/logs'
-import { activeTrace, addSpan, beginTrace, endTrace, hash8, lastFailHint } from '@/trace'
+import { embedPlay, hasEmbedPlayer, hasIosNativePlayer, hasNativePlayer, iosCopyText, isIosNativeLayer, iosNativeOpen, nativeCodecCaps, onIosNativeClosed, openIosNative, openNative, platformName, syncNativeDanmakuStats } from '@/api/nativeBridge'
+import { activeTrace, addSpan, beginTrace, currentTraceId, endTrace, hash8, lastFailHint } from '@/trace'
 import { registerAction, unregisterAction, waitPlaying } from '@/actions/registry'
 import { meowDiagnose } from '@/ai/tools'
 import { explainDiagnosis } from '@/ai/llm'
 import { CAUSE_LABEL, type Diagnosis } from '@/ai/diagnose'
-import { isPlayErrorPayload, shouldTranscode, type PlayErrorKind, type PlayErrorPayload } from '@/components/player/playError'
+import { isPlayErrorPayload, shouldTranscode, type PlayErrorKind, type PlayErrorPayload, type PlayFailure, createPlayFailure, errorDetail } from '@/components/player/playError'
+import { logEvent } from '@/api/logs'
+import { appVersion } from '@/stores/appUpdate'
 import PanLoginDialog from '@/components/common/PanLoginDialog.vue'
 import type { PlayResult } from '@/api/types'
 import { getPrefs, setPref } from '@/stores/prefs'
@@ -298,6 +300,12 @@ const playBelongsToCurrent = computed(
 )
 const loading = ref(true)
 const error = ref('')
+/** 当前错误页的唯一结构化失败对象（新链路优先使用） */
+const failure = ref<PlayFailure | null>(null)
+/** 最近一次预检结果（诊断/复制诊断用） */
+const lastProbe = ref<Awaited<ReturnType<typeof probeLine>> | null>(null)
+/** 后端返回 play URL 但同时带了 msg 的提示（不直接盖主错误，只留诊断/日志） */
+const lastResolveWarning = ref('')
 /**
  * iOS 回前台：端内 JVM 被系统挂起/回收，本机后端要几秒才重新监听。
  * 这期间取播放地址必然 `Load failed`。不要甩错误页 + 诊断卡（用户会以为源坏了），
@@ -322,7 +330,15 @@ function startBackendRestartWatch() {
     if (Date.now() - backendRestartSince > 60_000) {
       stopBackendRestartWatch()
       backendRestarting.value = false
-      error.value = '后端长时间未恢复，请返回后重试'
+      finalizePlayFailure(createPlayFailure({
+        code: 'PLAY_BACKEND_UNAVAILABLE',
+        kind: 'network',
+        stage: 'resolve',
+        source: 'backend',
+        retryable: true,
+        userMessage: '后端长时间未恢复，请返回后重试',
+        detail: 'backend restart watch timed out after 60s',
+      }), { source: 'fetch' })
       return
     }
     const probe = await probeBackend(1500)
@@ -409,6 +425,9 @@ async function runDiagnosis() {
       parse: play.value?.parse,
       // 「我们这一跳」的原因：诊断靠它把"没有 ffmpeg"和"网络超时"分开
       hopError: hopError.value,
+      errorCode: failure.value?.code,
+      stage: failure.value?.stage,
+      httpStatus: failure.value?.httpStatus,
     })
     if (r.ok && r.data) {
       diagnosis.value = r.data
@@ -616,7 +635,10 @@ async function onStaleSrc(p: { at: number; http: number }) {
     window.setTimeout(() => {
       if (autoRetryHint.value === '播放地址已刷新，继续播放') autoRetryHint.value = ''
     }, 6000)
-  } catch {
+  } catch (e) {
+    const detail = errorDetail(e)
+    addFailedLine(flag.value, 1, '播放地址刷新失败', 'PLAY_STALE_REFRESH_FAILED', p.http)
+    logEvent('warn', 'play', `[PLAY_STALE_REFRESH_FAILED] 播放地址刷新失败 · 线路=${flag.value} · ${detail.slice(0, 160)}`)
     /* 刷新失败：不打断，交给原错误流程换线 */
   } finally {
     window.setTimeout(() => {
@@ -1160,13 +1182,13 @@ async function load() {
   refreshSeekAt.value = 0
   dbg('load', location.hash.slice(0, 50))
   loading.value = true
-  error.value = ''
-  playError.value = ''
-  hopError.value = ''
-  lastPlayKind.value = ''
+  clearFailureState()
+  lastProbe.value = null
+  lastResolveWarning.value = ''
   errorSource.value = 'fetch'
-  // 新一轮尝试：线路清单从头记（T4）
-  lineAttempts.value = []
+  autoRetryHint.value = ''
+  // 自动换线会重新进入 load()：从 sessionStorage 恢复本轮尝试记录
+  lineAttempts.value = readAttempts()
   loadingText.value = '正在获取播放地址…'
   // 换线路/换集都是新的尝试，允许原生再兜一次
   nativeTried = false
@@ -1181,7 +1203,16 @@ async function load() {
     try {
       const r = await resolveLibraryStrm(libraryLib.value, libraryFile.value)
       if (!r.ok || !r.url) {
-        error.value = r.msg || '直链文件读取失败（.strm 需要一行 http(s) 地址）'
+        const msg = r.msg || '直链文件读取失败（.strm 需要一行 http(s) 地址）'
+        finalizePlayFailure(createPlayFailure({
+          code: 'PLAY_STRM_READ_FAILED',
+          kind: 'src',
+          stage: 'resolve',
+          source: 'config',
+          retryable: false,
+          userMessage: msg,
+          detail: msg,
+        }), { source: 'fetch' })
         loading.value = false
         return
       }
@@ -1191,7 +1222,16 @@ async function load() {
       return
     } catch (e) {
       dbg('strm-err', String(e))
-      error.value = e instanceof Error ? e.message : String(e)
+      const detail = errorDetail(e)
+      finalizePlayFailure(createPlayFailure({
+        code: 'PLAY_STRM_ERROR',
+        kind: 'src',
+        stage: 'resolve',
+        source: 'config',
+        retryable: true,
+        userMessage: '直链文件读取失败',
+        detail,
+      }), { source: 'fetch' })
       loading.value = false
       return
     }
@@ -1309,10 +1349,24 @@ async function load() {
     // 快速切集/换线：上一轮请求晚到不能覆盖当前这一集
     if (myEpoch !== playEpoch) return
     play.value = r
+    if (r.msg && r.url) {
+      lastResolveWarning.value = r.msg
+      logEvent('warn', 'play', `[PLAY_RESOLVE_WARNING] ${r.msg.slice(0, 200)}`)
+    } else {
+      lastResolveWarning.value = ''
+    }
     if (needsParse(r)) {
       const target = typeof r.url === 'string' ? r.url : ''
       if (!target) {
-        error.value = '该线路未返回播放地址'
+        finalizePlayFailure(createPlayFailure({
+          code: 'PLAY_PARSE_NO_URL',
+          kind: 'unknown',
+          stage: 'parse',
+          source: 'config',
+          retryable: true,
+          userMessage: r.msg || '该线路未返回播放地址',
+          detail: r.msg || 'needsParse with empty url',
+        }), { source: 'fetch' })
         // parse===1 且没有地址时同样可能是网盘未登录：与下面的 !play.url 分支
         // 不是同一个入口（needsParse 对空 url 返回 false，但显式 parse=1 会进来）。
         maybeOpenPanLogin(r.msg || '')
@@ -1332,7 +1386,8 @@ async function load() {
           lineHintTimer = window.setTimeout(() => (lineHint.value = ''), 5000)
         }
       } else {
-        addFailedLine(flag.value, 1, p.msg || '该线路需要解析，但没有可用解析器')
+        const parseMsg = p.msg || '该线路需要解析，但没有可用解析器'
+        addFailedLine(flag.value, 1, parseMsg, 'PLAY_PARSE_FAILED')
         const cand = nextLineCandidate.value
         if (cand) {
           error.value = ''
@@ -1342,7 +1397,17 @@ async function load() {
           return
         }
         const extra = p.skippedBrowser ? `；另有 ${p.skippedBrowser} 个解析器需要浏览器，当前端不支持` : ''
-        error.value = `${p.msg || '该线路需要解析，但没有可用解析器'}${extra}`
+        const userMessage = `${parseMsg}${extra}`
+        finalizePlayFailure(createPlayFailure({
+          code: 'PLAY_PARSE_FAILED',
+          kind: 'unknown',
+          stage: 'parse',
+          source: 'config',
+          retryable: true,
+          userMessage,
+          detail: `${parseMsg} | tried=${p.tried || 0} | skippedBrowser=${p.skippedBrowser || 0} | from=${p.from || ''}`
+            + (p.attempts?.length ? ` | attempts=${JSON.stringify(p.attempts).slice(0, 700)}` : ''),
+        }), { source: 'fetch' })
         return
       }
     }
@@ -1350,7 +1415,7 @@ async function load() {
       // 取不到地址也算"这条线路不可用"，要走自动换线。
       // 之前只设 error 就收工，导致首线路为空的片（实测 Wwys、AppGet 的
       // 第一条线路）直接停在错误页，而它后面几条线路其实能播。
-      addFailedLine(flag.value, 1, r.msg || '未返回播放地址')
+      addFailedLine(flag.value, 1, r.msg || '未返回播放地址', 'PLAY_RESOLVE_NO_URL')
       const cand = nextLineCandidate.value
       if (cand) {
         error.value = ''
@@ -1359,7 +1424,16 @@ async function load() {
         switchLine(cand.name, { auto: true })
         return
       }
-      error.value = r.msg || '未获取到播放地址（可能该线路需要解析器 parse=1）'
+      const msg = r.msg || '未获取到播放地址（可能该线路需要解析器 parse=1）'
+      finalizePlayFailure(createPlayFailure({
+        code: r.code || 'PLAY_RESOLVE_NO_URL',
+        kind: 'unknown',
+        stage: 'resolve',
+        source: 'origin',
+        retryable: r.retryable ?? true,
+        userMessage: msg,
+        detail: [r.detail, r.msg].filter(Boolean).join(' | ') || msg,
+      }), { source: 'fetch' })
       maybeOpenPanLogin(r.msg || '')
     }
     /*
@@ -1371,9 +1445,17 @@ async function load() {
     if (pu && !needsParse(r) && /^https?:/i.test(pu)) {
       loadingText.value = '正在检查线路…'
       const pf = await probeLine(pu, play.value.header)
+      lastProbe.value = pf
       if (myEpoch !== playEpoch) return
-      if (pf === 'dead') {
-        addFailedLine(flag.value, 1, '预检失败（地址打不开）')
+      if (pf.state === 'dead') {
+        const probeDetail = `probe state=dead${pf.status ? ` status=${pf.status}` : ''} ms=${pf.ms || 0} code=${pf.code || ''}${pf.msg ? ` msg=${pf.msg}` : ''}`
+        addFailedLine(
+          flag.value,
+          1,
+          `预检失败${pf.status ? `（HTTP ${pf.status}）` : ''}`,
+          'PLAY_PROBE_DEAD',
+          pf.status,
+        )
         const cand = nextLineCandidate.value
         if (cand) {
           error.value = ''
@@ -1382,7 +1464,16 @@ async function load() {
           switchLine(cand.name, { auto: true })
           return
         }
-        error.value = '这条播放地址预检失败，且没有其它线路可换'
+        finalizePlayFailure(createPlayFailure({
+          code: 'PLAY_PROBE_DEAD',
+          kind: pf.status ? 'http' : 'network',
+          stage: 'probe',
+          source: 'origin',
+          httpStatus: pf.status,
+          retryable: true,
+          userMessage: '这条播放地址预检失败，且没有其它线路可换',
+          detail: probeDetail,
+        }), { source: 'fetch' })
       }
     }
   } catch (e: any) {
@@ -1396,7 +1487,8 @@ async function load() {
      * 等后端起来后用户还得重进页面。恢复后自动重跑取址。
      */
     if (await enterBackendRestartIfNeeded(msg)) return
-    addFailedLine(flag.value, 1, `取址失败：${msg}`.slice(0, 60))
+    const userMessage = resolveErrorMessage(msg)
+    addFailedLine(flag.value, 1, `取址失败：${userMessage}`.slice(0, 80), 'PLAY_RESOLVE_ERROR')
     const cand = nextLineCandidate.value
     if (cand) {
       error.value = ''
@@ -1405,7 +1497,15 @@ async function load() {
       switchLine(cand.name, { auto: true })
       return
     }
-    error.value = msg
+    finalizePlayFailure(createPlayFailure({
+      code: 'PLAY_RESOLVE_ERROR',
+      kind: 'network',
+      stage: 'resolve',
+      source: 'backend',
+      retryable: true,
+      userMessage,
+      detail: msg,
+    }), { source: 'fetch' })
   } finally {
     if (myEpoch === playEpoch) loading.value = false
     /*
@@ -1593,7 +1693,7 @@ function loadFailedLines(): string[] {
  *   其余（4xx/解析失败/预检死）= 1。
  * @param human 给错误页"线路清单"用的一句话真实原因（可选）
  */
-function addFailedLine(name: string, weight = 1, human = '') {
+function addFailedLine(name: string, weight = 1, human = '', code?: string, httpStatus?: number) {
   const list = loadFailedLines()
   if (!list.includes(name)) list.push(name)
   try {
@@ -1601,7 +1701,7 @@ function addFailedLine(name: string, weight = 1, human = '') {
   } catch {
     /* 存不下就算了，只影响防横跳 */
   }
-  recordLineFail(name, human)
+  recordLineFail(name, human, code, httpStatus)
   // 跨会话的线路健康（#16）：下次进同站同线路直接排后 / 用短看门狗
   noteLineFail(site, name, weight)
   if (name === flag.value) refreshLineWatch()
@@ -1618,13 +1718,74 @@ const nextLineCandidate = computed(() => {
  *
  * <p>错误页第二层：线路名 + 一句话真实原因（不再按看门狗位置猜）。
  * 只记失败——某条线播起来了，started 事件会把错误页整个撤掉。
+ *
+ * <p>2026-12-18：自动换线会重新进入 load()，原实现每次把数组清零，导致
+ * "N 条线路都失败了"只剩最后一条。现在按 站点+影片+集 存到 sessionStorage，
+ * 自动换线只追加；手动重试/手动换线/切集才重置。
  */
-const lineAttempts = ref<Array<{ name: string; human: string }>>([])
+interface LineAttempt {
+  name: string
+  human: string
+  code?: string
+  httpStatus?: number
+  at: number
+}
 
-function recordLineFail(name: string, human: string) {
+const ATTEMPTS_PREFIX = 'meow.play.attempts.v1:'
+const attemptsKey = computed(
+  () => `${ATTEMPTS_PREFIX}${site}|${vodId || title || libraryFile.value}|${epName.value}`,
+)
+
+function readAttempts(): LineAttempt[] {
+  try {
+    const raw = sessionStorage.getItem(attemptsKey.value)
+    if (!raw) return []
+    const arr = JSON.parse(raw)
+    if (!Array.isArray(arr)) return []
+    return arr
+      .filter((x) => x && typeof x.name === 'string')
+      .map((x: any) => ({
+        name: String(x.name),
+        human: String(x.human || ''),
+        code: typeof x.code === 'string' ? x.code : undefined,
+        httpStatus: Number.isFinite(Number(x.httpStatus)) ? Number(x.httpStatus) : undefined,
+        at: Number(x.at) || 0,
+      }))
+  } catch {
+    return []
+  }
+}
+
+const lineAttempts = ref<LineAttempt[]>(readAttempts())
+
+function saveAttempts(): void {
+  try {
+    sessionStorage.setItem(attemptsKey.value, JSON.stringify(lineAttempts.value.slice(-20)))
+  } catch {
+    /* 存不下只影响错误页历史展示 */
+  }
+}
+
+function resetLineAttempts(): void {
+  lineAttempts.value = []
+  try {
+    sessionStorage.removeItem(attemptsKey.value)
+  } catch {
+    /* ignore */
+  }
+}
+
+function recordLineFail(name: string, human: string, code?: string, httpStatus?: number) {
   const hit = lineAttempts.value.find((a) => a.name === name)
-  if (hit) hit.human = human || hit.human
-  else lineAttempts.value.push({ name, human })
+  if (hit) {
+    hit.human = human || hit.human
+    if (code) hit.code = code
+    if (httpStatus) hit.httpStatus = httpStatus
+    hit.at = Date.now()
+  } else {
+    lineAttempts.value.push({ name, human, code, httpStatus, at: Date.now() })
+  }
+  saveAttempts()
 }
 
 /** 正在自动换源时的提示文案 */
@@ -1649,6 +1810,48 @@ const hopError = ref('')
  *   只有播放器真的报 timeout / stall 才算看门狗到期。
  */
 const lastPlayKind = ref<PlayErrorKind | ''>('')
+
+function finalizePlayFailure(
+  f: PlayFailure,
+  opts: { source?: 'fetch' | 'play'; hop?: string } = {},
+): PlayFailure {
+  const withTrace: PlayFailure = {
+    ...f,
+    line: f.line || flag.value,
+    traceId: f.traceId || currentTraceId() || undefined,
+  }
+  failure.value = withTrace
+  error.value = withTrace.userMessage
+  errorSource.value = opts.source || (withTrace.stage === 'resolve' || withTrace.stage === 'parse' || withTrace.stage === 'probe' ? 'fetch' : 'play')
+  lastPlayKind.value = withTrace.kind
+  playError.value = withTrace.userMessage
+  hopError.value = opts.hop || ''
+  // 最终失败只记一条本地事件 + 一条后端日志；HLS 非致命错误不会走到这里
+  const summary = `[${withTrace.code}] ${withTrace.userMessage}`
+    + (withTrace.httpStatus ? ` (HTTP ${withTrace.httpStatus})` : '')
+    + (withTrace.line ? ` · 线路=${withTrace.line}` : '')
+    + (withTrace.traceId ? ` · trace=${withTrace.traceId.slice(0, 8)}` : '')
+  logEvent('error', 'play', summary)
+  reportClientLog('warn', `${summary} · stage=${withTrace.stage} · source=${withTrace.source}`.slice(0, 600), 'play')
+  return withTrace
+}
+
+function clearFailureState(): void {
+  failure.value = null
+  error.value = ''
+  playError.value = ''
+  hopError.value = ''
+  lastPlayKind.value = ''
+}
+
+/** 把 requestUncached 的技术错误折叠成可读主文案，原文只进 detail。 */
+function resolveErrorMessage(raw: string): string {
+  const msg = String(raw || '')
+  if (/^\[(?:GET|POST|PUT|DELETE)\]/i.test(msg)) return '获取播放地址失败（后端请求异常）'
+  if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) return '获取播放地址失败（连不上后端）'
+  if (/timeout|timed out|abort/i.test(msg)) return '获取播放地址失败（请求超时）'
+  return msg || '获取播放地址失败'
+}
 /** 后端有没有 ffmpeg；null = 还没探测过 */
 const transcodeOk = ref<boolean | null>(null)
 /** 高丢帧自愈要求的最小输出高度（0 = 不检查）；tryTranscode 读一次就清零 */
@@ -1696,6 +1899,23 @@ function transcodeUnavailableMain(): string {
     : '这个格式本机播不了：当前后端没有 ffmpeg'
 }
 
+/** 转码失败 → 统一失败对象（保留后端 code/phase/error 供诊断）。 */
+function transcodeFailure(r: { code?: string; error?: string; phase?: string }): PlayFailure {
+  const code = `PLAY_TRANSCODE_${String(r.code || 'FAILED').toUpperCase()}`
+  const msg = transcodeErrorMessage({ ok: false, ...r })
+  const noFfmpeg = r.code === 'no_ffmpeg'
+  return createPlayFailure({
+    code,
+    kind: 'media',
+    stage: 'transcode',
+    source: 'backend',
+    retryable: r.code === 'job_lost' || r.code === 'stalled' || r.code === 'source_timeout' || r.code === 'timeout',
+    userMessage: msg,
+    detail: `code=${r.code || ''} phase=${r.phase || ''}${r.error ? ` error=${r.error}` : ''}`.slice(0, 1000),
+    actions: noFfmpeg ? ['native', 'open_playback_guide', 'retry'] : undefined,
+  })
+}
+
 /**
  * 能力预检失败时的统一收尾（2026-11-27）。
  *
@@ -1719,10 +1939,17 @@ function handleTranscodeUnavailable(silent: boolean): void {
   libraryNoDirect.value = false
   loading.value = false
   loadingText.value = ''
-  playError.value = ''
-  // 原始技术原因留在 hopError：诊断靠它命中 TRANSCODE_UNAVAILABLE，UI 层再降级
-  hopError.value = 'ffmpeg 不可用（本端没有转码能力）'
-  error.value = transcodeUnavailableMain()
+  const userMessage = transcodeUnavailableMain()
+  finalizePlayFailure(createPlayFailure({
+    code: isIosShell() ? 'PLAY_TRANSCODE_NO_FFMPEG_IOS' : 'PLAY_TRANSCODE_NO_FFMPEG',
+    kind: 'media',
+    stage: 'transcode',
+    source: 'backend',
+    retryable: false,
+    userMessage,
+    detail: 'ffmpeg 不可用（本端没有转码能力）',
+    actions: ['native', 'open_playback_guide', 'retry'],
+  }), { source: 'play', hop: 'ffmpeg 不可用（本端没有转码能力）' })
 }
 
 /**
@@ -1732,16 +1959,23 @@ function handleTranscodeUnavailable(silent: boolean): void {
  * 让人以为是片子的问题。命中转码缺失就换成能力说明（2026-11-27 用户实报：
  * 错误页大字显示「找不到 ffmpeg（policy.json 或 PATH 均未配置）」）。
  */
-const errorMainText = computed(() =>
-  isTranscodeUnavailableText(error.value) || isTranscodeUnavailableText(hopError.value)
+const errorMainText = computed(() => {
+  if (failure.value) return failure.value.userMessage
+  return isTranscodeUnavailableText(error.value) || isTranscodeUnavailableText(hopError.value)
     ? transcodeUnavailableMain()
-    : error.value,
-)
+    : error.value
+})
 
 /** 错误页第二行：命中转码缺失时给可执行的下一步，否则照旧显示技术原因 */
 const errorSubText = computed(() => {
   if (isTranscodeUnavailableText(error.value) || isTranscodeUnavailableText(hopError.value)) {
     return '换 MP4/HLS 源，或用装了 ffmpeg 的端播放（PC 装插件 / Docker / TV 本机执行）'
+  }
+  if (failure.value) {
+    if (failure.value.stage === 'parse') return '可检查解析器配置，或换一条线路'
+    return failure.value.retryable
+      ? '可以重试或换一条线路，技术细节已放在诊断信息里'
+      : '建议换一条线路试试'
   }
   return hopError.value
 })
@@ -1758,6 +1992,106 @@ const guardBlockedError = computed(() =>
 function openGuardDiagnostics() {
   void router.push({ name: 'diagnostics', query: { tab: 'doctor' } })
 }
+
+/** 错误页环境信息（不依赖隐藏的 traceHint，截图给 AI 也能读到） */
+const failureEnv = computed(() => {
+  let ver = ''
+  try {
+    ver = appVersion()
+  } catch {
+    /* 版本拿不到不影响错误页 */
+  }
+  let plat = ''
+  try {
+    plat = platformName()
+  } catch {
+    plat = isIosShell() ? 'ios' : isTvShell() ? 'tv' : 'web'
+  }
+  return {
+    version: ver || '未知版本',
+    platform: plat || (isIosShell() ? 'ios' : isTvShell() ? 'tv' : 'web'),
+  }
+})
+
+const failureDiagnostics = computed(() => {
+  const f = failure.value
+  if (!f) return null
+  return {
+    schema: 'meow.playFailure.v1',
+    timestamp: new Date().toISOString(),
+    code: f.code,
+    stage: f.stage,
+    source: f.source,
+    httpStatus: f.httpStatus || null,
+    retryable: f.retryable,
+    userMessage: f.userMessage,
+    detail: f.detail,
+    traceId: f.traceId || null,
+    appVersion: failureEnv.value.version,
+    platform: failureEnv.value.platform,
+    shell: isIosShell() ? 'ios' : isTvShell() ? 'tv' : 'web',
+    site,
+    vodId: vodId || null,
+    episode: epName.value || null,
+    line: f.line || flag.value || null,
+    parser: parseFrom.value || null,
+    probe: lastProbe.value || null,
+    resolveWarning: lastResolveWarning.value || null,
+    playFormat: play.value?.format || null,
+    attempts: lineAttempts.value,
+  }
+})
+
+const copyNotice = ref('')
+let copyNoticeTimer: number | undefined
+function flashCopyNotice(msg: string) {
+  copyNotice.value = msg
+  clearTimeout(copyNoticeTimer)
+  copyNoticeTimer = window.setTimeout(() => (copyNotice.value = ''), 3500)
+}
+
+function legacyCopyText(text: string): boolean {
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function copyFailureDiagnostics() {
+  const data = failureDiagnostics.value
+  if (!data) return
+  const text = JSON.stringify(data, null, 2)
+  try {
+    if (iosCopyText(text)) {
+      flashCopyNotice('已复制诊断信息')
+      return
+    }
+  } catch {
+    /* 继续走浏览器路径 */
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    flashCopyNotice('已复制诊断信息')
+    return
+  } catch {
+    /* 兼容旧 WebView */
+  }
+  if (legacyCopyText(text)) {
+    flashCopyNotice('已复制诊断信息（兼容模式）')
+  } else {
+    flashCopyNotice('当前环境不支持剪贴板，请展开诊断信息手动选择')
+  }
+}
+
 
 /** 播放器报错 */
 /** 当前环境能用原生播放器（仅 TV 壳） */
@@ -1914,6 +2248,8 @@ function tryNative() {
 const iosNativeLayer = ref(isIosNativeLayer())
 /** 刚从端内播放器退出（父页面据此显示"重新打开"面板，而不是尝试 web 直连 MKV） */
 const nativeExited = ref(false)
+/** 端内播放器关闭时的失败说明（正常退出为空） */
+const nativeExitHint = ref('')
 
 
 /*
@@ -1935,6 +2271,7 @@ watch(
 /** 从"已退出"面板重新拉起端内播放器 */
 function reopenNative() {
   nativeExited.value = false
+  nativeExitHint.value = ''
   nativeJustClosed = false
   if (!tryIosNative()) showSilentHint('端内播放器没拉起来（地址或桥异常）')
 }
@@ -2131,10 +2468,11 @@ function tryIosNative(): boolean {
       busyHint.value = false
       busyRetrying.value = false
       clearTimeout(busyTimer)
-      hopError.value = !r.playlist
-        ? transcodeErrorMessage(r)
-        : (r.error || '转码失败')
-      error.value = playError.value || '播放失败'
+      const tf = transcodeFailure(r)
+      finalizePlayFailure(
+        playError.value ? { ...tf, userMessage: playError.value } : tf,
+        { source: 'play', hop: tf.userMessage },
+      )
       loadingText.value = ''
       return
     }
@@ -2202,8 +2540,17 @@ function tryIosNative(): boolean {
   } catch (e) {
     if (myEpoch !== playEpoch) return
     transcodeWaiting.value = false
-    hopError.value = e instanceof Error ? e.message : String(e)
-    error.value = playError.value || '播放失败'
+    const detail = errorDetail(e)
+    const tf = createPlayFailure({
+      code: 'PLAY_TRANSCODE_ERROR',
+      kind: 'media',
+      stage: 'transcode',
+      source: 'backend',
+      retryable: true,
+      userMessage: playError.value || '转码请求失败',
+      detail,
+    })
+    finalizePlayFailure(tf, { source: 'play', hop: detail })
     loadingText.value = ''
   }
 }
@@ -2257,9 +2604,16 @@ function cancelTranscodeWait() {
   if (t) void cancelTranscode(t)
   loading.value = false
   loadingText.value = ''
-  errorSource.value = 'play'
-  hopError.value = '已停止等待，后端转码任务已取消'
-  error.value = playError.value || '已取消转码等待'
+  const f = createPlayFailure({
+    code: 'PLAY_TRANSCODE_CANCELLED',
+    kind: 'stall',
+    stage: 'transcode',
+    source: 'backend',
+    retryable: true,
+    userMessage: playError.value || '已取消转码等待',
+    detail: '用户取消等待，后端转码任务已取消',
+  })
+  finalizePlayFailure(f, { source: 'play', hop: '已停止等待，后端转码任务已取消' })
 }
 
 /** 后端返回的是 `/api/...` 相对路径；PC 端 base 是绝对地址，要拼上。 */
@@ -2398,7 +2752,11 @@ async function tryLibraryTranscode(lib: string, file: string, copy = false, repa
       busyRetrying.value = false
       clearTimeout(busyTimer)
       // 按后端 code 说人话（slow_4k / no_ffmpeg / source_timeout…）
-      error.value = transcodeErrorMessage(r)
+      const tf = transcodeFailure(r)
+      finalizePlayFailure(
+        playError.value ? { ...tf, userMessage: playError.value } : tf,
+        { source: 'play', hop: tf.userMessage },
+      )
       // 收掉整页加载遮罩：否则 error 分支会被「loading && !src」遮住，
       // 用户只看到一直转圈（F5 预判路径进这里时 loading 还是 true）
       loading.value = false
@@ -2463,7 +2821,17 @@ async function tryLibraryTranscode(lib: string, file: string, copy = false, repa
   } catch (e) {
     if (myEpoch !== playEpoch) return
     transcodeWaiting.value = false
-    error.value = e instanceof Error ? e.message : String(e)
+    const detail = errorDetail(e)
+    const tf = createPlayFailure({
+      code: 'PLAY_LIBRARY_TRANSCODE_ERROR',
+      kind: 'media',
+      stage: 'transcode',
+      source: 'backend',
+      retryable: true,
+      userMessage: '本地文件转码请求失败',
+      detail,
+    })
+    finalizePlayFailure(tf, { source: 'play', hop: detail })
     loading.value = false
   }
 }
@@ -2821,9 +3189,7 @@ function onDownshift(p: { height: number }) {
  * 任何陈旧的失败状态都清掉——正常播放是最高优先级的事实。
  */
 function onPlayStarted() {
-  error.value = ''
-  playError.value = ''
-  hopError.value = ''
+  clearFailureState()
   autoRetryHint.value = ''
   transcodeWaiting.value = false
 }
@@ -2915,19 +3281,24 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
     (libraryNoDirect.value || isHi10p(mediaProbe.value || {}))
   ) {
     // 已经决定不走直连（转码/原生/10-bit）：直连元素残余的解码错误不应再弹错误页
-    playError.value = ''
+    clearFailureState()
     return
   }
   autoRetryHint.value = ''
-  // kind 要先取出来：下面记账的权重按它分档
-  const kind = isPlayErrorPayload(payload) ? payload.kind : 'unknown'
-  const msg = isPlayErrorPayload(payload) ? payload.msg : String(payload)
+  // 新 payload 带结构化 failure；老路径/字符串仍可降级到 kind + msg
+  const pf = isPlayErrorPayload(payload) ? payload.failure : undefined
+  const kind = pf?.kind || (isPlayErrorPayload(payload) ? payload.kind : 'unknown')
+  const rawMsg = isPlayErrorPayload(payload) ? payload.msg : String(payload)
+  const msg = (pf?.userMessage || rawMsg).replace(/^播放失败：/, '')
+  const traceId = pf?.traceId || currentTraceId() || undefined
   // 已有失败记录说明这次换过来也没成，先把当前线路也记上。
   // stall/timeout 记半分：多半是源站慢，不该把这条线永久打入冷宫（2026-12-05）
   addFailedLine(
     flag.value,
     kind === 'stall' || kind === 'timeout' ? 0.5 : 1,
     msg,
+    pf?.code,
+    pf?.httpStatus,
   )
 
   // ★ 不再自动切到原生播放器（ExoPlayer）。
@@ -2939,25 +3310,45 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
   //
   //   现在保留入口但不自动触发：错误页上有「用原生播放器打开」按钮
   //   （见 useNativePlayer），用户想试才点。换线路 / 转码兜底不变。
-  // 链路：播放器侧失败也要落树。code 用 kind，便于按"起播超时 / 解码失败"聚合
-  addSpan('player.error', false, 0, `PLAYER_${String(kind).toUpperCase()}`)
+  // 链路：播放器侧失败也要落树。code 优先用稳定 PLAY_*，便于按错误码聚合
+  addSpan('player.error', false, 0, pf?.code || `PLAYER_${String(kind).toUpperCase()}`)
   if (activeTrace()) {
-    endTrace(false, `PLAYER_${String(kind).toUpperCase()}`)
+    endTrace(false, pf?.code || `PLAYER_${String(kind).toUpperCase()}`)
     traceHint.value = lastFailHint()
   }
   // 诊断用：只有 timeout/stall 才算"起播看门狗到期"（见 lastPlayKind 注释）
   lastPlayKind.value = kind
+
+  let failureObj: PlayFailure = pf || createPlayFailure({
+    code: `PLAYER_${String(kind).toUpperCase()}`,
+    kind,
+    stage: kind === 'http' ? 'hls_manifest' : kind === 'media' ? 'media' : kind === 'stall' ? 'hls_fragment' : 'unknown',
+    source: kind === 'media' ? 'browser' : 'origin',
+    httpStatus: undefined,
+    retryable: kind === 'network' || kind === 'timeout' || kind === 'stall' || kind === 'unknown',
+    userMessage: msg,
+    detail: msg,
+    line: flag.value,
+    traceId,
+  })
+
   /*
    * `.strm` 的地址通常是**时效链接**（网盘签名几十分钟就过期）。
    * 打不开时要说清"是直链过期了、不是播放器坏了"，否则用户只会一直重试。
    */
   if (libraryIsStrm.value && (kind === 'http' || kind === 'network' || kind === 'stall')) {
-    playError.value = `直链打不开（.strm 里的地址多半已过期，需要重新生成直链）\n${msg}`
-    hopError.value = ''
-    return
+    failureObj = createPlayFailure({
+      code: 'PLAY_STRM_EXPIRED',
+      kind,
+      stage: 'resolve',
+      source: 'origin',
+      retryable: true,
+      userMessage: '直链打不开（.strm 里的地址多半已过期，需要重新生成直链）',
+      detail: msg,
+      line: flag.value,
+      traceId,
+    })
   }
-  playError.value = msg
-  hopError.value = ''
 
   // 浏览器解不了的格式（MKV 容器 / HEVC / DTS 音轨）换线路也没用：
   // 同一集在不同源上编码基本一样。这里让后端现转 HLS 兜一次——
@@ -3002,8 +3393,7 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
   const cand = nextLineCandidate.value
   if (!cand) {
     // 全试完了：停在错误页，让用户自己决定
-    errorSource.value = 'play'
-    error.value = msg
+    finalizePlayFailure({ ...failureObj, line: failureObj.line || flag.value, traceId }, { source: 'play' })
     return
   }
 
@@ -3014,10 +3404,10 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
 
 /** 错误页的「重试」：清掉失败记录，重新走一遍（含自动换源的机会） */
 function retryFromError() {
-  error.value = ''
-  playError.value = ''
-  hopError.value = ''
+  clearFailureState()
+  lastProbe.value = null
   errorSource.value = 'fetch'
+  resetLineAttempts()
   try {
     sessionStorage.removeItem(FAILED_KEY)
   } catch {
@@ -3614,19 +4004,35 @@ onMounted(() => {
      * 「本端没有转码能力」那张错误页上（黑底 + 文字），用户看到的就是黑屏。
      */
     nativeJustClosed = true
-    error.value = ''
-    hopError.value = ''
-    playError.value = ''
+    clearFailureState()
     loading.value = false
     loadingText.value = ''
     transcodeWaiting.value = false
     libraryNoDirect.value = false
+    if (r.errorCode) {
+      const f = createPlayFailure({
+        code: r.errorCode,
+        kind: 'media',
+        stage: 'native',
+        source: 'native',
+        retryable: true,
+        userMessage: r.errorMessage || '端内播放器播放失败',
+        detail: `native errorCode=${r.errorCode}${r.errorMessage ? ` | ${r.errorMessage}` : ''}`,
+      })
+      failure.value = f
+      nativeExitHint.value = f.userMessage
+      const summary = `[${f.code}] ${f.userMessage} · 端内播放器`
+      logEvent('error', 'play', summary)
+      reportClientLog('warn', summary, 'play')
+    } else {
+      nativeExitHint.value = ''
+    }
     /*
      * 明确给一个"已退出"的界面：父页面若去尝试 web 直连 MKV 必然失败，
      * 用户看到的是黑屏 + 一个很小的错误页（2026-11-27 真机实报「返回黑屏」）。
      */
     nativeExited.value = true
-    dbg('ios-native-closed', `${r.positionSec}/${r.durationSec} ended=${r.ended}`)
+    dbg('ios-native-closed', `${r.positionSec}/${r.durationSec} ended=${r.ended}${r.errorCode ? ` err=${r.errorCode}` : ''}`)
   })
 })
 onBeforeUnmount(() => {
@@ -3702,7 +4108,15 @@ function scheduleBusyRetry() {
       busyRetrying.value = false
       transcodeWaiting.value = false
       loadingText.value = ''
-      error.value = '排队超时：另一台设备仍在转码，稍后再试或换 1080p 线路'
+      finalizePlayFailure(createPlayFailure({
+        code: 'PLAY_TRANSCODE_BUSY_TIMEOUT',
+        kind: 'stall',
+        stage: 'transcode',
+        source: 'backend',
+        retryable: true,
+        userMessage: '排队超时：另一台设备仍在转码，稍后再试或换 1080p 线路',
+        detail: 'busy retry exceeded max retries',
+      }), { source: 'play' })
       return
     }
     loadingText.value = `排队中：另一台设备正在转 4K（第 ${busyRetries.value} 次重试）…`
@@ -3801,12 +4215,48 @@ async function syncProgressFromNative() {
 }
 
 /** 原生内嵌层关闭：壳会调这个钩子 —— 回网页后同步原生播放到的位置 */
-const onEmbedClosed = () => {
-  showSilentHint('已回到网页播放（该文件音轨网页解不了，仍无声）', false)
+const onEmbedClosed = (ev?: Event) => {
+  const detail = (ev as CustomEvent<{ errorCode?: string; errorMessage?: string }> | undefined)?.detail
+  if (detail?.errorCode) {
+    const f = createPlayFailure({
+      code: detail.errorCode,
+      kind: 'media',
+      stage: 'native',
+      source: 'native',
+      retryable: true,
+      userMessage: detail.errorMessage || '原生播放器播放失败',
+      detail: `native embed errorCode=${detail.errorCode}${detail.errorMessage ? ` | ${detail.errorMessage}` : ''}`,
+    })
+    failure.value = f
+    const summary = `[${f.code}] ${f.userMessage}`
+    logEvent('error', 'play', summary)
+    reportClientLog('warn', summary, 'play')
+    showSilentHint(f.userMessage, false, false)
+  } else {
+    showSilentHint('已回到网页播放（该文件音轨网页解不了，仍无声）', false)
+  }
   void syncProgressFromNative()
 }
+/** 独立原生整页播放失败：返回主界面后由壳派发，进入统一错误页/日志 */
+const onNativeError = (ev?: Event) => {
+  const detail = (ev as CustomEvent<{ errorCode?: string; errorMessage?: string }> | undefined)?.detail
+  if (!detail?.errorCode) return
+  finalizePlayFailure(createPlayFailure({
+    code: detail.errorCode,
+    kind: 'media',
+    stage: 'native',
+    source: 'native',
+    retryable: true,
+    userMessage: detail.errorMessage || '原生播放器播放失败',
+    detail: `native activity errorCode=${detail.errorCode}${detail.errorMessage ? ` | ${detail.errorMessage}` : ''}`,
+  }), { source: 'play' })
+}
 window.addEventListener('meow-embed-closed', onEmbedClosed)
-onBeforeUnmount(() => window.removeEventListener('meow-embed-closed', onEmbedClosed))
+window.addEventListener('meow-native-error', onNativeError)
+onBeforeUnmount(() => {
+  window.removeEventListener('meow-embed-closed', onEmbedClosed)
+  window.removeEventListener('meow-native-error', onNativeError)
+})
 // 独立原生播放页（openNative 整页）返回时不会有 embed 钩子：页面重新可见就同步
 const onVisibilityChange = () => {
   if (document.visibilityState === 'visible') void syncProgressFromNative()
@@ -4677,8 +5127,8 @@ function switchLine(name: string, opts: { auto?: boolean } = {}) {
     } catch {
       /* 忽略 */
     }
-    // 线路清单也从头记（T4：错误页只列本轮尝试过的）
-    lineAttempts.value = []
+    // 手动换线开启新一轮尝试；自动换线不清，保留本轮所有线路证据
+    resetLineAttempts()
     // 记住这次选择，下次同片直接用它（切集/重进详情页/历史续播都生效）
     if (vodId) setLinePref(site, vodId, name)
   }
@@ -5008,7 +5458,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 拿到地址但不是 http，且还没有可播地址（首次进页面）：需要平台专用解析器 -->
-    <div v-else-if="needsParser && !src" class="grid h-full place-items-center px-6">
+    <div v-else-if="needsParser && !src && !error" class="grid h-full place-items-center px-6">
       <div class="max-w-md text-center">
         <div class="text-4xl opacity-40">🔐</div>
         <p class="mt-4 text-sm text-ink-2">该线路返回的是加密串，需要专用解析器</p>
@@ -5058,6 +5508,13 @@ onBeforeUnmount(() => {
     <div v-else-if="error && !iosNativeLayer" class="grid h-full place-items-center px-6">
       <div class="max-w-md text-center">
         <div class="text-4xl opacity-40">🎬</div>
+        <div v-if="failure" class="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-ink-3">
+          <span class="rounded bg-white/10 px-1.5 py-0.5 font-mono text-ink-2">{{ failure.code }}</span>
+          <span v-if="failure.traceId">trace {{ failure.traceId.slice(0, 8) }}</span>
+          <span>{{ failureEnv.platform }} · {{ failureEnv.version }}</span>
+          <span v-if="failure.httpStatus">HTTP {{ failure.httpStatus }}</span>
+          <span>{{ failure.stage }} / {{ failure.source }}</span>
+        </div>
         <p class="mt-4 text-sm text-ink-2">{{ errorMainText }}</p>
         <!--
           我们这一跳（转码/代理）的失败原因单独一行。
@@ -5075,6 +5532,15 @@ onBeforeUnmount(() => {
         >
           看《播放与转码》说明
         </button>
+        <button
+          v-if="failure && failure.stage === 'parse'"
+          type="button"
+          class="mt-2.5 rounded-full border border-line bg-card px-3 py-1.5 text-xs text-ink-2 transition hover:bg-card-hover"
+          @click="router.push({ name: 'settings' })"
+        >
+          检查解析器设置
+        </button>
+        <p v-if="copyNotice" class="mt-2 text-xs text-ink-3">{{ copyNotice }}</p>
         <!-- 只有"拿不到地址"才给这句；播放中途失败是另一回事 -->
         <p v-if="isFetchError" class="mt-2 text-xs text-ink-3">
           提示：这条线路没能取到播放地址（源站可能临时不可用），换个线路或换个源试试
@@ -5085,15 +5551,20 @@ onBeforeUnmount(() => {
           （量子起播成功它也挂着）；现在是本轮尝试的真实清单。
         -->
         <ul v-if="lineAttempts.length" class="mx-auto mt-3 max-w-md space-y-1 text-left text-xs">
-          <li v-for="a in lineAttempts" :key="a.name" class="flex gap-2">
+          <li v-for="a in lineAttempts" :key="a.name" class="flex flex-wrap gap-x-2 gap-y-0.5">
             <span class="text-warn">❌</span>
             <span class="shrink-0 text-ink-2">{{ a.name }}</span>
+            <span v-if="a.code" class="font-mono text-ink-3">[{{ a.code }}]</span>
             <span class="text-ink-3">{{ a.human }}</span>
           </li>
         </ul>
         <p v-if="allLinesFailed" class="mt-2 text-xs text-ink-3">
           {{ lineAttempts.length }} 条线路都失败了：稍后再试，或换个源
         </p>
+        <details v-if="failure?.detail" class="mx-auto mt-3 max-w-md text-left text-xs text-ink-3">
+          <summary class="cursor-pointer select-none">技术详情</summary>
+          <pre class="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-white/[0.04] p-2 font-mono text-[11px]">{{ failure.detail }}</pre>
+        </details>
         <!--
           链路结论不再上屏（T5，2026-12-05）：spans/毫秒是开发者遥测，
           用户无从读起；诊断面板和日志页仍然给得出完整链路。
@@ -5151,6 +5622,13 @@ onBeforeUnmount(() => {
             @click="openGuardDiagnostics"
           >
             去诊断中心解禁
+          </button>
+          <button
+            v-if="failure"
+            class="rounded-md bg-white/10 px-4 py-2 text-sm transition hover:bg-white/16"
+            @click="copyFailureDiagnostics"
+          >
+            复制诊断
           </button>
           <button
             class="rounded-md bg-white/10 px-4 py-2 text-sm transition hover:bg-white/16"
@@ -5430,6 +5908,7 @@ onBeforeUnmount(() => {
     >
       <div class="max-w-sm text-center">
         <p class="text-sm text-ink-2">已退出端内播放器</p>
+        <p v-if="nativeExitHint" class="mt-1.5 text-xs text-hot">{{ nativeExitHint }}</p>
         <p class="mt-1.5 text-xs text-ink-3">原生解码页已关闭，可以从这里继续。</p>
         <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
           <button

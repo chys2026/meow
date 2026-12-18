@@ -101,6 +101,22 @@ public class NativePlayerActivity extends Activity {
     /** 电源定时器到点暂停用：弱引用，避免 Activity 泄漏（见 pauseForPowerTimer）。 */
     private static java.lang.ref.WeakReference<NativePlayerActivity> ACTIVE =
             new java.lang.ref.WeakReference<>(null);
+    /** 原生整页播放失败的待回传信息；MainActivity.onResume 消费后派发 JS 事件 */
+    private static volatile String PENDING_ERROR_CODE = "";
+    private static volatile String PENDING_ERROR_MESSAGE = "";
+
+    static synchronized void recordError(String code, String message) {
+        PENDING_ERROR_CODE = code == null ? "" : code;
+        PENDING_ERROR_MESSAGE = message == null ? "" : message;
+    }
+
+    static synchronized String[] consumePendingError() {
+        if (PENDING_ERROR_CODE.isEmpty() && PENDING_ERROR_MESSAGE.isEmpty()) return null;
+        String[] out = new String[]{PENDING_ERROR_CODE, PENDING_ERROR_MESSAGE};
+        PENDING_ERROR_CODE = "";
+        PENDING_ERROR_MESSAGE = "";
+        return out;
+    }
     private PlayerView view;
     private DanmakuOverlay danmaku;
     private OkHttpClient http;
@@ -327,7 +343,9 @@ public class NativePlayerActivity extends Activity {
             public void onPlayerError(PlaybackException error) {
                 cancelWatchdog();
                 // 错误要说人话：电视上没人能看堆栈
-                showHint("播放失败：" + friendly(error));
+                String msg = "播放失败：" + friendly(error);
+                recordError("PLAY_NATIVE_EXO_" + error.errorCode, msg);
+                showHint(msg);
             }
         });
 
@@ -339,7 +357,9 @@ public class NativePlayerActivity extends Activity {
 
         watchdog = () -> {
             if (player != null && player.getPlaybackState() != Player.STATE_READY) {
-                showHint("起播超时（15 秒内没有画面）\n可能是编码不支持或地址失效");
+                String msg = "起播超时（15 秒内没有画面）\n可能是编码不支持或地址失效";
+                recordError("PLAY_NATIVE_EXO_TIMEOUT", msg);
+                showHint(msg);
             }
         };
         ui.postDelayed(watchdog, 15_000);
@@ -712,6 +732,7 @@ public class NativePlayerActivity extends Activity {
                         String danmakuUrl, String metaJson) {
         if (TextUtils.isEmpty(url)) return false;
         try {
+            consumePendingError();
             Intent i = new Intent(from, NativePlayerActivity.class);
             i.putExtra(EXTRA_URL, url);
             i.putExtra(EXTRA_TITLE, title);

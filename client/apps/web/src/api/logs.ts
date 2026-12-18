@@ -222,6 +222,17 @@ export function readClientLogs(): LogItem[] {
         error: string | null
         at: number
       }>
+      /** 只含失败请求，持久化且不受 100 条 net 环淘汰 */
+      netFail?: () => Array<{
+        method: string
+        url: string
+        status: number | null
+        ok: boolean
+        ms: number
+        bytes: number
+        error: string | null
+        at: number
+      }>
     }
   }
   const out: LogItem[] = readProcessLogs()
@@ -252,7 +263,14 @@ export function readClientLogs(): LogItem[] {
      *    实测真机上客户端与服务端日志是**交错**的（cli:net / srv:req / cli:ui），
      *    相邻合并几乎命中不了，投屏轮询照样铺满一屏（197 条）。
      */
-    const nets = d.net()
+    const rawNets = [...d.net(), ...(d.netFail ? d.netFail() : [])]
+    const seenNet = new Set<string>()
+    const nets = rawNets.filter((n) => {
+      const k = `${n.at}|${n.method}|${n.url}|${n.status}|${n.error || ''}`
+      if (seenNet.has(k)) return false
+      seenNet.add(k)
+      return true
+    })
     const seen = new Map<string, number>()
     for (let i = 0; i < nets.length; i++) {
       const n = nets[i]
