@@ -5,7 +5,7 @@ import { join } from 'node:path'
 /**
  * 2026-12-18 TV 体验收口：
  * 1. 搜索框回退系统原生输入法（不再用内置键盘）；
- * 2. TV media 解码失败不自动切原生，只在进度条上方给提示（重试 / 原生）；
+ * 2. TV media 解码失败不自动切原生，只在进度条上方提示（复用控制栏刷新/重播 + 原生）；
  * 3. 轮询快照条目数没变时不重新赋值，避免 TV 列表反复重渲染；
  * 4. hls.js/dash.js 异步加载期间换源时，旧异步任务不能继续建播放器。
  */
@@ -28,7 +28,7 @@ describe('TV 搜索输入恢复原生输入法', () => {
 })
 
 describe('TV media 失败只提示不自动切原生', () => {
-  it('onPlayerError 不再调用 embedPlay 自动切换', () => {
+  it('onPlayerError 不再调用 embedPlay 自动切换，提示引导控制栏刷新/重新播放', () => {
     const i = PLAY.indexOf('async function onPlayerError')
     expect(i).toBeGreaterThan(-1)
     const end = PLAY.indexOf('function retryFromError', i)
@@ -36,19 +36,33 @@ describe('TV media 失败只提示不自动切原生', () => {
     expect(seg).not.toContain('embedPlay(')
     expect(seg).not.toContain('TV_MEDIA_EMBED')
     expect(seg).toContain('player.tv_media_hint')
-    expect(seg).toContain('retry: true')
+    expect(seg).toContain('刷新')
+    expect(seg).toContain('重新播放')
+    expect(seg).toContain('dismissOnPlay: true')
     expect(seg).toContain('rememberNative: false')
   })
 
-  it('提示条提供「重试网页」与「用原生播放」，且不记住原生选择', () => {
-    expect(PLAY).toContain('silentHintRetry')
-    expect(PLAY).toContain('重试网页')
-    expect(PLAY).toContain('retryWebPlayerFromHint')
-    const i = PLAY.indexOf('function retryWebPlayerFromHint')
-    expect(i).toBeGreaterThan(-1)
-    expect(PLAY.slice(i, i + 900)).toContain('retryNow()')
+  it('提示条不再加「重试网页」按钮，只留「用原生播放」且不记住原生选择', () => {
+    expect(PLAY).not.toContain('重试网页')
+    expect(PLAY).not.toContain('retryWebPlayerFromHint')
+    expect(PLAY).toContain('silentHintDismissOnPlay')
     const j = PLAY.indexOf('function useNativeFromHint')
     expect(PLAY.slice(j, j + 700)).toContain('if (remember) setPref')
+  })
+
+  it('控制栏刷新/重新播放都能从错误态恢复：刷新重建并续播，重播错误态重建并从头', () => {
+    const reload = PLAYER.indexOf('function reloadSrc(')
+    expect(reload).toBeGreaterThan(-1)
+    const reloadSeg = PLAYER.slice(reload, reload + 500)
+    expect(reloadSeg).toContain('fromStart = false')
+    expect(reloadSeg).toContain('resumeAfterReload = fromStart ? 0')
+    expect(reloadSeg).toContain('setupSource(props.src)')
+    const restart = PLAYER.indexOf('function restart()')
+    expect(restart).toBeGreaterThan(-1)
+    const restartSeg = PLAYER.slice(restart, restart + 900)
+    expect(restartSeg).toContain('if (errorMsg.value)')
+    expect(restartSeg).toContain('errorMsg.value = \'\'')
+    expect(restartSeg).toContain('reloadSrc(true)')
   })
 
   it('VideoPlayer 暴露 retryNow 并防止异步引擎加载竞态', () => {

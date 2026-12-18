@@ -1033,6 +1033,17 @@ function restart() {
   if (!v) return
   // 重播是明确的"从头"：别让上一次刷新挂起的续播位置捣乱
   resumeAfterReload = 0
+  /*
+   * 错误覆盖层还在（解码失败 / 清单加载失败 / 媒体错误）：
+   * 此时只 seek(0)+play 起不来——hls/dash 可能已销毁或停在致命错误，
+   * errorMsg 也不会自己消失。和控制栏「刷新」一样重建同一地址，只是从头播。
+   */
+  if (errorMsg.value) {
+    errorMsg.value = ''
+    recoverAttempts = 0
+    reloadSrc(true)
+    return
+  }
   v.currentTime = 0
   // 同 seekTo：ref 不同步会让 inIntro 读到旧位置，片头跳过判据失真
   currentTime.value = 0
@@ -1295,12 +1306,12 @@ function getDuration(): number {
 }
 
 /** 刷新当前集：重新加载同一地址（源站卡住时用） */
-function reloadSrc() {
+function reloadSrc(fromStart = false) {
   const v = video.value
   if (!v || !props.src) return
   // 刷新/重试都续播到当前位置（用户口径 2026-11-18）；从头请用「重播」
   const at = Number.isFinite(v.currentTime) ? v.currentTime : 0
-  resumeAfterReload = at > 1 ? at : 0
+  resumeAfterReload = fromStart ? 0 : at > 1 ? at : 0
   loadingSrc.value = true
   setupSource(props.src)
   v.load()
@@ -1310,8 +1321,7 @@ function reloadSrc() {
 /**
  * 错误页的「重试」。
  *
- * 不复用 `reloadSrc`：那条路径会保留 errorMsg 之外的状态，
- * 而这里要先把错误清掉让覆盖层消失，否则用户点了没反应。
+ * 先清掉 errorMsg 让覆盖层立刻消失，再走刷新重建（setupSource 内部也会清错）。
  */
 function retryNow() {
   errorMsg.value = ''

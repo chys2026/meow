@@ -103,10 +103,10 @@ const silentHintNative = ref(false)
  * 不能只给「原生播放」一条死路。
  */
 const silentHintTranscode = ref(false)
-/** TV 网页解码失败的提示条：带「重试网页」按钮，不自动切走 */
-const silentHintRetry = ref(false)
 /** 本次提示里的「原生播放」是否要记住为下集默认（解码偶发失败不记住） */
 const silentHintRememberNative = ref(true)
+/** 播放恢复成功后自动撤掉提示（网页解码失败提示用） */
+const silentHintDismissOnPlay = ref(false)
 let silentHintTimer: number | undefined
 /** WebView 解码能力表（分配决策的输入；按端差异收敛在这里） */
 const WEBVIEW_VIDEO_CODECS_TV = ['h264', 'hevc']
@@ -3031,16 +3031,16 @@ function showSilentHint(
   text: string,
   withNative = false,
   withTranscode = false,
-  opts: { retry?: boolean; rememberNative?: boolean } = {},
+  opts: { rememberNative?: boolean; dismissOnPlay?: boolean } = {},
 ) {
   silentHint.value = text
   silentHintNative.value = withNative && hasNativePlayer()
   silentHintTranscode.value =
     withTranscode && isLibraryPlay.value && !!libraryLib.value && !!libraryFile.value
-  silentHintRetry.value = !!opts.retry
   silentHintRememberNative.value = opts.rememberNative !== false
+  silentHintDismissOnPlay.value = !!opts.dismissOnPlay
   clearTimeout(silentHintTimer)
-  if (!silentHintNative.value && !silentHintTranscode.value && !silentHintRetry.value) {
+  if (!silentHintNative.value && !silentHintTranscode.value) {
     silentHintTimer = window.setTimeout(() => (silentHint.value = ''), 8000)
   } else {
     // 带按钮的提示：TV 上直接把焦点送过去，遥控器不用先找
@@ -3053,8 +3053,8 @@ function dismissSilentHint() {
   silentHint.value = ''
   silentHintNative.value = false
   silentHintTranscode.value = false
-  silentHintRetry.value = false
   silentHintRememberNative.value = true
+  silentHintDismissOnPlay.value = false
 }
 
 /** 提示条上的「原生播放」：先把无声直连停掉，避免两边同时响 */
@@ -3064,30 +3064,13 @@ function useNativeFromHint() {
   silentHint.value = ''
   silentHintNative.value = false
   silentHintTranscode.value = false
-  silentHintRetry.value = false
   silentHintRememberNative.value = true
+  silentHintDismissOnPlay.value = false
   // 记住选择：下集不再重复问（设备能力不会变）。解码偶发失败不记住，免覆盖音轨策略
   if (remember) setPref('silentAction', 'native')
   if (isLibraryPlay.value) libraryNoDirect.value = true
   player.value?.pauseSilent?.()
   switchToNativePlayer()
-}
-
-/** 提示条上的「重试网页」：TV 解码偶发失败时原地重载同一地址，不跳原生 */
-function retryWebPlayerFromHint() {
-  clearTimeout(silentHintTimer)
-  silentHint.value = ''
-  silentHintNative.value = false
-  silentHintTranscode.value = false
-  silentHintRetry.value = false
-  silentHintRememberNative.value = true
-  const p = player.value as unknown as { retryNow?: () => void } | null
-  if (p && typeof p.retryNow === 'function') {
-    p.retryNow()
-  } else {
-    // 老播放器实例没有 expose 时退回页面级重试
-    retryFromError()
-  }
 }
 
 /**
@@ -3101,7 +3084,8 @@ function useTranscodeFromHint() {
   silentHint.value = ''
   silentHintNative.value = false
   silentHintTranscode.value = false
-  silentHintRetry.value = false
+  silentHintRememberNative.value = true
+  silentHintDismissOnPlay.value = false
   // ★ 不能用 transcodeTried 当守卫（2026-11-23 实测踩过）：提示条由
   //   onNoAudio 的 native-hint 分支弹出，那个分支已经把 transcodeTried
   //   置真（防重复分配），于是按钮点了直接 return —— 表现就是"点了没反应"。
@@ -3230,13 +3214,14 @@ function onPlayStarted() {
   clearFailureState()
   autoRetryHint.value = ''
   transcodeWaiting.value = false
-  // 网页重试/重新起播成功：撤掉解码失败提示条
-  if (silentHintRetry.value) {
+  // 网页刷新/重播/重试成功：撤掉解码失败提示条
+  if (silentHintDismissOnPlay.value) {
     clearTimeout(silentHintTimer)
     silentHint.value = ''
     silentHintNative.value = false
-    silentHintRetry.value = false
+    silentHintTranscode.value = false
     silentHintRememberNative.value = true
+    silentHintDismissOnPlay.value = false
   }
 }
 
@@ -3399,19 +3384,19 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
   /*
    * TV 壳：网页 <video> 解码/容器失败（HEVC / MKV / DTS / 10-bit 等）时，
    * 不在错误处理里自动跳原生（无论整页还是内嵌）：一方面用户明确要求不要
-   * 自动切，另一方面这类失败有时只是 WebView 解码器偶发异常——原地重试
-   * 或进一次原生再返回就能恢复。这里保留播放器现场，只在进度条上方给提示：
-   *   「重试网页」= 同一地址原地重载（VideoPlayer.retryNow）
-   *   「用原生播放」= 用户显式选择才切原生
+   * 自动切，另一方面这类失败有时只是 WebView 解码器偶发异常——原地刷新
+   * 或重播就能恢复。这里保留播放器现场，只在进度条上方给提示，恢复入口
+   * 复用控制栏已有的「刷新」「重新播放」按钮（以及错误层的「重试」），
+   * 「用原生播放」仍需用户显式点选才切。
    * 不进入换线/转码/错误页流程，避免把可恢复的偶发失败整页打断。
    */
   if (isTvShell() && kind === 'media' && canUseNative.value) {
     playError.value = msg
     hopError.value = ''
     addSpan('player.tv_media_hint', true, 0, 'NATIVE_HINT_ONLY')
-    showSilentHint('网页解码失败，可先重试；仍不行再切原生播放', true, false, {
-      retry: true,
+    showSilentHint('网页解码失败，可点下方「刷新」或「重新播放」；仍不行再切原生播放', true, false, {
       rememberNative: false,
+      dismissOnPlay: true,
     })
     return
   }
@@ -5397,8 +5382,8 @@ watch(
     silentHint.value = ''
     silentHintNative.value = false
     silentHintTranscode.value = false
-    silentHintRetry.value = false
     silentHintRememberNative.value = true
+    silentHintDismissOnPlay.value = false
     clearTimeout(silentHintTimer)
     // 转码机会也按集重置：上一集转过/无声检测触发过，下一集是另一个文件，
     // 音轨编码可能完全不同（AAC 直连有声、AC3 无声），不能沿用旧结论
@@ -6056,13 +6041,6 @@ onBeforeUnmount(() => {
         @click="useNativeFromHint"
       >
         用原生播放
-      </button>
-      <button
-        v-if="silentHintRetry"
-        class="shrink-0 rounded-md bg-accent/15 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-accent transition hover:bg-accent/25"
-        @click="retryWebPlayerFromHint"
-      >
-        重试网页
       </button>
       <button
         v-if="silentHintTranscode"
