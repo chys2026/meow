@@ -10452,6 +10452,7 @@ onBeforeUnmount(() => {
       </div>
       <p class="mt-1.5 text-[11px] leading-relaxed text-ink-3">
         密度是一组预设（滚动时长 + 显示区域），改下面两项任一项会自动变成「自定义」。
+        预设档位在小屏/矮屏上会自动补偿显示区域与透明度，大屏保持原参数（自定义档严格按你的数值）。
       </p>
       <div class="mt-3 border-t border-line pt-3">
         <div class="set-sub">
@@ -10477,12 +10478,12 @@ onBeforeUnmount(() => {
         <div class="mt-3 border-t border-line pt-3">
           <div class="set-sub">
             <span class="font-medium text-ink-2">屏蔽词</span>
-            <span>逗号或换行分隔，命中即不显示</span>
+            <span>逗号或换行分隔，支持 /正则/i，命中即不显示</span>
           </div>
           <textarea
             v-model="dmBlockInput"
             rows="2"
-            placeholder="例如：引战词, 剧透, 广告"
+            placeholder="例如：引战词, 剧透, /引流|加群/i"
             class="w-full resize-y rounded-md border border-line bg-card-sunken px-3 py-2 text-sm text-ink outline-none focus:border-accent/60"
             @blur="saveDmBlock"
           />

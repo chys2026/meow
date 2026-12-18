@@ -916,6 +916,16 @@ const dmReqCount = ref(0)
 const dmLastMs = ref<number | null>(null)
 const dmLastHttp = ref<number | null>(null)
 const dmLastAt = ref<number | null>(null)
+/** 首次弹幕加载超过 1.5 秒才提示，避免快速命中缓存/直取时闪一下 */
+const dmSlowLoading = ref(false)
+/** 用户点了当前空态/失败提示的「忽略」：直到切集或主动重试前不再弹出 */
+const dmNoticeDismissed = ref(false)
+let dmSlowTimer: number | undefined
+const dmFloatNotice = computed(() => {
+  if (!dmOn.value || dmNoticeDismissed.value) return false
+  if (dmLoading.value) return dmSlowLoading.value
+  return dmEmpty.value || dmNoData.value
+})
 let dmRetryTimer: number | undefined
 /** 快速换集防抖：只让最后一次停留的集发弹幕请求，避免连点切换打上游限流 */
 let dmLoadDebounceTimer: number | undefined
@@ -6944,6 +6954,7 @@ function patchDmOptions(patch: Partial<Prefs>) {
     scale: prefs.value.danmakuScale,
     duration: prefs.value.danmakuDuration,
     area: prefs.value.danmakuArea,
+    autoFit: prefs.value.danmakuDensity !== 'custom',
   })
 }
 
@@ -6961,6 +6972,7 @@ function pickDensity(d: Prefs['danmakuDensity']) {
     scale: prefs.value.danmakuScale,
     duration: prefs.value.danmakuDuration,
     area: prefs.value.danmakuArea,
+    autoFit: prefs.value.danmakuDensity !== 'custom',
   })
 }
 
@@ -6972,6 +6984,7 @@ function tuneDm(patch: { duration?: number; area?: number }) {
     scale: prefs.value.danmakuScale,
     duration: prefs.value.danmakuDuration,
     area: prefs.value.danmakuArea,
+    autoFit: prefs.value.danmakuDensity !== 'custom',
   })
 }
 
@@ -7089,6 +7102,7 @@ function onSeekInputClick(ev: MouseEvent) {
 /** 选中某一条：加载它的弹幕，并从当前进度接着放 */
 async function pickDm(item: DanmakuCandidate) {
   dmOverrideUrl.value = item.url
+  dmNoticeDismissed.value = false
   // 记住平台（360 候选取 platform，其余取 source），切集时用于同源沿用
   dmManualSource.value = dmPlatformOf(item)
   // 退出播放页/换线路再回来还要用它，否则手选源会丢
@@ -7107,6 +7121,7 @@ async function pickDm(item: DanmakuCandidate) {
 function clearDmOverride() {
   dmOverrideUrl.value = ''
   dmManualSource.value = ''
+  dmNoticeDismissed.value = false
   clearStoredDmOverride()
   clearDmUpgrade()
   // 手选请求还在路上：先掐掉，避免清掉后它晚到又把旧源应用回来
@@ -7127,6 +7142,25 @@ function clearDmOverride() {
     dmQuality.value = null
     dm.value?.clear()
   }
+}
+
+/** 空态/失败提示的「立即重试」：强制绕过失败负缓存，不等 30 秒 */
+function retryDanmakuNow() {
+  dmNoticeDismissed.value = false
+  if (dmOverrideUrl.value) {
+    void loadDanmaku(proxyDanmakuByUrl(dmOverrideUrl.value), { fresh: true, pick: true })
+    return
+  }
+  if (props.danmakuUrl) void loadDanmaku(props.danmakuUrl, { force: true })
+}
+
+function dismissDmNotice() {
+  dmNoticeDismissed.value = true
+}
+
+function openDmSearchFromNotice() {
+  dmNoticeDismissed.value = true
+  openDmSearch()
 }
 
 /**
@@ -7946,6 +7980,20 @@ const dmSourceLabel = computed(() => {
   return map[dmSource.value] || ''
 })
 
+/** 屏蔽词本地副本（读最新 prefs 兜底旧 prop）：支持在播放器面板里直接编辑并立即重过滤 */
+const dmBlockWordsLocal = ref(getPrefs().danmakuBlock || props.dmBlockWords || '')
+const dmBlockEdit = ref(dmBlockWordsLocal.value)
+watch(
+  () => props.dmBlockWords,
+  (v) => {
+    const next = v || ''
+    if (next !== dmBlockWordsLocal.value) applyDmBlockLocal(next)
+  },
+)
+watch(dmBlockWordsLocal, (v) => {
+  if (v !== dmBlockEdit.value) dmBlockEdit.value = v
+})
+
 /**
  * 时间校准的持久化键：播放器拿到的 title 是「片名 · 集」，天然按片/集区分。
  * 不用 site/vod_id —— 偏移取决于视频版本，换线路只要是同一版就该继续生效。
@@ -7990,7 +8038,7 @@ function pushDmOptionsToNative() {
     scale: p.danmakuScale,
     duration: p.danmakuDuration,
     area: p.danmakuArea,
-    block: props.dmBlockWords || '',
+    block: dmBlockWordsLocal.value,
     offset: dmOffset.value,
   })
 }
@@ -8005,7 +8053,7 @@ if (iosNative) {
         p.danmakuScale,
         p.danmakuDuration,
         p.danmakuArea,
-        props.dmBlockWords || '',
+        dmBlockWordsLocal.value,
         dmOffset.value,
       ].join('|')
     },
@@ -8026,35 +8074,98 @@ if (iosNative) {
 /**
  * 弹幕屏蔽。
  *
- * <p>三条规则：屏蔽词命中、纯符号刷屏、同屏重复（同一条文本在极短时间内
- * 连发多次——引战和刷屏的主要形态）。
+ * <p>三条规则：屏蔽词（支持 `/正则/i` 与普通词，不区分大小写）、纯符号刷屏、
+ * 同屏重复（同一条文本在极短时间内连发多次——引战和刷屏的主要形态）。
  *
- * <p>为什么在**加载时**过滤而不是渲染时：渲染每帧都在跑，逐条做字符串
- * includes 会白吃 CPU；加载时一次性过滤，之后每帧只处理剩下的。
+ * <p>为什么在**加载时**过滤而不是渲染时：渲染每帧都在跑，逐条做规则匹配
+ * 会白吃 CPU；加载时一次性过滤，之后每帧只处理剩下的。播放中修改屏蔽词时
+ * 通过 {@link applyDmBlockLocal} 立即重过滤当前队列和在场弹幕。
  */
-function filterDanmaku(list: Danmu[]): Danmu[] {
-  const words = String(props.dmBlockWords || '')
+interface DmBlockRule {
+  re?: RegExp
+  lower?: string
+}
+
+function parseDmBlockRules(raw: string): DmBlockRule[] {
+  const rules: DmBlockRule[] = []
+  const tokens = String(raw || '')
     .split(/[,，\n\r]+/)
     .map((w) => w.trim())
     .filter(Boolean)
-  if (!words.length && !list.length) return list
+  for (const token of tokens) {
+    const m = /^\/(.+)\/([a-zA-Z]*)$/.exec(token)
+    if (m) {
+      try {
+        // 去掉 g/y，避免 test() 的 lastIndex 状态导致漏判
+        const flags = m[2].replace(/[^imsu]/g, '')
+        rules.push({ re: new RegExp(m[1], flags) })
+        continue
+      } catch {
+        /* 非法正则退回普通词匹配，不能让一条坏规则让屏蔽失效 */
+      }
+    }
+    rules.push({ lower: token.toLowerCase() })
+  }
+  return rules
+}
 
+function isBlockedDmText(text: string, rules: DmBlockRule[]): boolean {
+  if (!text) return true
   // 纯符号/纯空白（去掉常见标点后什么都不剩）
-  const pureSymbol = (t: string) => !/[\p{L}\p{N}]/u.test(t)
+  if (!/[\p{L}\p{N}]/u.test(text)) return true
+  for (const r of rules) {
+    if (r.re) {
+      r.re.lastIndex = 0
+      if (r.re.test(text)) return true
+    } else if (r.lower && text.toLowerCase().includes(r.lower)) {
+      return true
+    }
+  }
+  return false
+}
+
+function filterDanmaku(list: Danmu[], rawRules?: string): Danmu[] {
+  const rules = parseDmBlockRules(rawRules ?? dmBlockWordsLocal.value)
+  if (!rules.length && !list.length) return list
 
   const out: Danmu[] = []
   // 同文本的最近出现时间：1.5 秒内重复视为刷屏，只留第一条
   const lastAt = new Map<string, number>()
   for (const d of list) {
-    if (!d.text) continue
-    if (pureSymbol(d.text)) continue
-    if (words.some((w) => d.text.includes(w))) continue
+    if (isBlockedDmText(d.text, rules)) continue
     const prev = lastAt.get(d.text)
     if (prev !== undefined && Math.abs(d.time - prev) < 1.5) continue
     lastAt.set(d.text, d.time)
     out.push(d)
   }
   return out
+}
+
+/** 只更新本地规则并立即重过滤（不写 prefs；用于 props 外部同步） */
+function applyDmBlockLocal(raw: string) {
+  dmBlockWordsLocal.value = raw
+  if (!dmRawList.length) return
+  const rules = parseDmBlockRules(raw)
+  // 已在场的弹幕立即移除命中项；队列替换保留在场未命中项
+  dm.value?.retainActive((d) => !isBlockedDmText(d.text, rules))
+  applyDmList(dmRawList, dmTotal.value, {
+    keepActive: true,
+    at: video.value?.currentTime ?? 0,
+  })
+}
+
+/** 播放器面板里提交屏蔽词：持久化到 prefs 并立即生效 */
+function commitDmBlockEdit() {
+  const raw = dmBlockEdit.value
+  if (raw === dmBlockWordsLocal.value) return
+  prefs.value = savePrefs({ danmakuBlock: raw })
+  applyDmBlockLocal(raw)
+  showDmHint(raw.trim() ? '已应用屏蔽词，当前弹幕已重新过滤' : '已清空屏蔽词')
+}
+
+function clearDmBlockEdit() {
+  dmBlockEdit.value = ''
+  commitDmBlockEdit()
 }
 
 /**
@@ -8122,7 +8233,7 @@ function applyDmList(
 
 async function loadDanmaku(
   url: string,
-  opts: { fresh?: boolean; serverOnly?: boolean; pick?: boolean; retry?: boolean } = {},
+  opts: { fresh?: boolean; serverOnly?: boolean; pick?: boolean; retry?: boolean; force?: boolean } = {},
 ) {
   /*
    * 端内原生渲染：**每一次**真正发生的弹幕加载都要同步给原生（2026-11-27）。
@@ -8154,16 +8265,19 @@ async function loadDanmaku(
   const pick = opts.pick === true
   /** 30 秒自动重试：保留 dmRetried=true，确保只重试一次（否则每次重试都被 clearDmRetry 复位成无限循环） */
   const retry = opts.retry === true
+  /** 用户点「立即重试」：前台请求但绕过本地/后端缓存（后端失败负缓存 30 秒，不绕过会立刻又空） */
+  const force = opts.force === true
+  const bypassCache = fresh || force
   /*
-   * 只有"前台加载"才抢断旧请求：
-   *   · 普通首屏/换集/换线/手选 —— 新请求必须让旧请求作废；
+   * 只有「前台加载」才抢断旧请求：
+   *   · 普通首屏/换集/换线/手选/立即重试 —— 新请求必须让旧请求作废；
    *   · serverOnly / 后台补全检查 —— 不能把用户刚点的弹幕源掐掉。
    *
    * ★ 这里必须 Abort：手选聚合源/直连源可能 20 秒不回（danmu_api 限流、
    *   iqiyi 分片探测），旧请求不掐会一直占着浏览器同源连接，视频分片和
    *   换线请求排在后面，表现就是"选了弹幕之后视频抖、换线播不了"。
    */
-  const foreground = pick || (!fresh && !serverOnly)
+  const foreground = pick || force || (!fresh && !serverOnly)
   let seq = 0
   let ctl: AbortController | null = null
   let timedOut = false
@@ -8191,7 +8305,7 @@ async function loadDanmaku(
       )
     }
   }
-  if ((!fresh && !serverOnly) || pick) {
+  if ((!fresh && !serverOnly) || pick || force) {
     dmLoading.value = true
     dmNoData.value = false
     if (retry) {
@@ -8203,6 +8317,12 @@ async function loadDanmaku(
     } else {
       clearDmRetry()
     }
+    if (dmSlowTimer) window.clearTimeout(dmSlowTimer)
+    dmSlowLoading.value = false
+    dmSlowTimer = window.setTimeout(() => {
+      dmSlowTimer = undefined
+      if (dmLoading.value) dmSlowLoading.value = true
+    }, 1500)
   }
   const reqStart = typeof performance !== 'undefined' && performance.now
     ? performance.now()
@@ -8214,7 +8334,7 @@ async function loadDanmaku(
     //
     // ★ fresh 检查必须绕过本地：否则 30 天的旧副本会永远挡住后台补全
     //   （2026-11-09 实锤：首屏 8000 条写本地后，服务端补全的 12000 永远取不到）。
-    if (!fresh && !serverOnly) {
+    if (!bypassCache && !serverOnly) {
       const local = await getLocalDanmaku(url)
       if (seq && seq !== dmLoadSeq) return
       if (local) {
@@ -8236,11 +8356,11 @@ async function loadDanmaku(
         }
       }
     }
-    // fresh 必须同时绕过客户端 IndexedDB 和后端 30 分钟缓存：
+    // 手选/立即重试必须绕过客户端 IndexedDB 和后端 30 分钟缓存：
     // 只加 cache:'no-store' 只绕过浏览器 HTTP 缓存，后端仍会回同一份。
-    const init: RequestInit = fresh ? { cache: 'no-store' } : {}
+    const init: RequestInit = bypassCache ? { cache: 'no-store' } : {}
     if (ctl) init.signal = ctl.signal
-    const res = await fetch(fresh ? freshDanmakuUrl(url) : url, init)
+    const res = await fetch(bypassCache ? freshDanmakuUrl(url) : url, init)
     if (seq && seq !== dmLoadSeq) {
       try {
         await res.body?.cancel()
@@ -8482,7 +8602,14 @@ async function loadDanmaku(
       dmLoadingUrl = ''
     }
     // pick 虽然带 fresh（绕过缓存），但它是用户点出来的请求，必须收掉 loading
-    if ((!fresh || pick) && (!foreground || seq === dmLoadSeq)) dmLoading.value = false
+    if ((!fresh || pick) && (!foreground || seq === dmLoadSeq)) {
+      dmLoading.value = false
+      if (dmSlowTimer) {
+        window.clearTimeout(dmSlowTimer)
+        dmSlowTimer = undefined
+      }
+      dmSlowLoading.value = false
+    }
   }
 }
 
@@ -8570,6 +8697,11 @@ function clearDmRetry() {
     window.clearTimeout(dmRetryTimer)
     dmRetryTimer = undefined
   }
+  if (dmSlowTimer) {
+    window.clearTimeout(dmSlowTimer)
+    dmSlowTimer = undefined
+  }
+  dmSlowLoading.value = false
   dmRetried = false
   dmEmpty.value = false
   dmRetryAt.value = null
@@ -8777,6 +8909,7 @@ onMounted(() => {
       scale: p.danmakuScale,
       duration: p.danmakuDuration,
       area: p.danmakuArea,
+      autoFit: p.danmakuDensity !== 'custom',
     })
     // 端内原生渲染时弹幕由原生 VlcDanmakuOverlay 画：web 引擎必须关掉，
     // 否则两层重复、而且透明 WebView 上的 canvas 会明显掉帧（2026-11-27 实测）
@@ -9281,6 +9414,7 @@ watch(prefs, (p) => {
     scale: p.danmakuScale,
     duration: p.danmakuDuration,
     area: p.danmakuArea,
+    autoFit: p.danmakuDensity !== 'custom',
   })
   dmOn.value = p.danmaku
   dm.value?.setEnabled(p.danmaku)
@@ -9999,6 +10133,7 @@ watch(
   (v) => {
     clearDmUpgrade()
     dmLocalCount.value = 0
+    dmNoticeDismissed.value = false
     if (dmLoadDebounceTimer) {
       window.clearTimeout(dmLoadDebounceTimer)
       dmLoadDebounceTimer = undefined
@@ -10284,12 +10419,31 @@ defineExpose({
           「弹幕 0 条 看不见」）。遮罩已改成带平台段的 .meow-ctrl-mask-top，
           两边一起才把对比度拉回 ≈4:1。
         -->
-        <div class="text-[11px] text-ink-2">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-2">
           <template v-if="dmEmpty && !dmLoading">
-            <span class="text-amber-400/90">弹幕加载失败（30 秒后重试）</span>
+            <span class="text-amber-400/90">弹幕加载失败，30 秒后自动重试</span>
+            <button
+              class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+              @click.stop="retryDanmakuNow()"
+            >立即重试</button>
+            <button
+              class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
+              @click.stop="openDmSearchFromNotice()"
+            >搜索弹幕</button>
           </template>
           <template v-else-if="dmNoData && !dmLoading">
-            <span class="text-ink-3">本集暂无弹幕</span>
+            <span :class="dmEmptyKind === 'failed' ? 'text-amber-400/90' : 'text-ink-3'">
+              {{ dmEmptyKind === 'failed' ? '弹幕仍加载失败，可手动搜索' : '本集暂无弹幕' }}
+            </span>
+            <button
+              v-if="dmEmptyKind === 'failed'"
+              class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+              @click.stop="retryDanmakuNow()"
+            >重试</button>
+            <button
+              class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
+              @click.stop="openDmSearchFromNotice()"
+            >搜索弹幕</button>
           </template>
           <template v-else>
             弹幕 {{ dmCount }}<template v-if="dmTotal > dmCount"> / {{ dmTotal }}{{ dmTruncated ? '+' : '' }}</template> 条<template v-if="dmLoading"> · 加载中…</template>
@@ -10323,6 +10477,72 @@ defineExpose({
       </button>
     </div>
 
+
+    <!--
+      弹幕加载/空态轻提示（控制栏收起时显示；展开后由顶栏承接操作）。
+      非 TV 可直接操作；TV 保持不可聚焦，避免抢走遥控器初始焦点。
+    -->
+    <div
+      v-if="dmFloatNotice && !showCtrl && !errorMsg && !locked"
+      class="pointer-events-none absolute left-1/2 top-[calc(env(safe-area-inset-top)+0.75rem)] z-40 -translate-x-1/2 sm:top-4"
+    >
+      <div
+        class="flex items-center gap-2 rounded-full border border-white/10 bg-black/70 px-3 py-1.5 text-[11px] text-ink shadow-xl"
+        :class="isTvEnv() ? 'pointer-events-none' : 'pointer-events-auto'"
+        @click.stop
+      >
+        <template v-if="dmLoading && dmSlowLoading">
+          <span class="inline-block h-3 w-3 animate-spin rounded-full border border-white/30 border-t-white/80" />
+          <span>弹幕加载中…</span>
+          <button
+            v-if="!isTvEnv()"
+            class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+            @click.stop="openDmSearchFromNotice()"
+          >搜索弹幕</button>
+          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
+        </template>
+        <template v-else-if="dmEmpty">
+          <span class="text-amber-300">弹幕加载失败</span>
+          <button
+            v-if="!isTvEnv()"
+            class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+            @click.stop="retryDanmakuNow()"
+          >立即重试</button>
+          <button
+            v-if="!isTvEnv()"
+            class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
+            @click.stop="openDmSearchFromNotice()"
+          >搜索弹幕</button>
+          <button
+            v-if="!isTvEnv()"
+            class="text-[10px] text-ink-3 hover:text-ink"
+            @click.stop="dismissDmNotice()"
+          >忽略</button>
+          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
+        </template>
+        <template v-else-if="dmNoData">
+          <span :class="dmEmptyKind === 'failed' ? 'text-amber-300' : 'text-ink-2'">
+            {{ dmEmptyKind === 'failed' ? '弹幕加载失败，可手动搜索' : '本集暂无弹幕' }}
+          </span>
+          <button
+            v-if="!isTvEnv() && dmEmptyKind === 'failed'"
+            class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+            @click.stop="retryDanmakuNow()"
+          >重试</button>
+          <button
+            v-if="!isTvEnv()"
+            class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
+            @click.stop="openDmSearchFromNotice()"
+          >搜索弹幕</button>
+          <button
+            v-if="!isTvEnv()"
+            class="text-[10px] text-ink-3 hover:text-ink"
+            @click.stop="dismissDmNotice()"
+          >忽略</button>
+          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
+        </template>
+      </div>
+    </div>
 
     <!-- 缓冲中：只转圈，不挡点击 -->
     <div
@@ -11947,6 +12167,9 @@ defineExpose({
             {{ d.label }}
           </button>
         </div>
+        <p v-if="prefs.danmakuDensity !== 'custom'" class="mt-1 text-[10px] leading-snug text-ink-3">
+          小屏/矮屏会自动补偿显示区域与透明度，大屏保持当前参数
+        </p>
       </div>
 
       <div class="mb-2.5">
@@ -12033,6 +12256,32 @@ defineExpose({
         />
       </label>
 
+      <div class="mt-2.5 border-t border-white/8 pt-2.5">
+        <div class="mb-1 flex items-center justify-between text-xs text-ink-2">
+          <span>屏蔽词</span>
+          <span class="text-[10px] text-ink-3">逗号/换行 · 支持 /正则/i</span>
+        </div>
+        <textarea
+          v-model="dmBlockEdit"
+          rows="2"
+          placeholder="例如：剧透, 广告, /引流|加群/i"
+          class="w-full resize-y rounded-md border border-white/10 bg-black/40 px-2 py-1 text-[11px] text-ink outline-none focus:border-player/50"
+          @change="commitDmBlockEdit()"
+        ></textarea>
+        <div class="mt-1 flex items-center justify-between gap-2">
+          <button
+            class="rounded bg-white/10 px-2 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
+            @click="commitDmBlockEdit()"
+          >应用</button>
+          <span class="min-w-0 flex-1 text-[10px] text-ink-3">修改后立即重过滤当前弹幕</span>
+          <button
+            v-if="dmBlockEdit"
+            class="shrink-0 text-[10px] text-accent hover:underline"
+            @click="clearDmBlockEdit()"
+          >清空</button>
+        </div>
+      </div>
+
       <!--
         时间校准：±30 秒、0.5 秒一档，按「片名 · 集」持久化。
         弹幕源和播放源版本不同（片头/回顾/片尾）时，整段会偏；这里让用户
@@ -12071,21 +12320,42 @@ defineExpose({
         </p>
       </div>
 
-      <div class="mt-3 flex items-center justify-between border-t border-white/8 pt-2.5">
-        <span class="text-[11px] text-ink-3">
+      <div class="mt-3 flex items-center justify-between gap-2 border-t border-white/8 pt-2.5">
+        <span class="min-w-0 text-[11px] text-ink-3">
           <template v-if="dmOverrideUrl">已手动指定弹幕源 · {{ dmCount }} 条</template>
-          <template v-else-if="dmEmpty && !dmLoading">当前 0 条（来源暂不可用）</template>
+          <template v-else-if="(dmEmpty || dmNoData) && !dmLoading">
+            {{ dmEmptyKind === 'no-data' ? '本集暂无弹幕' : '当前 0 条（来源暂不可用）' }}
+          </template>
           <template v-else>
             当前 {{ dmCount }}<template v-if="dmTotal > dmCount"> / {{ dmTotal }}{{ dmTruncated ? '+' : '' }}</template> 条<template v-if="dmSourceLabel"> · {{ dmSourceLabel }}</template>
           </template>
         </span>
-        <button
-          v-if="dmOverrideUrl"
-          class="text-[11px] text-accent hover:underline"
-          @click="clearDmOverride"
-        >
-          恢复自动
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          <template v-if="(dmEmpty || dmNoData) && !dmLoading">
+            <button
+              v-if="dmEmpty || dmEmptyKind === 'failed'"
+              class="text-[11px] text-accent hover:underline"
+              @click="retryDanmakuNow()"
+            >重试</button>
+            <button
+              class="text-[11px] text-accent hover:underline"
+              @click="openDmSearchFromNotice()"
+            >搜索弹幕</button>
+          </template>
+          <button
+            v-if="dmOverrideUrl"
+            class="text-[11px] text-accent hover:underline"
+            @click="clearDmOverride"
+          >
+            恢复自动
+          </button>
+        </div>
+      </div>
+      <div
+        v-if="(dmEmpty || dmNoData) && !dmLoading"
+        class="mt-1 text-[10px] leading-relaxed text-ink-3"
+      >
+        {{ dmEmptyKind === 'no-data' ? '源站明确返回无弹幕' : (dmEmptyReason ? dmReasonLabel(dmEmptyReason) : '暂未获取到有效弹幕') }}
       </div>
       <!-- 弹幕诊断（2026-11-09）：来源 / 本地缓存 / 后台补全状态，排障不用猜 -->
       <div

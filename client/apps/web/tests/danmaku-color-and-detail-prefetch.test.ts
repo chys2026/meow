@@ -137,9 +137,17 @@ describe('详情页预取第 1 集', () => {
     expect(body).toContain('return')
   })
 
+  it('详情页预取第 1 集：先探 play，spider 弹幕预热直取，否则回退标题', () => {
+    const body = region(DETAIL, 'function maybePrefetchFirstDanmaku', 1600)
+    expect(body).toContain('fetchPlay(site, line.name, first.url)')
+    expect(body).toContain("typeof pr?.danmaku === 'string'")
+    expect(body).toContain("via: 'spider'")
+    expect(body).toContain('prefetchDanmaku(name, first.name, year)')
+  })
+
   it('预取集中在 api 层，播放页与详情页共用同一个实现', () => {
     expect(WEB_API).toContain('export function prefetchDanmaku')
-    const body = region(WEB_API, 'export function prefetchDanmaku', 700)
+    const body = region(WEB_API, 'export function prefetchDanmaku', 1400)
     expect(body).toContain('POST')
     expect(body).toContain('catch(() => {})')   // 失败静默
     // 播放页不再自己拼 URL

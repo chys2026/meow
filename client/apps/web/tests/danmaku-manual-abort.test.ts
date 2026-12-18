@@ -65,7 +65,8 @@ describe('后端手选直连：不能无限等', () => {
     expect(server).toContain('if (complete) IQIYI_DURATION.put(tvId, seconds)')
   })
 
-  it('直取外部 URL 超时保持 10 秒，并支持透传 Referer/UA', () => {
-    expect(server).toContain('String body = fetchText(url, 10_000, referer.isEmpty() ? null : referer, ua);')
+  it('直取外部 URL 超时改为 4 秒（失败后回退标题不串行长等），并支持透传 Referer/UA', () => {
+    expect(server).toContain('private static final int DANMAKU_DIRECT_TIMEOUT_MS = 4_000;')
+    expect(server).toContain('String body = fetchText(url, DANMAKU_DIRECT_TIMEOUT_MS, referer.isEmpty() ? null : referer, ua);')
   })
 })

@@ -81,8 +81,10 @@ function scrollTop() {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 let prefetchFirstTimer: number | undefined
+let detailUnmounted = false
 onMounted(() => window.addEventListener('scroll', evalCompact, { passive: true }))
 onBeforeUnmount(() => {
+  detailUnmounted = true
   window.removeEventListener('scroll', evalCompact)
   if (compactRaf) cancelAnimationFrame(compactRaf)
   if (prefetchFirstTimer) {
@@ -354,7 +356,31 @@ function maybePrefetchFirstDanmaku(name: string) {
   if (prefetchFirstTimer) window.clearTimeout(prefetchFirstTimer)
   prefetchFirstTimer = window.setTimeout(() => {
     prefetchFirstTimer = undefined
-    prefetchDanmaku(name, first.name, item.value?.vod_year || '')
+    void (async () => {
+      const year = item.value?.vod_year || ''
+      /*
+       * 2026-12-18：详情页首集预取不再只按标题。
+       * 先轻量探一次 play：如果线路自带 spider 精确弹幕地址，直接预热
+       * `dmu|url` 直取缓存（与播放页命中同一个 key）；没有 spider 或探取
+       * 失败才回退按标题预热，保持旧行为不丢。
+       */
+      try {
+        const pr = await fetchPlay(site, line.name, first.url)
+        if (detailUnmounted) return
+        const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''
+        if (spiderDm) {
+          prefetchDanmaku(name, first.name, year, {
+            url: spiderDm,
+            via: 'spider',
+            header: pr.header,
+          })
+          return
+        }
+      } catch {
+        if (detailUnmounted) return
+      }
+      prefetchDanmaku(name, first.name, year)
+    })()
   }, 1500)
 }
 

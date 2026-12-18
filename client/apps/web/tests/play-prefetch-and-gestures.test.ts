@@ -76,8 +76,8 @@ describe('PlayView 的接入点', () => {
     expect(PLAY).toMatch(/:\s*await fetchPlay\(site, flag\.value, rawId\.value\)/)
   })
 
-  it('预取在播到 30 秒后才触发，且每集只一次', () => {
-    expect(PLAY).toMatch(/PLAY_PREFETCH_AFTER_SEC = 30/)
+  it('预取在播到 8 秒后触发（快速跳集也能吃到），且每集主路径只一次', () => {
+    expect(PLAY).toMatch(/PLAY_PREFETCH_AFTER_SEC = 8/)
     expect(PLAY).toMatch(/prefetchedPlayEp\.has\(key\)/)
     expect(PLAY).toMatch(/prefetchedPlayEp\.add\(key\)/)
   })

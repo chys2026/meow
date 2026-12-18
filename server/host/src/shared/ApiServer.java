@@ -14422,33 +14422,86 @@ public class ApiServer {
         String referer = safeDmHeaderParam(q.get("referer"));
         String ua = safeDmHeaderParam(q.get("ua"));
         String params = "via=" + via + "&direct=1";
-        if (direct.startsWith("http://") || direct.startsWith("https://")) {
+        final String clean = name.isEmpty() ? "" : cleanName(name);
+        int yearRaw = parseIntSafe(q.getOrDefault("year", "").trim(), 0);
+        if (yearRaw <= 0 && !name.isEmpty()) yearRaw = parseYearOf(name);
+        final int year = yearRaw;
+        int epRaw;
+        try {
+            epRaw = parseEpisodeNo(episode);
+        } catch (Exception e) {
+            epRaw = 1;
+        }
+        final int epNo = epRaw;
+        final String part = parseEpisodePart(episode);
+        // 沿用用户在上一集手选的平台偏好（腾讯/爱奇艺），直取失败回退时不能丢。
+        final String prefer = q.getOrDefault("prefer", "").trim();
+        final boolean directHttp = direct.startsWith("http://") || direct.startsWith("https://");
+        /*
+         * 直取失败回退标题搜索原来串行：直取最坏等 10 秒，失败后才开始
+         * 6–12 秒的标题搜索 → 用户十几秒没弹幕。
+         * 现在直取超时缩短到 4 秒；超过 1.5 秒还没回来且带了片名时，后台
+         * 并行起标题搜索（hedge），直取一旦成功/合法空仍以直取结果为准，
+         * 只有直取失败才消费并行结果。
+         */
+        final java.util.concurrent.atomic.AtomicBoolean directDone =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean hedgeStarted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.CountDownLatch hedgeDone =
+                new java.util.concurrent.CountDownLatch(1);
+        final String[] hedgeXml = new String[1];
+        final String[] hedgeSrc = new String[1];
+        final boolean canHedge = directHttp && !clean.isEmpty();
+        if (canHedge) {
+            Thread hedge = new Thread(() -> {
+                try {
+                    Thread.sleep(DANMAKU_DIRECT_HEDGE_DELAY_MS);
+                    if (directDone.get()) return;
+                    hedgeStarted.set(true);
+                    String[] src = new String[1];
+                    hedgeXml[0] = fetchDanmakuAuto(clean, epNo, src, false, prefer, year, part);
+                    hedgeSrc[0] = src[0];
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable ignored) {
+                    // 预判回退失败不影响直取主路径
+                } finally {
+                    hedgeDone.countDown();
+                }
+            }, "danmaku-direct-hedge");
+            hedge.setDaemon(true);
+            hedge.start();
+        }
+        if (directHttp) {
             String[] src = new String[1];
             xml = fetchDanmakuDirectCached(direct, via, fresh, referer, ua, src);
+            directDone.set(true);
             source = src[0] == null ? "none" : src[0];
             try {
                 params += "&host=" + urlEnc(new java.net.URL(direct).getHost());
             } catch (Throwable ignored) {
             }
+        } else {
+            directDone.set(true);
         }
         boolean fallbackUsed = false;
-        if (xml.isEmpty() && !name.isEmpty()) {
+        if (xml.isEmpty() && !clean.isEmpty()) {
             fallbackUsed = true;
-            String clean = cleanName(name);
-            int year = parseIntSafe(q.getOrDefault("year", "").trim(), 0);
-            if (year <= 0) year = parseYearOf(name);
-            int epNo;
-            try {
-                epNo = parseEpisodeNo(episode);
-            } catch (Exception e) {
-                epNo = 1;
+            if (hedgeStarted.get()) {
+                try {
+                    hedgeDone.await(DANMAKU_DIRECT_HEDGE_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                if (hedgeXml[0] != null) xml = hedgeXml[0];
+                source = hedgeSrc[0] == null || hedgeSrc[0].isEmpty() ? "none" : hedgeSrc[0];
+            } else {
+                // 直取快速失败（<1.5s）或本身不是 http：不用等 hedge 延迟，立即走标题链
+                String[] src = new String[1];
+                xml = fetchDanmakuAuto(clean, epNo, src, false, prefer, year, part);
+                source = src[0] == null ? "none" : src[0];
             }
-            String part = parseEpisodePart(episode);
-            // 沿用用户在上一集手选的平台偏好（腾讯/爱奇艺），直取失败回退时不能丢。
-            String prefer = q.getOrDefault("prefer", "").trim();
-            String[] src = new String[1];
-            xml = fetchDanmakuAuto(clean, epNo, src, false, prefer, year, part);
-            source = src[0] == null ? "none" : src[0];
             params += "&fallback=1&q=" + urlEnc(clean) + "&ep=" + epNo;
             if (!part.isEmpty()) params += "&part=" + urlEnc(part);
             if (year > 0) params += "&year=" + year;
@@ -14472,6 +14525,10 @@ public class ApiServer {
         return v.length() > 512 ? v.substring(0, 512) : v;
     }
 
+    private static final int DANMAKU_DIRECT_TIMEOUT_MS = 4_000;
+    private static final long DANMAKU_DIRECT_HEDGE_DELAY_MS = 1_500L;
+    private static final long DANMAKU_DIRECT_HEDGE_WAIT_MS = 9_000L;
+
     private static final String BILI_DANMAKU_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -14484,7 +14541,7 @@ public class ApiServer {
         } else if (ua.isEmpty()) {
             ua = "Mozilla/5.0";
         }
-        String body = fetchText(url, 10_000, referer.isEmpty() ? null : referer, ua);
+        String body = fetchText(url, DANMAKU_DIRECT_TIMEOUT_MS, referer.isEmpty() ? null : referer, ua);
         if (body == null) return "";
         String t = body.trim();
         if (!t.contains("<i") || !t.contains("</i>")) return "";

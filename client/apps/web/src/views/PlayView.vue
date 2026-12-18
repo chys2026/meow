@@ -4153,9 +4153,14 @@ const playViaProxy = ref(false)
  */
 const prefetchedPlayEp = new Set<string>()
 /**
+ * 每个下一集 key 已用掉的重试次数：首次预取失败（空结果/网络异常）时
+ * 允许再试一次，避免一次源站抖动就让整集预取永久失效；最多重试 1 次。
+ */
+const prefetchedPlayAttempts = new Map<string, number>()
+/**
  * 本集是否已经触发过预取。
  *
- * <p>进度心跳 5 秒一次，播过 30 秒后会一直命中 `maybePrefetchNextPlay`。
+ * <p>进度心跳 5 秒一次，播过预取阈值后会一直命中 `maybePrefetchNextPlay`。
  * 靠 `prefetchedPlayEp` 去重也能挡住重复请求，但每 5 秒仍会白白走一遍
  * 下标查找和 JSON 键拼接；更重要的是诊断记录会被刷满。
  * 换集时（route 变化）重置。
@@ -4164,12 +4169,20 @@ let prefetchArmed = false
 /**
  * 预取提前量（秒）：播过这么久之后才开始预取下一集地址。
  *
- * <p>为什么等一会儿而不是一进页面就取：
- *   · 起播那 10 秒要抢带宽拉首屏分片，再并发一个 play 请求会拖慢起播；
- *   · 用户可能只看一眼就退，太早取等于白打一次源站（有的源有频率限制）。
- * 30 秒足够覆盖"片头广告/片头曲"，也远早于片尾。
+ * <p>2026-12-18：30 秒 → 8 秒。用户经常跳过片头/看几秒就切下一集，
+ * 30 秒时预取还没触发，切集仍是冷启动；8 秒时首屏分片已稳住，又远早于片尾。
+ * 同集预取失败允许再试一次（见 prefetchedPlayAttempts）。
  */
-const PLAY_PREFETCH_AFTER_SEC = 30
+const PLAY_PREFETCH_AFTER_SEC = 8
+
+function retryPrefetchNextPlayOnce(key: string) {
+  const used = prefetchedPlayAttempts.get(key) || 0
+  if (used >= 1) return
+  prefetchedPlayAttempts.set(key, used + 1)
+  prefetchedPlayEp.delete(key)
+  prefetchArmed = false
+  notePrefetch('retry:armed')
+}
 
 /**
  * 预取下一集的播放地址（**方案 B**：只解析地址，不预拉分片）。
@@ -4218,6 +4231,7 @@ async function prefetchNextPlay() {
     const r = await fetchPlay(site, flag.value, epUrl)
     if (!r?.url) {
       notePrefetch('fail:empty')
+      retryPrefetchNextPlayOnce(key)
       return
     }
     /*
@@ -4237,6 +4251,7 @@ async function prefetchNextPlay() {
       parse: r.parse,
       danmaku: typeof r.danmaku === 'string' ? r.danmaku : undefined,
     })
+    prefetchedPlayAttempts.delete(key)
     notePrefetch(`ok:${Array.isArray(r.url) ? 'arr' : 'str'}`)
     // 下集自带精确弹幕地址时顺手预热直取缓存；标题预取链路等原逻辑
     // 在 `prefetchedSpiderDmEp` 拦截（同一集不重复打上游）。
@@ -4251,6 +4266,7 @@ async function prefetchNextPlay() {
     }
   } catch (e) {
     notePrefetch(`fail:${(e as Error)?.message?.slice(0, 40) || 'unknown'}`)
+    retryPrefetchNextPlayOnce(key)
   }
 }
 

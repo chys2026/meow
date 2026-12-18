@@ -253,6 +253,13 @@ export interface DanmakuOptions {
   duration: number
   /** 弹幕占视频高度的比例，0.3 ~ 1 */
   area: number
+  /**
+   * 小屏/矮屏自动补偿（2026-12-18）：
+   * 字号已有窄屏/矮屏补偿；默认预设下再按同样的高度信号微调显示区域和透明度，
+   * 避免手机横屏沿用 TV 的 55%/65% 后显得太稀太淡。大屏（H≥540）完全不变。
+   * 用户手调（custom）时关闭，严格按用户数值。
+   */
+  autoFit?: boolean
 }
 
 export const DEFAULT_DANMAKU_OPTIONS: DanmakuOptions = {
@@ -468,12 +475,34 @@ export class DanmakuRenderer {
 
   setOptions(opts: Partial<DanmakuOptions>) {
     this.opts = { ...this.opts, ...opts }
-    this.container.style.opacity = String(Math.min(1, Math.max(0.2, this.opts.opacity)))
+    this.container.style.opacity = String(this.effectiveOpacity)
     // 字号变化导致的宽度重量统一由 syncSize() 处理（它同时覆盖
     // 「改字号」和「容器变宽导致字号变」两种情况，避免两处逻辑不一致）
     this.resize()
     this.dirty = true
     this.paint()
+  }
+
+  /** 矮屏补偿量：0（大屏）~ 0.15（约 360px 高的手机横屏） */
+  private get fitBoost(): number {
+    if (!this.opts.autoFit) return 0
+    // 容器绝对定位铺满父级：布局过渡中 container 可能还是 0，退父级高度
+    const h = this.container.clientHeight || this.container.parentElement?.clientHeight || 0
+    if (!(h > 0) || h >= 540) return 0
+    return Math.min(0.15, ((540 - h) / 540) * 0.28)
+  }
+
+  /** 实际显示区域：预设档位下按矮屏补偿；custom 不补偿 */
+  private get effectiveArea(): number {
+    const base = Math.min(1, Math.max(0.3, this.opts.area))
+    return Math.min(1, Math.round((base + this.fitBoost) * 100) / 100)
+  }
+
+  /** 实际透明度：矮屏略微提高可读性，上限 1；大屏保持用户原值 */
+  private get effectiveOpacity(): number {
+    const base = Math.min(1, Math.max(0.2, this.opts.opacity))
+    const boost = this.opts.autoFit ? Math.min(0.12, this.fitBoost * 0.8) : 0
+    return Math.min(1, Math.round((base + boost) * 100) / 100)
   }
 
   /**
@@ -611,8 +640,10 @@ export class DanmakuRenderer {
     // 必须放在下面的提前返回之前：改「显示区域」时容器尺寸没变，
     // 若跟着一起被 return 掉，滑块就完全失效了（实测踩过）。
     let changed = false
-    const area = Math.min(1, Math.max(0.3, this.opts.area))
+    const area = this.effectiveArea
     const lanes = Math.max(3, Math.floor((h * area) / this.laneHeight))
+    const effOpacity = String(this.effectiveOpacity)
+    if (this.container.style.opacity !== effOpacity) this.container.style.opacity = effOpacity
     // 轨道"高度"变了也必须重排：每条的 top 是按 laneHeight 算出来的，
     // 只改字号（比如 100%→105%）时 laneCount 可能恰好不变，
     // 老弹幕留在旧网格、新弹幕按新网格进场，两套网格交错重叠
@@ -884,6 +915,20 @@ export class DanmakuRenderer {
     this.clearCanvas()
   }
 
+  /**
+   * 播放中修改屏蔽词/规则时，立即移除已在场但命中的弹幕。
+   * 队列由 replaceQueue 替换；这里只负责“屏幕上的旧弹幕别继续飞”。
+   */
+  retainActive(keep: (d: Danmu) => boolean) {
+    if (!this.active.length) return
+    const before = this.active.length
+    this.active = this.active.filter((a) => keep(a.danmu))
+    if (this.active.length !== before) {
+      this.dirty = true
+      this.paint()
+    }
+  }
+
   /** 测试与排障用：位图实际像素尺寸 */
   debugCanvasSize(): { width: number; height: number; dpr: number } {
     return { width: this.canvas.width, height: this.canvas.height, dpr: this.dpr }
@@ -916,7 +961,7 @@ export class DanmakuRenderer {
       fontSize: this.fontSize,
       spriteHeight: Math.ceil(this.fontSize) + this.spritePadY * 2,
       opacity: this.container.style.opacity,
-      area: this.opts.area,
+      area: this.effectiveArea,
       spriteCacheSize: this.spriteCache.size,
       spriteCachePx: this.spritePx,
       spriteCacheBudgetPx: SPRITE_PIXEL_BUDGET,

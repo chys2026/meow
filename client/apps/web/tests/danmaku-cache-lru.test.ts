@@ -114,7 +114,7 @@ describe('★ 正在播的那一集永不被淘汰', () => {
 
   it('预取的「有没有缓存」探测是只读的，不改 LRU/active', () => {
     expect(API).toContain('danmakuOnDiskUnread')
-    const prefetch = region(API, 'private static void handleDanmakuPrefetch', 1800)
+    const prefetch = region(API, 'private static void handleDanmakuPrefetch', 6000)
     expect(prefetch).toContain('danmakuOnDiskUnread')
     expect(prefetch).not.toContain('danmakuDiskGet(cacheKey)')
   })

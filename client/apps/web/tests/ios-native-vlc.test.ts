@@ -392,7 +392,7 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
     expect(BRIDGE).toContain("| 'dmOptions'")
     expect(PLAYER).toContain('case "dmOptions":')
     expect(LAYER).toContain('function pushDmOptionsToNative()')
-    expect(LAYER).toContain("block: props.dmBlockWords || ''")
+    expect(LAYER).toContain('block: dmBlockWordsLocal.value')
     expect(LAYER).toContain('offset: dmOffset.value')
     // 校准单位：网页是秒，原生换毫秒（与 TV 同口径）
     expect(PLAYER).toContain('(dm["offset"] as? NSNumber)?.doubleValue ?? 0) * 1000')
