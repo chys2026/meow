@@ -28,6 +28,9 @@
     "hgx-host.js",
     "hpp-engine.js",
     "hpp-host.js",
+    "hongguo-cms.js",
+    "hongguo/UPSTREAM.md",
+    "hongguo/server/config/config.json",
     "package.json",
     "package-lock.json",
     "manifest.json"
@@ -44,6 +47,10 @@
     "hgx-host.js",
     "hpp-engine.js",
     "hpp-host.js",
+    "hongguo-cms.js",
+    "hongguo/UPSTREAM.md",
+    "hongguo/server/src/service/client.js",
+    "hongguo/server/src/service/stream.js",
     "package.json",
     "package-lock.json"
   ],
@@ -59,6 +66,8 @@
     "hgx-host.js",
     "hpp-engine.js",
     "hpp-host.js",
+    "hongguo-cms.js",
+    "hongguo/*",
     "lib/*",
     "package.json",
     "package-lock.json"

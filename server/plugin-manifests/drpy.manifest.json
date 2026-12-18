@@ -4,7 +4,7 @@
   "capability": "runtime",
   "required": false,
   "fatal": false,
-  "version": "0.1.12",
+  "version": "0.2.0",
   "exec": "node",
   "execFallback": ["../node/node.exe", "../node/node", "node.exe"],
   "args": ["server.js"],
@@ -26,7 +26,9 @@
     "HGXRT_STATE": "{appData}/data/hgx-state",
     "_hpprt_why": "HPP 插件目录与 storage 状态目录：插件由 ApiServer.syncHppSources 下到 {dataDir}/hpp-sources；状态必须持久（插件自己写 KV），放 {appData}/data/hpp-state。",
     "HPPRT_SOURCES": "{appData}/data/hpp-sources",
-    "HPPRT_STATE": "{appData}/data/hpp-state"
+    "HPPRT_STATE": "{appData}/data/hpp-state",
+    "_hongguo_why": "红果短剧门面（/hongguo/*）的持久化目录：存上游 device_id/keystore 与列表缓存。必须放可写且升级不丢的目录，否则每次重新注册设备（上游有频控）。",
+    "HONGGUO_DATA_DIR": "{appData}/data/hongguo"
   },
   "inject": {
     "target": "{appData}/data/policy.json",

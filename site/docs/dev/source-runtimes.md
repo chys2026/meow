@@ -578,3 +578,37 @@ browserFetch 单独立项 3–5 人日。
   不存在时才解载荷 zip，导致引擎文件永远停在安装那一版 —— 新加的 `hgx:` 分支
   在节点侧不存在，`hgx:` 请求被 park 当站点 key，报「源不存在: <站点>」而 Java
   侧路由完全正常。现在每次启动都重解（0.81MB，<100ms），清空旧目录再写。
+
+## 十一、红果短剧内置源（2026-12-18）
+
+**结论：不新开运行时/引擎**（不做 park/HPP 协议引擎），把上游 `hongguo-web` v1.4.2
+（MIT，`thl-sign.js` GPL-3.0-only）vendored 进 `server/drpy/hongguo/`，由 Node 门面
+`hongguo-cms.js` 暴露成苹果 CMS 接口，Java 侧当「内置站」直接复用 `CmsSource.invoke`。
+PC/Docker/TV/iOS 四处都跑同一份门面，独立使用时复用现有 Node 能力（drpy 插件 / 端内
+node 模块）。
+
+### 11.1 落点
+
+| 层 | 文件 / 符号 | 说明 |
+| --- | --- | --- |
+| 上游内核 | `server/drpy/hongguo/**`（23 文件）+ `UPSTREAM.md` | 零第三方依赖，只用 Node 内置模块；无 `child_process`。唯一补丁：`core/keystore.js` 的 `KEYS_FILE` 认 `HONGGUO_DATA_DIR` |
+| 门面 | `server/drpy/hongguo-cms.js`；`server.js` 在 POST 分发前调用 | `GET /hongguo/cms`（`ac=list/detail` + `wd`）、`GET /hongguo/stream?vid=&quality=`（Range/206/416）、`GET /hongguo/health`；不校验 `DRPY_TOKEN`（只读、只收 `vid` 不收任意 URL，与 `/health` 同级公开面） |
+| 后端路由 | `ApiServer.java`：`BUILTIN_CMS`（`红果→/hongguo/cms`）、`isBuiltinCmsSite()` / `builtinCmsBase()` | 无配置 override 时 `sitesJson` 输出 `api:"builtin:hongguo"`；`siteVisible/siteImplemented` 恒真；`callInner` 把 `directApi` 指到 Node 运行时，缺 Node 时回可操作提示 |
+| SSRF 与超时 | `ApiServer.java`：`isRuntimeOwnUrl()`、`handleStreamInner()`、`handleTranscode()`；`CmsSource.READ_MS` 6s→8s | 仅对「scheme+host+port 精确等于运行时基址」的 URL 放行回环（不做前缀/端口段放行）；运行时自有流首包等头 300s、正文 120s（门面要先整集下载+解密+减壳才回头，20s 会掐死） |
+| 数据目录 | 显式 `HONGGUO_DATA_DIR`；未设时门面按 `MEOW_DRPY_STATE/PARKRT_SOURCES/HGXRT_STATE/HPPRT_STATE` 同级 `hongguo/` 推出 | PC 插件 manifest：`{appData}/data/hongguo`；Docker：`/data/hongguo`（compose 挂卷）；TV：`files/gateway/hongguo`；iOS：`Documents/gateway/hongguo`。必须持久，否则丢 device_id 触发上游重注册频控 |
+| 各端路由 | TV `GatewayServer.ensureDrpyRuntime` 写 `policy.drpyRuntimeAddr`；iOS `NodeBridge.writeEngineRuntimes` 增加写 `drpyRuntimeAddr` | iOS 的 `policy.jsRuntime` 可能被对齐到 pyrt（19331），不写 `drpyRuntimeAddr` 时门面和流地址放行都会打错/被拒 |
+| 打包 | `deploy/payloads/drpy.json`、`drpy.manifest.json`（0.2.0）、`Dockerfile.drpy`、TV `build-drpy-payload.ps1` + 重打 zip、iOS `prepare-drpy-payload.sh` | 各处整目录打包并断言 `hongguo-cms.js` + 内核入口 |
+| 测试 | `server/drpy/tests/hongguo.test.mjs`（22 条离线金标，已进 `npm test`） | 桩 client/stream + 真 Res/Device/keystore：列表/probe/翻页/搜索/详情/Range/415/502/400/health/keystore 落盘位置 |
+
+### 11.2 已实测（2026-12-18）
+
+* 离线 `node tests/hongguo.test.mjs`：22 passed / 0 failed。
+* 真实网络 + 真实 Java ApiServer（drpy 19397、Java 19877，env `MEOW_JS_RUNTIME/MEOW_DRPY_RUNTIME`）：
+  `/api/sites` 出现 `{"name":"红果短剧","api":"builtin:hongguo","key":"红果"}`；
+  `home` 1.14s（6 分类）；`category latest:short_play` 24 条（命中缓存 18ms）；
+  `search 重生` 4.50s / 20 条；`detail` 2.01s / 1000 集（首集流地址
+  `http://127.0.0.1:19397/hongguo/stream?vid=…`）；`play` 8ms；再经
+  `/api/proxy/stream?url=…` + `Range: bytes=0-2047` 返回 **206 / 2048B /
+  Content-Range: bytes 0-2047/6039301**（3.75s，解密+减壳+串流全通）。
+* 注：上游 `search` 实测 2–5s，`CmsSource.READ_MS=8s` 对 TV 弱机仍偏紧；门面仍有
+  列表/详情短缓存（`HONGGUO_CACHE_MAX_FILES=8`）。TV/iOS 真机尚未逐端验证。

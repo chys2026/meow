@@ -96,8 +96,19 @@ public class ApiServer {
      * "导入带 drpy 的配置后这些站直接消失"的原因。
      */
     private static final Map<String, String> API = new ConcurrentHashMap<>();
+    /**
+     * 内置源：不依赖 config.sites.json / spider.jar，后端自己知道去哪儿找实现。
+     * key -> Node 运行时（drpy）上的苹果 CMS 门面路径（见 server/drpy/hongguo-cms.js）。
+     *
+     * <p>红果短剧：上游是私有 API（签名 + 设备指纹 + DRM 解密），没有可放进 jar 的
+     * 公开协议实现，所以复用已有 Node 运行时里的 hongguo-web 内核；PC/Docker 走
+     * drpy 插件，TV/iOS 走端内 node 模块（同一份 server/drpy 载荷）。
+     */
+    private static final Map<String, String> BUILTIN_CMS = new HashMap<>();
     static {
+        BUILTIN_CMS.put("红果", "/hongguo/cms");
         SITES.put("Douban", "豆瓣");
+        SITES.put("红果", "红果短剧");
         SITES.put("YGP", "豆瓣预告");
         SITES.put("Config", "配置中心");
         SITES.put("Duopan", "闪电优汐");
@@ -4168,6 +4179,17 @@ public class ApiServer {
             if (guardOut != null) return guardOut;
 
             String directApi = API.get(site);
+            boolean builtinCms = false;
+            if ((directApi == null || directApi.isEmpty()) && isBuiltinCmsSite(site)) {
+                // 内置源（红果）：动态解析到 Node 运行时上的 /hongguo/cms 门面
+                directApi = builtinCmsBase(site);
+                builtinCms = true;
+            }
+            if (builtinCms && (directApi == null || directApi.isEmpty())) {
+                String msg = "红果短剧需要 Node 运行时（drpy 插件 / 端内 Node 模块未启动）；请到 设置→本机插件 检查";
+                routes.HealthRoutes.record(site, false, msg, System.currentTimeMillis() - t0, 0);
+                return new JSONObject().put("code", -1).put("msg", msg).toString();
+            }
             if (directApi != null && directApi.startsWith("http") && !isScriptApi(directApi)) {
                 String out = sources.CmsSource.invoke(directApi, action, body);
                 if (out == null) out = emptyFallback(action, "");
@@ -7262,6 +7284,70 @@ public class ApiServer {
     }
 
     /**
+     * 这个地址是否正好指向「本机的 Node 运行时」（drpy / 端内 node 模块）。
+     *
+     * <p>只给内置红果门面用（/hongguo/stream 在 127.0.0.1:<runtime port>，Docker
+     * 里是 drpy:9330）：代理 / 转码的 SSRF 校验按 host+port 精确比对运行时基址，
+     * 不做前缀或端口段放行，防止把回环再打开成通用正向代理。
+     * 候选基址：drpyRuntimeAddr()、policy.jsRuntime、MEOW_JS_RUNTIME、MEOW_DRPY_RUNTIME。
+     */
+    private static boolean isRuntimeOwnUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            java.net.URI u = java.net.URI.create(url.trim());
+            String scheme = u.getScheme();
+            String host = u.getHost();
+            if (scheme == null || host == null) return false;
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+            int port = u.getPort();
+            if (port < 0) port = "https".equalsIgnoreCase(scheme) ? 443 : 80;
+            String[] cands = new String[]{
+                    safeDrpyRuntimeAddr(),
+                    policyStr("jsRuntime"),
+                    System.getenv().getOrDefault("MEOW_JS_RUNTIME", ""),
+                    System.getenv().getOrDefault("MEOW_DRPY_RUNTIME", "")
+            };
+            for (String cand : cands) {
+                if (cand == null || cand.trim().isEmpty()) continue;
+                try {
+                    java.net.URI cu = java.net.URI.create(cand.trim());
+                    String ch = cu.getHost();
+                    if (ch == null) continue;
+                    String cs = cu.getScheme() == null ? "http" : cu.getScheme();
+                    if (!"http".equalsIgnoreCase(cs) && !"https".equalsIgnoreCase(cs)) continue;
+                    int cp = cu.getPort();
+                    if (cp < 0) cp = "https".equalsIgnoreCase(cs) ? 443 : 80;
+                    if (ch.equalsIgnoreCase(host) && cp == port
+                            && cs.equalsIgnoreCase(scheme)) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                    /* 单个候选不合法跳过 */
+                }
+            }
+        } catch (Throwable ignored) {
+            /* 非法 URL 不算自家运行时 */
+        }
+        return false;
+    }
+
+    private static String safeDrpyRuntimeAddr() {
+        try {
+            return drpyRuntimeAddr();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String policyStr(String key) {
+        try {
+            return loadPolicy().optString(key, "");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
      * node 进程没了：删状态文件 + 清 policy 里的本机地址。
      *
      * <p>只删状态文件不够：网关启动时已把本机地址写进 policy，而
@@ -7292,6 +7378,44 @@ public class ApiServer {
     private static boolean sameRuntime(String a, String b) {
         return a != null && b != null
                 && a.replaceAll("/$", "").equalsIgnoreCase(b.replaceAll("/$", ""));
+    }
+
+    private static boolean isBuiltinCmsSite(String key) {
+        return key != null && BUILTIN_CMS.containsKey(key);
+    }
+
+    /**
+     * 内置源的苹果 CMS 门面地址（Node 运行时上的 /hongguo/cms）。
+     *
+     * <p>回落到 jsRuntime 时排除端内 QuickJS（它没有和 drpy 一样的 hongguo 门面），
+     * 宁可返回空串让上层给出「需要 Node 运行时」的可操作提示。
+     */
+    private static String builtinCmsBase(String key) {
+        String path = BUILTIN_CMS.get(key);
+        if (path == null || path.isEmpty()) return "";
+        String base = drpyRuntimeAddr();
+        if (base.isEmpty()) {
+            String js = "";
+            try {
+                js = loadPolicy().optString("jsRuntime", "");
+            } catch (Throwable ignored) {
+                /* policy 读失败按未配置处理 */
+            }
+            if (js == null || js.trim().isEmpty()) {
+                js = System.getenv().getOrDefault("MEOW_JS_RUNTIME", "");
+            }
+            js = js == null ? "" : js.trim().replaceAll("/$", "");
+            boolean quickjsOnly = false;
+            try {
+                quickjsOnly = "quickjs".equalsIgnoreCase(loadPolicy().optString("jsRuntimeKind", ""));
+            } catch (Throwable ignored) {
+                /* 同 callScriptRuntime 的判据 */
+            }
+            if (quickjsOnly || isLocalQuickJsBase(js)) js = "";
+            base = js;
+        }
+        if (base == null || base.isEmpty()) return "";
+        return base.replaceAll("/$", "") + path;
     }
 
     /** 是否指向端内 QuickJS（127.0.0.1:19381–19389，见 QuickJsRuntimeServer.PORT_MIN）。 */
@@ -17253,7 +17377,13 @@ public class ApiServer {
         // SSRF 入口校验：目标完全由调用方给，不挡就等于开放正向代理。
         // 用宽松档（允许局域网），因为自建片源在 192.168/10.x 上是真实场景；
         // 回环与链路本地（云元数据 169.254.169.254）仍然拒绝。
-        if (!core.UrlSafety.isSafeMediaUrl(url)) {
+        /*
+         * 内置红果源：/hongguo/stream 可能在 127.0.0.1:<runtime port>（PC/TV/iOS）
+         * 或 docker 服务名 drpy:9330（Docker），必须放行「正好是自家 Node 运行时」
+         * 的回环/内网地址；其余回环照旧被 SSRF 防线拒。
+         */
+        boolean runtimeOwn = isRuntimeOwnUrl(url);
+        if (!runtimeOwn && !core.UrlSafety.isSafeMediaUrl(url)) {
             // 记一条 warn：诊断层要靠它判「分片被 SSRF 防线挡了」。
             // url 先 scrub 再落库，避免把带 token 的源地址写进日志面板。
             core.LogBuffer.warn("stream", "blocked ssrf " + core.LogBuffer.scrub(url));
@@ -17311,6 +17441,13 @@ public class ApiServer {
         int code;
         String current = url;
         int hop = 0;
+        /*
+         * 红果门面 /hongguo/stream 会先整集下载 + 解密 + 减壳再回头（首字节可能要
+         * 几十秒到几分钟），普通源站的 20s 等头护栏会把它当死源掐掉。只对
+         * 「正好指向自家 Node 运行时」的地址放宽：等头 5 分钟、正文 2 分钟。
+         */
+        final int headReadMs = runtimeOwn ? 300_000 : 20_000;
+        final int bodyReadMs = runtimeOwn ? 120_000 : 30_000;
         try {
             while (true) {
                 String[] mapped = mapHost(current);
@@ -17324,7 +17461,7 @@ public class ApiServer {
                  * 504 释放），正文阶段在拿到响应码后再放宽到 30s。
                  */
                 c.setConnectTimeout(12_000);
-                c.setReadTimeout(20_000);
+                c.setReadTimeout(headReadMs);
                 c.setRequestProperty("User-Agent", ua);
                 if (!referer.isEmpty()) c.setRequestProperty("Referer", referer);
                 if (range != null) c.setRequestProperty("Range", range);
@@ -17358,7 +17495,7 @@ public class ApiServer {
                     c = (HttpURLConnection) new URL(current).openConnection();
                     c.setInstanceFollowRedirects(false);
                     c.setConnectTimeout(12_000);
-                    c.setReadTimeout(20_000);
+                    c.setReadTimeout(headReadMs);
                     c.setRequestProperty("User-Agent", ua);
                     if (!referer.isEmpty()) c.setRequestProperty("Referer", referer);
                     if (range != null) c.setRequestProperty("Range", range);
@@ -17377,7 +17514,7 @@ public class ApiServer {
                         c = (HttpURLConnection) new URL(current).openConnection();
                         c.setInstanceFollowRedirects(false);
                         c.setConnectTimeout(12_000);
-                        c.setReadTimeout(20_000);
+                        c.setReadTimeout(headReadMs);
                         c.setRequestProperty("User-Agent", ua);
                         if (!referer.isEmpty()) c.setRequestProperty("Referer", referer);
                         if (range != null) c.setRequestProperty("Range", range);
@@ -17427,7 +17564,7 @@ public class ApiServer {
         // 头阶段已过（首字节护栏解除）→ 正文放宽到 30s：慢源一片 30s 内
         // 字节间隔是正常的，只在真正断流 30s 时才放弃
         try {
-            c.setReadTimeout(30_000);
+            c.setReadTimeout(bodyReadMs);
         } catch (Exception ignored) {
             /* 连接可能已被对端关闭 */
         }
@@ -18122,7 +18259,7 @@ public class ApiServer {
                     .toString());
             return;
         }
-        if (!core.UrlSafety.isSafeMediaUrl(src)
+        if (!core.UrlSafety.isSafeMediaUrl(src) && !isRuntimeOwnUrl(src)
                 && !Boolean.getBoolean("meow.test.allowLoopbackCache")) {
             sendJson(ex, 403, "{\"code\":-1,\"msg\":\"url not allowed\"}");
             return;
@@ -22598,6 +22735,8 @@ public class ApiServer {
      */
     private static boolean siteImplemented(String key) {
         if (key == null || key.isEmpty()) return false;
+        // 内置源（红果）：实现依赖 Node 运行时，但站点本身永远存在，不靠配置/类
+        if (isBuiltinCmsSite(key)) return true;
         if (sources.NativeSources.get(key) != null) return true;
         /*
          * 延迟转换窗口内（jar 还在后台转）不能把配置里声明的站点判成"没实现"。
@@ -22623,6 +22762,8 @@ public class ApiServer {
      * <p>原生源（豆瓣 / 预告 / 配置中心）不依赖配置，永远可见。
      */
     private static boolean siteVisible(String key) {
+        // 内置红果源不依赖配置：即使用户导入了替换式配置也应始终可用
+        if (isBuiltinCmsSite(key)) return true;
         // 原生源（豆瓣 / 预告 / 配置中心）不依赖 jar，先答，省一次类查找
         if (sources.NativeSources.get(key) != null) return true;
         /*
@@ -22719,7 +22860,8 @@ public class ApiServer {
             // 有配置时，基线里没进配置的默认站也不再下发（见 siteVisible）
             if (!siteVisible(e.getKey())) continue;
             JSONObject o = new JSONObject().put("key", e.getKey()).put("name", e.getValue())
-                    .put("api", API.getOrDefault(e.getKey(), "csp_" + e.getKey()));
+                    .put("api", API.getOrDefault(e.getKey(),
+                            isBuiltinCmsSite(e.getKey()) ? "builtin:hongguo" : "csp_" + e.getKey()));
             String pk = SITE_PACK.get(e.getKey());
             if (pk != null && !pk.isEmpty()) {
                 JSONObject p = packs == null ? null : packs.optJSONObject(pk);

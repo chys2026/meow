@@ -61,6 +61,11 @@ process.on('unhandledRejection', (e) => console.log('[entry] unhandled rejection
     if (!process.env.HGXRT_STATE) {
       process.env.HGXRT_STATE = path.join(__dirname, '..', 'gateway', 'hgx-state')
     }
+    // 红果门面数据目录：存 device_id/keystore 与列表缓存。必须放持久可写目录
+    // （node-drpy 载荷每次启动整包重解，放载荷目录会每升级一次重新注册设备）。
+    if (!process.env.HONGGUO_DATA_DIR) {
+      process.env.HONGGUO_DATA_DIR = path.join(__dirname, '..', 'gateway', 'hongguo')
+    }
     console.log('[entry] park sources -> ' + process.env.PARKRT_SOURCES)
     console.log('[entry] hgx sources -> ' + process.env.HGXRT_SOURCES)
     const park = path.join(__dirname, 'node-park', 'park-server.js')

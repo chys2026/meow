@@ -12,7 +12,7 @@
     "linkedom": "0.16.11"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs && node tests/smoke.mjs --worker && node tests/compat.test.mjs && node tests/hgx.test.mjs && node tests/hpp.test.mjs",
+    "test": "node tests/smoke.mjs && node tests/smoke.mjs --worker && node tests/compat.test.mjs && node tests/hgx.test.mjs && node tests/hpp.test.mjs && node tests/hongguo.test.mjs",
     "start": "node server.js"
   }
 }

@@ -150,6 +150,13 @@ enum NodeBridge {
             try? FileManager.default.createDirectory(at: hgxState, withIntermediateDirectories: true)
             setenv("HGXRT_SOURCES", hgxSources.path, 1)
             setenv("HGXRT_STATE", hgxState.path, 1)
+            /*
+             * 红果短剧门面（`/hongguo/*`）：device_id/keystore 与列表缓存落
+             * Documents/gateway/hongguo，升级载荷不丢设备身份（上游有频控）。
+             */
+            let hongguoData = docs.appendingPathComponent("gateway/hongguo")
+            try? FileManager.default.createDirectory(at: hongguoData, withIntermediateDirectories: true)
+            setenv("HONGGUO_DATA_DIR", hongguoData.path, 1)
         }
         let script = dir.appendingPathComponent("danmu_api/server.js").path
         guard FileManager.default.fileExists(atPath: script) else {
@@ -533,19 +540,23 @@ enum NodeBridge {
         }
     }
 
-    /// 把 drpy 地址写进 `parkRuntimeAddr` / `hgxRuntimeAddr`（`park:`/`hgx:` 站的引擎）。
+    /// 把 drpy 地址写进 `parkRuntimeAddr` / `hgxRuntimeAddr` / `drpyRuntimeAddr`。
     ///
     /// <p>**为什么必须写**（2026-12-13 用户真机）：宿主路由 `park:` 时先看
     /// parkRuntimeAddr，空了才回落 jsRuntime。iOS 的 jsRuntime 会被对齐到 pyrt
     /// （19331）—— pyrt 只转发 `.js`、跑不了 park 引擎，`park:key` 进去被当 py
     /// 脚本 import，报 `unknown url type`。端内 drpy 明明在 19330，只是没被选到。
     ///
-    /// <p>规则同 writeJsRuntime：用户手配的非 loopback 地址保留，只动这两个键。
+    /// <p>`drpyRuntimeAddr`（2026-12-18 红果接入）同理：内置红果门面 `/hongguo/*`
+    /// 与 `/api/proxy/stream` 的运行时放行都按 drpy 基址判定；不写的话 pyrt 活着时
+    /// jsRuntime 指向 19331，门面会打到 pyrt，拉流 URL 的 19330 也会被当成回环拒掉。
+    ///
+    /// <p>规则同 writeJsRuntime：用户手配的非 loopback 地址保留，只动这三个键。
     static func writeEngineRuntimes(url: String) {
         var wrote: [String] = []
         mutatePolicy { obj in
             var changed = false
-            for key in ["parkRuntimeAddr", "hgxRuntimeAddr"] {
+            for key in ["parkRuntimeAddr", "hgxRuntimeAddr", "drpyRuntimeAddr"] {
                 if let cur = obj[key] as? String {
                     let t = cur.trimmingCharacters(in: .whitespaces)
                     // 用户手配到别的机器：保留（网关不该覆盖它）

@@ -98,6 +98,7 @@ services:
       - ./data/park-sources:/data/park-sources:ro
       - ./data/hgx-sources:/data/hgx-sources:ro
       - ./data/hgx-state:/data/hgx-state
+      - ./data/hongguo:/data/hongguo
     environment:
       <<: *meow-proxy-env
       DRPY_PORT: "9330"
@@ -106,6 +107,7 @@ services:
       HGXRT_SOURCES: /data/hgx-sources
       HGXRT_STATE: /data/hgx-state
       HPPRT_STATE: /data/hpp-state
+      HONGGUO_DATA_DIR: /data/hongguo
       # 容器间互信：apiserver / pyrt 从 docker 网桥（172.x）过来，源地址永远不是回环。
       # ★ 安全性依赖上面的端口只绑 127.0.0.1 —— 否则 DNAT 会让局域网请求也显示成
       #   网桥地址（172.x.0.1），私有网段判定就变成"谁都能执行脚本"。

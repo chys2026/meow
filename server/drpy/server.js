@@ -312,6 +312,8 @@ const parkEngine = require('./park-engine')
 const hgxEngine = require('./hgx-engine')
 // HPP 引擎（HGhub Plugin Protocol）：单文件 ES 模块，跟源链走（HPPRT_SOURCE_BASE / HPPRT_SOURCES）
 const hppEngine = require('./hpp-engine')
+// 红果短剧门面（/hongguo/cms|stream|health）：内置源，复用本进程的 Node 能力
+const hongguoCms = require('./hongguo-cms')
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now()
@@ -355,6 +357,9 @@ const server = http.createServer(async (req, res) => {
       uptime: Math.floor((Date.now() - STARTED_AT) / 1000),
     })
   }
+
+  // 红果短剧门面：GET /hongguo/{cms,stream,health}，不走 POST /{site}/{action} 分发
+  if (hongguoCms.handle(req, res, url)) return
 
   if (req.method !== 'POST' || parts.length < 2) {
     return sendJson(res, 404, { code: -1, msg: 'use POST /{site}/{action}' })

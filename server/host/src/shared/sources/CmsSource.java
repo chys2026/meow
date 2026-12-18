@@ -42,7 +42,12 @@ public final class CmsSource {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/120.0.0.0 Safari/537.36";
     private static final int CONNECT_MS = 3_000;
-    private static final int READ_MS = 6_000;
+    /**
+     * 读超时 6s → 8s（2026-12-18）：内置红果源的苹果 CMS 门面在 Node 里做
+     * 签名请求 + 分页聚合，实测搜索/榜单 2~5s（TV 弱机更慢），6s 会偶发把
+     * 正常返回掐成空列表；对死站最多多等 2s（失败有 60s 短缓存）。
+     */
+    private static final int READ_MS = 8_000;
     /** 首页/能力探测缓存：同一个站 10 分钟内不重复探 */
     private static final long TTL_MS = 10 * 60 * 1000L;
     /** 失败缓存：只挡"同一个站连点几次"，不长期掩盖源站恢复 */

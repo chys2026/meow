@@ -40,9 +40,10 @@ for f in package.json package-lock.json; do
 done
 for f in server.js worker.js host.js sync-http.js sync-http-worker.js \
          park-engine.js park-host.js hgx-engine.js hgx-host.js \
-         hpp-engine.js hpp-host.js; do
+         hpp-engine.js hpp-host.js hongguo-cms.js; do
   [ -f "$OUT/$f" ] || { echo "[drpy] 载荷缺 $f" >&2; exit 2; }
 done
+[ -f "$OUT/hongguo/server/config/config.json" ] || { echo "[drpy] 载荷缺 hongguo 内核" >&2; exit 2; }
 
 echo "[drpy] 安装依赖（--omit=dev --ignore-scripts）"
 ( cd "$OUT" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null )

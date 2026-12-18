@@ -144,6 +144,10 @@ Cache-Control: no-store, no-cache, must-revalidate
 - 已按「有实现 + 被配置承认」过滤（`siteVisible`），没有实现的基线名不会出现。
 - 有 `health.unsupported` 的站也会出现在这里（类在、但实例化/初始化失败），
   同时会进 `/api/sites/pending`（见 2.2.1）。
+- 内置源 `红果`（`红果短剧`）不依赖配置：没有配置 override 时 `api` 为
+  `builtin:hongguo`，恒出现在列表里；动作仍走 `/api/红果/{home,category,detail,search,play}`，
+  后端把它指到 Node 运行时（drpy 插件 / TV·iOS 端内 node）的 `/hongguo/cms` 门面。
+  缺 Node 运行时时站点不消失，调用返回 `{code:-1,msg:"红果短剧需要 Node 运行时…"}`。
 
 ### 2.2.1 `GET /api/sites/pending`
 

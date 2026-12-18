@@ -21,6 +21,8 @@
     "host.js",
     "README.md",
     "lib/*",
+    "hongguo-cms.js",
+    "hongguo/*",
     "tests/*",
     "node_modules/*",
     "*__pycache__*"
