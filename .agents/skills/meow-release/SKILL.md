@@ -1,6 +1,6 @@
 ---
 name: meow-release
-description: 发布猫窝新版本时使用：打 release tag、跑 CI 发版、写更新说明、发布 GitHub Release、重发/补发资产、核对 packages.json 与 fnOS 索引。用户说“发版/发个版/打 tag/出新资产/提交推送并 tag”时先读本技能。
+description: 发布猫窝新版本时使用：打 release tag、跑 CI 发版、写更新说明、验证并出报告、等待维护者 Publish 指令后再发布、重发/补发资产、核对 packages.json 与 fnOS 索引。用户说“发版/发个版/打 tag/出新资产/提交推送并 tag”时先读本技能。
 ---
 
 # 猫窝发版
@@ -11,22 +11,28 @@ description: 发布猫窝新版本时使用：打 release tag、跑 CI 发版、
 ## 先确认三件事（缺一不可）
 
 1. **用户明确要求发版**。不要主动打任何 tag（tag 会触发全量 CI，见 `AGENTS.md §5.0`）。
-2. **要发哪个版本号**。看 `client/package.json` 当前值，下一版按语义递增；
-   没有用户指定就默认 patch +1。
-3. **是不是要发到用户手上**（Publish）。只打 tag 不 Publish，客户端和飞牛都收不到。
+2. **版本号**：用户明确给了就用 `bump-version.ps1 -Version x.y.z`；**没给就由 AI 运行
+   `bump-version.ps1 -Next` 按当前 patch 自动顺延**（如 `1.5.14 → 1.5.15`），
+   不手改、不停下来问版本号。
+3. **Publish 默认不做**：除非用户当轮明确说“发版后 publish / 发布 Release”，
+   AI 正常做到 **tag → CI 建 draft → 验证 → 出报告** 即停，等维护者审核并给 Publish 指令。
+   只打 tag 不 Publish，客户端和飞牛收不到更新；是否执行 Publish 必须等明确指令。
 
 ## 版本号与更新说明
 
 ```powershell
 ./deploy/scripts/bump-version.ps1 -Check                 # 校验一致性
-./deploy/scripts/bump-version.ps1 -Version 1.2.17        # 一次改齐清单内全部位置
+./deploy/scripts/bump-version.ps1 -Next                  # 未指定版本：patch +1 自动顺延
+./deploy/scripts/bump-version.ps1 -Version 1.2.17        # 用户明确指定版本时
 ```
 
 - **禁止手改版本号**。脚本清单之外还有运行期读 `VERSION` 的（ApiServer/meowd），
   单独 grep 必漏。
-- `CHANGELOG.md` 顶部写 `## x.y.z` 小节：`1. 2. 3.` 编号、每条 ≤60 字、≤6 条、
-  面向用户（不写类名/`fix:`）。`verify.ps1` 会卡格式。
-- 更新说明只写“用户能感知的变化”，内部重构不写。
+- `CHANGELOG.md` 顶部写 `## x.y.z` 小节：`1. 2. 3.` 编号、每条 ≤60 字、≤10 条、
+  **面向用户**（不写类名/内部实现名/`fix:`；禁 `drpy`/`hppSources`/`manifest`/`Range`/`熔断`/
+  `Guard`/`jar`/`javac`/`fix(`/`commit`/`PR` 等开发术语，`verify.ps1` 会拦格式与禁词）。
+- **禁止把 `git log` 技术标题直接搬进 CHANGELOG**；更新说明只写“用户能感知的变化”，
+  内部技术摘要写到 `tmp/<日期>-<主题>/git-log-*.txt` 或验证报告。
 - **取数兜底**（`sync-packages.ps1` 的 `Get-ReleaseNotes`）：CHANGELOG 小节优先；
   缺节才用 `git log <上一个发版 tag>..<main 最新>` 里的 `feat/fix/perf`（最多 8 条，
   终点优先 `origin/main` → 本地 `main` → `HEAD`）；再没有才用模板串。
@@ -59,7 +65,14 @@ gh run list --limit 5                    # 找到 release 那次
 gh run watch <run-id> --exit-status
 ```
 
-CI 成功后是 **draft**。必须发布：
+CI 成功后是 **draft**。**默认在这里停**：
+
+1. 验证：可以用当前开着的 MuMu TV（如 `.76`），或直接启动 dev server/浏览器；
+   按本次改动面选择最小可信验证并记录证据（验证了什么、没验证什么）。
+2. 输出发版报告：版本、tag、commit、CI run、draft 资产清单、验证结果/未验证项。
+3. **停下等维护者审核并给 Publish 指令**，不要自行发布。
+
+只有维护者明确要求 publish（例如“发版后 publish / 发布 Release”）时才执行：
 
 ```bash
 gh release view release-vx.y.z --json isDraft,assets -q '.assets[].name'
@@ -123,7 +136,13 @@ macOS `MeowTV_05_macos_<arch>_*.dmg`、`MeowTV_04_win_*.zip` / `MeowTV_05_macos_
 
 ## 会重复踩的坑
 
-- **draft 忘 Publish**：资产对 API 不可见，客户端永远“已是最新”。
+- **默认不要 Publish**：AI 做到 draft + 验证 + 报告就停；除非维护者当轮明确要求 publish/发布 Release。
+- **发版窗口**：先推 main，等 `warm-cache` / `warm-cache-macos` 完成并确认无进行中任务后再推
+  `release-v*` tag；不要 main + tag 连着推；同一 tag 只推一次。
+- **发布测试门禁**：`release.yml` 的 `ci` job 会调用 `ci.yml`（前端 build/vue-tsc/vitest、后端 javac、
+  dex2jar、drpy test）；`publish` 需要它 success，不能绕过。
+- **CHANGELOG 只写用户语言**：禁止内部开发术语，`verify.ps1` 会拦截；不要用 git log 标题直接当文案。
+- **draft 忘 Publish**（仅在维护者已明确给 publish 指令时相关）：资产对 API 不可见，客户端永远“已是最新”。
 - **Publish 必须显式 `--latest`**：裸 API PATCH 只翻 `draft=false` 不带 `make_latest` 时，GitHub 会保留旧 Latest（2026-12-15 1.5.12 踩过：徽章仍挂 1.5.11，`/releases/latest` 与 `releases/latest/download/...` 全指旧版）。发完必须复核：`gh api repos/<o>/<r>/releases/latest --jq .tag_name` 应等于目标版本。
 - **`actions/cache` 按 ref 隔离**：新 tag 首次跑是冷启动，慢属正常；
   插件缓存 key 含 `client/package.json` 版本号 → **每版必 miss**。

@@ -23,7 +23,7 @@ describe('源读取：单入口', () => {
   it('不再有独立的「多仓探测 / 重新探测所有仓」链接', () => {
     expect(SETTINGS).not.toContain('重新探测所有仓')
     expect(SETTINGS).not.toContain('>多仓探测<')
-    expect(SETTINGS).toContain('多仓索引也直接点「读取」')
+    expect(SETTINGS).toContain('多仓索引直接「读取」')
   })
 
   it('探测中显示已等秒数，且不能重复触发', () => {

@@ -550,6 +550,16 @@ Check 'CHANGELOG 更新说明格式' {
         if ($t -notmatch '^\d+\.\s+\S') { throw "$ver 第 $i 行没按「1. 」编号：$t" }
         $text = $t -replace '^\d+\.\s+', ''
         if ($text.Length -gt 60) { throw "$ver 第 $i 条 $($text.Length) 字，超过 60 字（要一句话简述）" }
+        # 面向装包用户：禁止开发术语。用户看不懂实现词，CHANGELOG 只写界面/功能上的结果。
+        $badTerms = @()
+        foreach ($pat in @('(?i)\bdrpy\b', '(?i)\bhppSources\b', '(?i)\bmanifest\b', '(?i)\bRange\b',
+                           '(?i)熔断', '(?i)\bGuard\b', '(?i)\bjar\b', '(?i)\bjavac\b',
+                           '(?i)\bfix\(', '(?i)\bcommit\b', '(?i)\bPR\b')) {
+            if ($text -match $pat) { $badTerms += $pat }
+        }
+        if ($badTerms.Count -gt 0) {
+            throw "$ver 第 $i 条含开发术语（$($badTerms -join ', ')），请改写成用户能看懂的功能/结果：$text"
+        }
     }
     "$ver · $($items.Count) 条，编号与长度均合规"
 }

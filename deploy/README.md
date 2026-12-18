@@ -273,7 +273,8 @@ docker compose pull && docker compose up -d
 
 ```bash
 # 0. 改版本号（10 处一次改齐，含 TV versionCode 与 build.yml 兜底）
-./deploy/scripts/bump-version.ps1 -Version 0.9.17
+./deploy/scripts/bump-version.ps1 -Next              # 不指定版本时按 patch 顺延
+# 或：./deploy/scripts/bump-version.ps1 -Version 0.9.17
 git diff                                # 人工过目
 # （自行 commit —— 提交节奏由人控制）
 
@@ -499,6 +500,29 @@ git tag docker-v0.9.17  && git push origin docker-v0.9.17    # 只镜像
 `publish` 显式检查 docker / tv / tv_plugins / plugins / pc_shell 的 `result`，
 **skipped 通过、failure/cancelled 跳过**；任一选中链失败则由 `diagnose` job 标红并说明原因。
 它不再要求“三条链全绿”（单链 tag 只跑一条链，其余 skipped）。
+自 2026-12-18 起，会创建 Release 的 tag 还会跑 `ci.yml`（`ci` job 「发布测试门禁」），
+`publish` 需要 `needs.ci.result == 'success'`。
+
+### 4.1.1 发版执行规范（维护者与 AI 共用，2026-12-18 定）
+
+1. **版本号**：维护者明确给了就用 `bump-version.ps1 -Version x.y.z`；没给就由 AI 运行
+   `bump-version.ps1 -Next` 按当前 patch 自动顺延（`1.5.14 → 1.5.15`），不手改、不停下来问版本。
+2. **CHANGELOG**：只写用户视角；严禁把 `git log` 技术标题直接搬进去，严禁开发术语
+   （`drpy`/`hppSources`/`manifest`/`Range`/`熔断`/`Guard`/`jar`/`javac`/`fix(...)`/`commit`/`PR`，
+   `verify.ps1` 会拦）。内部技术摘要写到 `tmp/<日期>-<主题>/git-log-*.txt` 或验证报告。
+3. **发布测试门禁**：`release.yml` 的 `ci` job 调用 `ci.yml`（版本一致性 / 前端 build+vue-tsc+vitest /
+   后端 javac+空壳检查 / dex2jar 冒烟 / drpy npm test）；`publish` 依赖其 success，不得绕过或删除。
+4. **验证**：当前开着的 MuMu TV（如 `.76`）或直接启动 dev server/浏览器都可以；按改动面验证实际功能，
+   报告写明验证了什么、没验证什么。
+5. **Publish 默认不做**：默认流程到 `tag → CI 建 draft → 验证 → 出报告` 即停，等维护者审核并给
+   Publish 指令；除非维护者当轮明确要求“发版后 publish / 发布 Release”，AI 不得自行
+   `gh release edit --draft=false`。
+6. **发布窗口**：先推 `main`，等 `warm-cache` / `warm-cache-macos` 完成并确认无进行中任务后再推
+   `release-v*` tag；不要 main + tag 连着推；同一版本 tag 只推一次。
+7. **失败处理**：只有 `cancelled` 且无 `failure` 才允许重跑（如 macOS 排队取消）；出现真实 failure /
+   载荷对账失败 / 门禁红时不得发布，修代码或 bump 新版本，不重推同一个 tag。
+8. **ffmpeg 插件复用**：全量 `release-v*` 中若 `ffmpeg` 源码未改且上一版 Release 已有同版本
+   `MeowTV_04_win_ffmpeg_<ver>.zip`，plan 会跳过其构建，由 publish 继承上一版资产（不再每次下载 110MB）。
 
 ### 4.2 手动触发（不动 git 历史）
 
@@ -527,7 +551,8 @@ release.yml             主入口：plan 判定范围 → 按需 call → publis
 fpk.yml                 fnOS fpk（tag fpk-v* / dispatch / release-v* 全量链以 workflow_call 调用；
                         release:published → index-after-publish 写 FnDepot + fpk-updates）
 
-ci.yml                  质量检查（PR / 手动 dispatch，约 1 分钟：构建+类型+单测+javac+drpy）
+ci.yml                  质量检查（PR / 手动 dispatch；release.yml 的 ci job 在 tag 发版时调用作发布测试门禁；
+                        构建+类型+单测+javac+dex2jar+drpy）
                         ★不监听 push 到 main——那几项本地必然已跑过，云端重放没有新信息
 ```
 
@@ -651,9 +676,11 @@ git tag release-v* / tv-v* / pc-v* / plugins-v* / tv-plugins-v*
 - 标题恰好 `## 0.9.39`（三位数字，**不带 v 前缀**）
 - **按 `1. 2. 3.` 编号，每条一句话（≤60 字）**。漏写编号时
   `sync-packages.ps1` 与 `release.yml` 会自动补，但**长句补不了**
-- **最多 6 条**——弹框只显示前 4 条，剩下的点「查看详情」
-- 面向用户写：说"哪个按钮现在好用了"，不写类名、不写 `fix(xxx):`
-- `verify.ps1` 的「CHANGELOG 更新说明格式」会挡住不编号/超长/超条数的小节
+- **最多 10 条**——弹框只显示前 4 条，剩下的点「查看详情」
+- 面向用户写：说"哪个功能/按钮现在好用了"，不写类名/内部实现名，不写 `fix(xxx):`
+- **禁止把 `git log` 技术标题直接改写成 CHANGELOG**；内部技术摘要另存 `tmp/<日期>-<主题>/git-log-*.txt`
+- **开发术语禁词**（`drpy`/`hppSources`/`manifest`/`Range`/`熔断`/`Guard`/`jar`/`javac`/`fix(`/`commit`/`PR`）
+  会被 `verify.ps1` 的「CHANGELOG 更新说明格式」直接拦住
 
 > **★ 忘了写会怎样**：退到 `git log`。`chore:` / `docs:` / `test:` 不进去，
 > 所以低价值提交不会露给用户；但 `feat:` 的描述是给开发看的，用户可能看不懂。

@@ -40,7 +40,7 @@ const setup = readFileSync(
 describe('源导入优化 1~8', () => {
   it('1 站点级相对 jar 会补成绝对 URL', () => {
     expect(server).toContain('if ("jar".equals(k) && v instanceof String)')
-    expect(server).toContain('resolveUrl(configBase, j.substring(2))')
+    expect(server).toContain('v = resolveUrl(configBase, j);')
   })
 
   it('2 预览暴露顶层 jar 与 py/js 数量', () => {

@@ -337,8 +337,9 @@ describe('移动端布局：设置页', () => {
     expect(tokens).toContain('overflow-wrap: anywhere')
   })
 
-  it('标题行说明在手机上独立成行，输入框不再强制 16rem', () => {
-    expect(tokens).toContain('flex-basis: 100%')
+  it('标题行说明在手机上独立成行（grid 第二行），输入框不再强制 16rem', () => {
+    expect(tokens).toContain('grid-template-columns: minmax(0, 1fr) auto')
+    expect(tokens).toContain('grid-row: 2')
     expect(settings).toContain('max-sm:min-w-[10rem]')
   })
 

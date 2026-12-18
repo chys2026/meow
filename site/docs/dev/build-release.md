@@ -181,6 +181,15 @@ CI 建 draft Release → 人工 Publish → release:published
 ## 六、几条硬约束
 
 - **不要主动用 CI 发版**，每次都要显式确认；本地是默认路径
+- **AI 发版口径（2026-12-18）**：
+  - 未指定版本时用 `bump-version.ps1 -Next` 自动 patch 顺延，不手改版本号；
+  - `CHANGELOG.md` 只写用户视角，禁止 `drpy`/`hppSources`/`manifest`/`Range`/`熔断`/`Guard`/`jar`/
+    `javac` 等开发术语（`verify.ps1` 会拦），也不能把 git log 标题直接搬进去；
+  - `release.yml` 的 `ci` job 是发布测试门禁（调用 `ci.yml`），`publish` 需要其 success；
+  - 验证可用当前 MuMu TV 或直接启动 dev server/浏览器；
+  - 默认做到 `tag → draft → 验证 → 报告` 即停，等维护者审核并给 Publish 指令；除非用户当轮
+    明确要求发版后 publish，否则不得自动执行 `gh release edit --draft=false`；
+  - 发版窗口先推 main、等 `warm-cache`/`warm-cache-macos` 结束再推 `release-v*` tag，不重推同 tag
 - **不要改 `units.json` 以外的地方加构建单元**
 - **TV keystore 永不入库**（见 [TV 接入 · 签名](./tv-integration.md#八签名与分发-密钥备份)）
 - **公开 Release 不允许出现源包文件**：`spider*.jar`、`config.sites.json`、

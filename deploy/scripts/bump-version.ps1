@@ -26,6 +26,7 @@
 #
 #   .\bump-version.ps1 -Check                    # 只校验当前树是否一致
 #   .\bump-version.ps1 -Version 0.9.13           # 提升版本
+#   .\bump-version.ps1 -Next                     # 未指定版本时按当前 patch +1 自动顺延
 #   .\bump-version.ps1 -Version 0.9.13 -DryRun   # 预演，不写盘
 #
 # 不做 git 提交——提交节奏由人控制（AGENTS.md §三）。
@@ -35,7 +36,9 @@
 param(
     [string]$Version,
     [switch]$Check,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # 未指定 -Version 时，自动按当前版本的 patch +1（维护者 2026-12-18 口径：AI 不必问版本号）
+    [switch]$Next
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,6 +141,18 @@ if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "版本号必须是三段数字（如 0.9.13），收到：$Version"
 }
 
+if ($Next -and $Version) {
+    throw '不能同时指定 -Version 和 -Next：-Next 只用于未指定版本时自动顺延'
+}
+if ($Next) {
+    $parts = $current.Split('.')
+    if ($parts.Count -lt 3 -or $parts[2] -notmatch '^\d+$') {
+        throw "当前版本无法按 patch 顺延：$current"
+    }
+    $Version = "$($parts[0]).$($parts[1]).$([int]$parts[2] + 1)"
+    Write-Host "自动顺延补丁版本：$current → $Version" -ForegroundColor Cyan
+}
+
 if ($Check) {
     $bad = Test-Consistency $current
     if ($bad.Count) {
@@ -149,7 +164,7 @@ if ($Check) {
     exit 0
 }
 
-if (-not $Version) { throw '需要 -Version x.y.z，或用 -Check 只做校验' }
+if (-not $Version) { throw '需要 -Version x.y.z 或 -Next，或用 -Check 只做校验' }
 if ($Version -eq $current) { Write-Host "目标版本与当前相同（$current），无事可做"; exit 0 }
 if ([version]$Version -le [version]$current) {
     # Android versionCode 只能增大；镜像 tag 倒退同样会造成"拉到旧包"的错觉

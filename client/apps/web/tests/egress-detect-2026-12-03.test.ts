@@ -161,9 +161,9 @@ describe('后端：源生命周期（刷新/检查更新/定时）', () => {
 
   it('检查更新复用导入的抓取管线（HTML→/tv、base64、多仓）', () => {
     expect(api).toContain('private static JSONObject fetchSourceDoc(String url)')
-    expect(api).toContain('fetchTextAccel(base, IMPORT_TIMEOUT_MS, null)')
+    expect(api).toContain('fetchConfigSmart(url, null)')
     expect(api).toContain('looksLikeHtml(raw)')
-    expect(api).toContain('appendTvPath(base)')
+    expect(api).toContain('appendTvPath(url)')
     expect(api).toContain('repoOf(urls, 0, base)')
   })
 

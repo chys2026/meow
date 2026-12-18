@@ -143,8 +143,9 @@ describe('#13：drpy 站点不再被当苹果CMS', () => {
 
 describe('#7：饭太硬图片包/多仓', () => {
   it('解析 `**` 图片包（JPEG 头 + base64 JSON）', () => {
-    const i = SERVER.indexOf('private static JSONObject parseJsonLoose')
-    const body = SERVER.slice(i, i + 900)
+    const i = SERVER.indexOf('private static JSONObject parseJsonLooseRaw')
+    expect(i).toBeGreaterThan(-1)
+    const body = SERVER.slice(i, i + 1200)
     expect(body).toContain('lastIndexOf("**")')
     expect(body).toContain('jsonOrBase64')
   })

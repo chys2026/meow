@@ -150,14 +150,15 @@ describe('PC 连外部后端（fpk）', () => {
   /**
    * ★ 2026-12-07 真因回归门禁：「保存并重连」在所有非 iOS 平台静默失效。
    *
-   * `iosBackendConfigurable` 是 computed（对象，恒 truthy）。写成 `if (computed)`
-   * 时 PC / Web / TV 也会进 iOS 分支，接着 `typeof apply !== 'function'` 直接
-   * return —— 不探活、不落盘、不报错。浏览器实测：点击后零请求、localStorage
-   * 不变，和用户报的"点了没反应"完全一致。修法是取 `.value`。
+   * 旧实现把 computed `iosBackendConfigurable` 直接当条件（对象恒 truthy），
+   * 导致 PC / Web / TV 也进 iOS 分支静默 return。现在身份统一用布尔
+   * `const ios = isIosShell()`，条件必须直接用 `if (ios)`，不能再把对象/computed
+   * 当条件使用。
    */
-  it('iOS 分支必须读 computed 的 .value（否则全平台静默 return）', () => {
-    expect(settings).toContain('if (iosBackendConfigurable.value)')
-    expect(settings, '又写回了 if (iosBackendConfigurable)，会静默吞掉所有平台的保存').not.toMatch(
+  it('iOS 分支用布尔身份判断（不能把 computed 当 truthy 吞掉所有平台保存）', () => {
+    expect(settings).toContain('const ios = isIosShell()')
+    expect(settings).toContain('if (ios) {')
+    expect(settings, '不能又把 computed/对象直接当条件').not.toMatch(
       /if\s*\(\s*iosBackendConfigurable\s*\)/,
     )
   })
@@ -289,9 +290,9 @@ describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () 
   it('park: / hgx: 站进统计桶，不再"四个桶全 0 → 一个都加载不了"', () => {
     expect(server).toContain('apiLow.startsWith("park:")')
     expect(server).toContain('apiLow.startsWith("hgx:")')
-    expect(server).toContain('int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0;')
-    expect(server).toContain('int engineUsable = engineUp ? park + hgx : 0;')
-    expect(server).toContain('o.put("nodeEngine", (park + hgx) > 0')
+    expect(server).toContain('int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0;')
+    expect(server).toContain('int engineUsable = engineUp ? park + hgx + hpp : 0;')
+    expect(server).toContain('o.put("nodeEngine", (park + hgx + hpp) > 0')
   })
 
   it('Node 引擎判定不认 pyrt（否则整仓 park 站会被判成能用）', () => {

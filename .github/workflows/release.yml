@@ -217,11 +217,25 @@ jobs:
             echo "::notice::${id} 在 ${PREV:-上一版} 里没有资产，本次强制构建"
             PCS="${PCS:+$PCS,}$id"
           done
-          # ★ release 全量：全部插件都构建（_plugins.yml 有产物缓存，命中很快），
-          #   否则未改动的插件会从上一版继承旧名（meow_* / apiserver-*），
-          #   导致同一个 Release 里新旧命名混排（2026-12-01 实测）。
+          # ★ release 全量：其余插件仍全量构建（避免旧插件从上一版继承旧名造成
+          #   新旧命名混排，2026-12-01 实测）。但 ffmpeg 插件是第三方二进制，
+          #   平时不会更新：若本次 diff 没改 ffmpeg 且上一版 Release 已有同版本
+          #   新命名资产，就跳过构建，让 publish 的「继承上一版资产」直接复用。
+          ALL_PLUGIN_IDS="$(jq -r '[.plugins[] | select((.chain // "plugins") == "plugins") | .id] | join(",")' deploy/units.json)"
+          FFMPEG_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' server/build-plugin-ffmpeg.ps1 | head -1)"
+          FFMPEG_REUSE=0
+          if [ -n "$FFMPEG_VER" ] && [ -n "$ASSETS" ] \
+             && printf '%s\n' "$ASSETS" | grep -Fxq "MeowTV_04_win_ffmpeg_${FFMPEG_VER}.zip" \
+             && ! printf ',%s,' "$CHANGED" | grep -q ',ffmpeg,'; then
+            FFMPEG_REUSE=1
+          fi
           if [[ "$GITHUB_REF_NAME" == release-v* ]]; then
-            ONLY=""
+            if [ "$FFMPEG_REUSE" = "1" ]; then
+              ONLY="$(printf '%s' "$ALL_PLUGIN_IDS" | sed 's/,ffmpeg//; s/ffmpeg,//')"
+              echo "::notice::ffmpeg ${FFMPEG_VER} 未改动且 ${PREV:-上一版} 已有资产，本次跳过构建（发布时继承）"
+            else
+              ONLY=""
+            fi
           else
             ONLY="apiserver${PCS:+,$PCS}"
           fi
@@ -280,6 +294,13 @@ jobs:
           echo "tv_python_version=0.${_MI}.${_PA}" >> "$GITHUB_OUTPUT"
           echo "tv_node_version=18.20.4.$(( _MI * 100 + _PA ))" >> "$GITHUB_OUTPUT"
           echo "构建范围：plugins=$ONLY tvplugins=$TVPLUGINS patch=$PATCH（自 ${PREV:-无} 起改动：${CHANGED:-无}）"
+
+  ci:
+    name: 发布测试门禁
+    needs: plan
+    # 只在会产生 Release 的 tag 上跑；手动 dispatch（不建 Release）不额外花时间。
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    uses: ./.github/workflows/ci.yml
 
   web:
     name: Web dist
@@ -460,8 +481,9 @@ jobs:
     #   不另出 fpk-v* Release —— 用户下载/归档只认一个 Release，
     #   和 TV/PC 的包同级。副作用：fpk 失败 = 这轮不建 Release（和 web/tv/pc 同语义）。
     # ★ ios 同样进 needs（2026-11-24）：全量发版必须带未签名 IPA，失败同样不建 Release。
-    needs: [plan, web, tv, pc, pc_macos, ios, plugins, docker, tv_plugins, fpk]
+    needs: [plan, ci, web, tv, pc, pc_macos, ios, plugins, docker, tv_plugins, fpk]
     if: ${{ !cancelled() && github.event_name == 'push' && needs.plan.outputs.release == 'true'
+            && needs.ci.result == 'success'
             && needs.web.result != 'failure' && needs.web.result != 'cancelled'
             && needs.tv.result != 'failure' && needs.tv.result != 'cancelled'
             && needs.pc.result != 'failure' && needs.pc.result != 'cancelled'

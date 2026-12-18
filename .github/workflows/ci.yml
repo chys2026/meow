@@ -17,6 +17,8 @@
 name: ci
 
 on:
+  # release.yml 的测试门禁会调用本工作流（tag 发版时先跑完再建 Release）。
+  workflow_call:
   # ★ 限制到 main：不写 branches 时任何向任何分支开的 PR 都会跑（含 fork 来的）。
   #   当前没有多分支 PR 流程，收紧只影响将来，对现状零副作用。
   pull_request:

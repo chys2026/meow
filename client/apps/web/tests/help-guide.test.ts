@@ -65,7 +65,7 @@ describe('设置页：搜索行左侧「? 指南」', () => {
 
 describe('场景化入口', () => {
   it('源配置区有《源包》说明，直接打开对应主题', () => {
-    expect(read('views/SettingsView.vue')).toContain("openHelp('source-pack')")
+    expect(read('views/SettingsView.vue')).toContain("openGuideDoc('https://upchr.github.io/meow/guide/source-pack')")
   })
 
   it('首页无站点空态有「先看使用指南」', () => {

@@ -12,6 +12,11 @@
 #   .\build-plugin-ffmpeg.ps1              # 复用已下载的缓存
 #   .\build-plugin-ffmpeg.ps1 -Clean       # 重新下载
 #   .\build-plugin-ffmpeg.ps1 -Local       # 用本机已装的 ffmpeg（不走网络）
+#
+# CI 全量发版：release.yml 的 plan 在「ffmpeg 未改动且上一版 Release 已有同版本
+# 资产」时会把 ffmpeg 从本次 plugins_only 构建列表里剔除，publish 直接继承上一版
+# zip；这里只兜底首次构建/确实改过 ffmpeg 的场景。下载必须限时，避免
+# gyan.dev 挂起 30 分钟拖垮整条插件 job（2026-12-17 1.5.14 实测）。
 param(
     [switch]$Clean,
     [switch]$Local
@@ -46,8 +51,11 @@ if ($Local) {
         Write-Host "  下载 ffmpeg essentials（约 110MB）…" -ForegroundColor Yellow
         # 用 curl.exe 而不是 Invoke-WebRequest：后者在 PS5.1 下对大文件
         # 会整份读进内存，109MB 能让它卡几十秒
-        & curl.exe -L --fail --retry 3 -o $zip $url
-        if ($LASTEXITCODE -ne 0) { throw "下载失败（$LASTEXITCODE）" }
+        & curl.exe -L --fail --connect-timeout 10 --max-time 180 --retry 3 --retry-delay 5 -o $zip $url
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item $zip -Force -ErrorAction SilentlyContinue
+            throw "下载失败（$LASTEXITCODE，已超时/失败，保留上一版 ffmpeg 资产）"
+        }
     }
     $stage = Join-Path $cache 'x'
     if (-not (Test-Path (Join-Path $stage 'ffmpeg.exe'))) {

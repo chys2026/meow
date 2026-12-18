@@ -465,6 +465,9 @@ curl -s localhost:30011/api/health                                    # 运行�
 每版必须写成 `1. 2. 3.` 编号、每条一句话（**≤60 字、≤10 条**）。
 `sync-packages.ps1` 与 `release.yml` 会自动补序号，但**补不了长句**；
 `verify.ps1` 有「CHANGELOG 更新说明格式」机器门禁。维护者明确要求保持这个格式。
+**必须用用户语言**（写功能/界面结果，不写内部实现名；禁止 `drpy`/`hppSources`/`manifest`/`Range`/
+`熔断`/`Guard`/`jar`/`javac`/`fix(...)`/`commit`/`PR` 等开发术语，`verify.ps1` 会拦）；
+**不要直接把 `git log` 技术标题搬进 CHANGELOG**，内部摘要另存 `tmp/<日期>-<主题>/git-log-*.txt` 或报告。
 
 ### 4.11 站点不一定来自 jar：原生源层与三个判据
 
@@ -570,6 +573,15 @@ PC 插件源清单**叫 `packages.json`**（`index.json` 是兼容别名），�
 
 **默认走本地**（`./deploy/scripts/release.ps1` 等四个脚本，不受限、不烧额度）。
 CI 一次全量约 **45 分钟额度**（Windows runner 2× 计费），且可能连环失败。
+
+**AI 发版执行口径（维护者 2026-12-18 定）**：
+- **版本号**：维护者没明确说版本号时，用 `./deploy/scripts/bump-version.ps1 -Next` 按当前版本自动顺延补丁号（如 `1.5.14 → 1.5.15`）；明确说了才用 `-Version x.y.z`。禁止手改版本号。
+- **CHANGELOG**：只写用户视角（哪个功能/按钮变好用了），禁止开发术语（见 §4.10）；不得拿 `git log` 技术标题直接改写；写完必须让 `verify.ps1` 通过并贴进发版报告。
+- **发布测试门禁**：`release.yml` 的 `ci` job 调用 `ci.yml`（版本 / 前端 build+vue-tsc+vitest / 后端 javac+空壳检查 / dex2jar / drpy test）；`publish` 要求 `needs.ci.result == 'success'`。不得删除/绕过门禁。
+- **验证**：当前开着的 MuMu TV（如 `.76`）或直接启动 dev server/浏览器都可以作为验证环境；按改动面选择最小可信方式，报告写清验证了什么、没验证什么。
+- **Publish 默认不做**：除非维护者当轮明确说“发版后 publish / 发布 Release”，AI 做到 **tag → CI 建 draft → 验证 → 出报告** 即停，等待维护者审核并给 Publish 指令；即使验证通过也不得自动执行 `gh release edit --draft=false`。
+- **发布窗口**：先推 `main`，等 `warm-cache` / `warm-cache-macos` 完成并确认没有进行中的任务后再推 `release-v*` tag；不要把 main 与 tag 连着推；同一版本 tag 只推一次。
+- **失败处理**：只有 `cancelled` 且无 `failure` 才允许重跑；出现真实 failure / 载荷对账失败 / 门禁红不得发布，修代码或 bump 新版本，不重推同一 tag。
 
 - **不要主动打 tag 触发 CI**，哪怕只是"验证一下能不能过"
 - 维护者说"跑一次 CI / 发个版"时才做，做前先说明预计消耗

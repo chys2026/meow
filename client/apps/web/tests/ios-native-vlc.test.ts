@@ -564,9 +564,10 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
     expect(BOOT).toContain("postMessage({op:'apiBackend'")
     expect(BOOT).toContain("window.meowIos.apiBackend='")
     expect(WEBVIEW).toContain('case "apiBackend":')
-    expect(SETTINGS).toContain('iosBackendConfigurable')
+    expect(SETTINGS).toContain('const ios = isIosShell()')
+    expect(SETTINGS).toContain('if (ios) {')
     expect(SETTINGS).toContain('function restoreEmbeddedBackend()')
-    expect(SETTINGS).toContain('v-if="!ios || iosBackendConfigurable"')
+    expect(SETTINGS).toContain('v-if="ios && iosOverrideActive"')
     // 原生 URLSession 要能访问外部 http 后端
     expect(PLIST).toContain('NSAllowsArbitraryLoads')
   })
