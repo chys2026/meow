@@ -374,7 +374,9 @@ tombstone 与自记时间线取证。定性结论来自一组变量控制（同 
 | 启动期主动 GC | 默认关（`debug.meow.pregc`） | 实测它的 24MB 配重反而制造一串 GC |
 | GC 闸门 `meow.gcgate` | 默认关 | 42 站 × 10 轮实测有无收益持平 |
 | 搜索总预算压到 18s | 32 位自动 | `System.setProperty("meow.searchTimeout","18000")`，**必须在 `Class.forName("ApiServer")` 之前设**（static final 在类加载时读）；设备 `:spider` 存活约 2–3 分钟，按时交出已有结果 |
-| 搜索并发封顶 | 32 位走单级执行 | 不套第二层池，避免对象跨线程同时进两个线程的本地标记栈 |
+| 搜索并发 | 按用户设置（4/8/12/16/20/24，默认 20） | 32 位不再压到 12；共享池 core/max 与每轮 gate 都对齐本轮 threads；`debug.meow.serial=1` 保留为异常设备回退开关 |
+
+2026-12-18 复核：真机 `.88`（极米 Android 9 / armeabi-v7a / 192MB growthlimit）用 20 并发跑了 16 轮（UI 冷搜 + 连续重搜、多关键词异步搜索、双任务并发）：`searchActive` / `searchInflight` / `fanoutActive` 峰值均为 20，`heapPeakMB` 52MB，主进程与 `:spider`/`:node` PID 不变，`/api/logs` errors=0，无 SIGABRT/重启。同时修复共享池 `core` 未对齐：池初始 `core=4/max=32`，旧逻辑在 `want≤32` 时只降 `max` 不升 `core`，导致 20 档实际只有 4 个 worker（health 的 `searchConcurrency` 只是展示值）；现在显式对齐 `core=want`，health 新增 `searchPoolCore` 可直接核对。
 
 64 位设备完全不受影响：region space 从 4GB 起，全部缓解分支都不进，行为与普通
 JVM 一致。

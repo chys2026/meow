@@ -95,11 +95,16 @@ describe('TV media 失败只提示不自动切原生', () => {
 })
 
 describe('搜索并发对齐 Fongmi + 轮次隔离', () => {
-  it('32 位不再硬编码串行，仍保留 debug.meow.serial 回退', () => {
+  it('32 位不再硬编码串行/12 并发上限，仍保留 debug.meow.serial 回退', () => {
     expect(SERVER).not.toContain('is32BitAndroid() && !boolProp("debug.meow.noserial")')
     expect(SERVER).toContain('if (boolProp("debug.meow.serial"))')
     expect(SERVER).toContain('32 位并发模式')
-    expect(SERVER).toContain('memBound = Math.min(memBound, 12)')
+    expect(SERVER).not.toContain('memBound = Math.min(memBound, 12)')
+    expect(SERVER).toContain('if (userSet) {')
+    // 共享池初始 core=4/max=32，必须显式把 core 对齐到 want，否则 20 线程只跑 4 个 worker
+    expect(SERVER).toContain('if (SEARCH_POOL.getCorePoolSize() < want)')
+    expect(SERVER).toContain('SEARCH_POOL.setCorePoolSize(want)')
+    expect(SERVER).toContain('o.put("searchPoolCore", sp.getCorePoolSize())')
   })
 
   it('旧轮收尾不能 drain 新轮队列，新一轮开始时取消旧轮外层 Future', () => {

@@ -3197,6 +3197,7 @@ public class ApiServer {
                 o.put("searchActive", sp.getActiveCount());
                 o.put("searchQueue", sp.getQueue().size());
                 o.put("searchPoolMax", sp.getMaximumPoolSize());
+                o.put("searchPoolCore", sp.getCorePoolSize());
                 o.put("fanoutActive", SITE_TIMEOUT_POOL.getActiveCount());
                 o.put("lastSearchMs", LAST_SEARCH_MS);
                 /*
@@ -3737,17 +3738,26 @@ public class ApiServer {
                     return th;
                 });
             }
-            // 先升 max 再升 core；先降 core 再降 max。顺序反了会抛 IAE（core > max）。
-            if (want > SEARCH_POOL.getMaximumPoolSize()) {
+            /*
+             * 池初始 core=4 / max=32，而 want 最大只到 32。旧分支只有
+             * want > max 才顺手升 core，于是 want=20 时只把 max 降到 20，
+             * core 仍停在 4；任务先进 128 长度的队列，队列没满就不会
+             * 扩容，实际永远只有 4 个 worker（health 的
+             * searchConcurrency=20 只是展示值，真并发被静默压成 4）。
+             * 这里显式把 core 对齐到 want：升的时候先升 max 再升 core，
+             * 降的时候先降 core 再降 max，避免 core > max 抛 IAE。
+             */
+            if (SEARCH_POOL.getMaximumPoolSize() < want) {
                 SEARCH_POOL.setMaximumPoolSize(want);
+            }
+            if (SEARCH_POOL.getCorePoolSize() < want) {
                 SEARCH_POOL.setCorePoolSize(want);
-            } else {
-                if (want < SEARCH_POOL.getCorePoolSize()) {
-                    SEARCH_POOL.setCorePoolSize(want);
-                }
-                if (want < SEARCH_POOL.getMaximumPoolSize()) {
-                    SEARCH_POOL.setMaximumPoolSize(want);
-                }
+            }
+            if (SEARCH_POOL.getCorePoolSize() > want) {
+                SEARCH_POOL.setCorePoolSize(want);
+            }
+            if (SEARCH_POOL.getMaximumPoolSize() > want) {
+                SEARCH_POOL.setMaximumPoolSize(want);
             }
             return SEARCH_POOL;
         } catch (Throwable t) {
@@ -9582,22 +9592,14 @@ public class ApiServer {
         // 每个源按 4MB 估，只用预算的 1/3 给"同时跑"，其余留给 UI/缓存/其他请求
         int memBound = (int) Math.max(2, (budgetBytes / 3) / (4L * 1024 * 1024));
         /*
-         * ★ 并发上限只在「32 位 Android」上生效，别让正常设备也被压。
-         *
-         * 这是一条设备能力边界，不是性能策略：
-         *   - JVM（docker / PC 插件）：取不到 dalvik 属性，完全不进来
-         *   - 64 位 Android（MuMu / 现代盒子）：region space 从 4GB 起，
-         *     实测 12 并发 5/5 稳定，没有任何理由压它的并发
-         *   - 32 位 Android：真机 .88（极米 Android 9，192MB growthlimit）实测
-         *     6 并发时堆峰值只有 24MB，但 18s 预算内只跑完 41/118 个源、首屏要
-         *     等约 5 秒；将 32 位上限从 6 提到 12，接近默认搜索线程数，仍低于
-         *     memBound（192MB/3/4MB=16），并用实际峰值和连续多轮搜索复测稳定性。
+         * 32 位 Android 不再设 12 并发上限：用户显式传 threads 时完全按用户设置，
+         * 没传才用 memBound 兜底（192MB/3/4MB=16）。2026-12-18 真机 .88
+         * （极米 Android 9，192MB growthlimit）用 20 并发跑了 16 轮：实际
+         * worker/闸门/扇出峰值均为 20，堆峰值 52MB，进程 PID 不变、无崩溃；
+         * 异常设备仍可用 debug.meow.serial=1 强制串行。
          */
         // is32BitAndroid()：is32Bit() 在 ART 上恒 false，判据从未生效（与串行/节流同源 bug）
         final boolean lowMemDevice = dalvikHeapLimitMB() > 0 && is32BitAndroid();
-        if (lowMemDevice) {
-            memBound = Math.min(memBound, 12);
-        }
         /*
          * ★ 用户显式设置优先，memBound 只作兜底。
          *
@@ -9606,15 +9608,15 @@ public class ApiServer {
          * 等于把用户的选择悄悄改掉 —— 实测 MuMu 上选 24 实际只跑 16
          * （192MB/3/4MB=16），界面上看不出差别，用户只会觉得"选了没用"。
          *
-         * 规则改成：
+         * 2026-12-18：32 位 Android 的 12 并发上限已移除，统一按用户显式设置执行；
+         * 真机验证 20 线程稳定性（历史 12 上限见 docs/28 的 ART GC 记录）。
+         * 规则：
          *   1. 请求里带了 threads（>0）→ **完全按用户的**
          *   2. 没带 → 用 memBound 兜底（防止老客户端不带参数时按默认 20 冲大设备）
-         *   3. 32 位 Android 例外：设备能力上限 12 优先于用户设置，
-         *      但通过 searchConcurrencyCapped 暴露"被压低了"，让设置页能提示
          */
         final boolean userSet = req.has("threads") && req.optInt("threads", 0) > 0;
         int effThreads;
-        if (userSet && !lowMemDevice) {
+        if (userSet) {
             effThreads = Math.max(1, Math.min(64, threads));
         } else {
             effThreads = Math.max(2, Math.min(threads, memBound));
@@ -9636,16 +9638,14 @@ public class ApiServer {
          * 历史结论来自极米 Z6X Pro / Android 9 的单机现象（:spider 进程连空闲
          * 时都会在 GC 后崩），但同机 Fongmi 用 20 线程搜索同配置并不崩，说明
          * "32 位 ART 不能并发"并不成立；硬压成 1 的代价是 97 个源串行、首屏
-         * 和完整结果都要慢一个数量级。这里恢复为上面的设备上限（32 位
-         * lowMemDevice 仍被 memBound 压到最多 12 并发，用户设置更低则按用户的），
+         * 和完整结果都要慢一个数量级。12 并发上限也已移除，按用户设置并发；
          * 保留 debug.meow.serial=1 作为异常设备的回退开关。
          */
         if (boolProp("debug.meow.serial")) {
             effThreads = 1;
             core.LogBuffer.info("search", "debug.meow.serial=1：本轮并发=1");
         } else if (is32BitAndroid()) {
-            core.LogBuffer.info("search", "32 位并发模式：本轮并发=" + effThreads
-                    + (lowMemDevice ? "（受设备内存上限约束）" : ""));
+            core.LogBuffer.info("search", "32 位并发模式：本轮并发=" + effThreads);
         }
         searchConcurrencyHook = effThreads;
         searchConcurrencyCapped = lowMemDevice && userSet && threads > effThreads;
