@@ -1404,9 +1404,58 @@ export function proxyDanmaku(
   return `${opts?.base || base()}/api/proxy/danmaku?${params.toString()}${ct}`
 }
 
-/** 直接指定弹幕源地址（用户在弹幕搜索里手选之后用） */
-export function proxyDanmakuByUrl(url: string): string {
-  return `${base()}/api/proxy/danmaku?url=${encodeURIComponent(url)}`
+function dmHeaderQuery(header?: string | Record<string, unknown>): { referer?: string; ua?: string } {
+  if (!header) return {}
+  let obj: Record<string, unknown> | null = null
+  if (typeof header === 'string') {
+    try {
+      const parsed = JSON.parse(header)
+      if (parsed && typeof parsed === 'object') obj = parsed as Record<string, unknown>
+    } catch {
+      return {}
+    }
+  } else {
+    obj = header
+  }
+  if (!obj) return {}
+  let referer = ''
+  let ua = ''
+  for (const [k, raw] of Object.entries(obj)) {
+    const v = typeof raw === 'string' ? raw.trim() : ''
+    if (!v || /[\r\n]/.test(v)) continue
+    const lk = k.toLowerCase()
+    if (lk === 'referer') referer = v
+    else if (lk === 'user-agent' || lk === 'ua') ua = v
+  }
+  return { ...(referer ? { referer } : {}), ...(ua ? { ua } : {}) }
+}
+
+/**
+ * 直接指定弹幕源地址（spider 自带 danmaku / 用户在弹幕搜索里手选之后用）。
+ *
+ * <p>spider 的弹幕地址（如 BiliGuard 的 B 站 oid 地址）是精确对应这一集的，
+ * 应优先于按片名搜索；`fallback` 用于直取失败/为空时回退标题搜索链。
+ */
+export function proxyDanmakuByUrl(
+  url: string,
+  opts?: {
+    header?: string | Record<string, unknown>
+    via?: string
+    fallback?: { name?: string; episode?: string; year?: string | number }
+  },
+): string {
+  const params = new URLSearchParams({ url })
+  if (opts?.via) params.set('via', opts.via)
+  const h = dmHeaderQuery(opts?.header)
+  if (h.referer) params.set('referer', h.referer)
+  if (h.ua) params.set('ua', h.ua)
+  const fb = opts?.fallback
+  if (fb?.name) params.set('name', fb.name)
+  if (fb?.episode) params.set('episode', fb.episode)
+  if (fb?.year !== undefined && fb?.year !== null && String(fb.year) !== '') {
+    params.set('year', String(fb.year))
+  }
+  return `${base()}/api/proxy/danmaku?${params.toString()}`
 }
 
 /**

@@ -65,7 +65,7 @@ describe('后端手选直连：不能无限等', () => {
     expect(server).toContain('if (complete) IQIYI_DURATION.put(tvId, seconds)')
   })
 
-  it('手选直连外部 URL 超时从 20 秒降到 10 秒', () => {
-    expect(server).toContain('String body = fetchText(direct, 10_000)')
+  it('直取外部 URL 超时保持 10 秒，并支持透传 Referer/UA', () => {
+    expect(server).toContain('String body = fetchText(url, 10_000, referer.isEmpty() ? null : referer, ua);')
   })
 })

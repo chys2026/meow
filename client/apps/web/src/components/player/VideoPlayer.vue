@@ -866,6 +866,11 @@ function decodeDmParams(raw: string): string {
   if (year) out.push(`年 ${year}`)
   const prefer = kv.get('prefer')
   if (prefer) out.push(`优先 ${prefer}`)
+  const via = kv.get('via')
+  if (via) out.push(via === 'spider' ? '源自带弹幕' : via === 'direct' ? '指定源直取' : `来源 ${via}`)
+  const host = kv.get('host')
+  if (host) out.push(host)
+  if (kv.get('fallback') === '1') out.push('直取失败已回退标题搜索')
   if (raw.includes('fresh=1')) out.push('强制重抓')
   return out.join(' · ')
 }
@@ -880,6 +885,8 @@ const dmEmpty = ref(false)
  */
 const dmNoData = ref(false)
 let dmRetryTimer: number | undefined
+/** 快速换集防抖：只让最后一次停留的集发弹幕请求，避免连点切换打上游限流 */
+let dmLoadDebounceTimer: number | undefined
 let dmRetried = false
 const showCtrl = ref(true)
 /** TV 返回键的两段提示（第一次只弹提示不暂停，2.5 秒内再按才真的退出） */
@@ -7870,6 +7877,9 @@ const dmSourceLabel = computed(() => {
     '360': '360',
     danmu_api: '弹幕聚合',
     aggregator: '第三方站',
+    spider: '源自带',
+    direct: '直取',
+    disk: '本地缓存',
     unknown: '未知来源',
     none: '所有源',
   }
@@ -8121,6 +8131,7 @@ async function loadDanmaku(
   }
   if ((!fresh && !serverOnly) || pick) {
     dmLoading.value = true
+    dmNoData.value = false
     clearDmRetry()
   }
   try {
@@ -8203,11 +8214,12 @@ async function loadDanmaku(
      */
     if (pick) {
       dmLocalCount.value = 0
-      // 手选走的是后端 url 直取分支，没有 X-Danmaku-Source 头；
-      // 用 pickDm 记住的来源 key 兜底，面板才不显示"未知来源"。
+      // 手选走的是后端 url 直取分支；后端现在也会回 X-Danmaku-Source，
+      // 仍保留 dmManualSource 兜底（老后端没有这个头）。
       dmSource.value = (src && src !== 'none' ? src : '') || dmManualSource.value
       applyDmList(list, totalHeader)
-      dmEmpty.value = list.length === 0 || empty
+      dmEmpty.value = false
+      dmNoData.value = list.length === 0 || empty
       dmRetried = false
       // 与普通路径一致：非空才存，空结果多是上游抖动，存了下次也读到空
       if (list.length && !empty) {
@@ -9220,8 +9232,12 @@ onBeforeUnmount(() => {
   // 跳过倒计时的定时器（漏了会在销毁后继续改 ref）
   if (introTimer) window.clearInterval(introTimer)
   if (outroTimer) window.clearInterval(outroTimer)
-  // 空弹幕的 30 秒重试：不清的话切集后还会给上一集发请求
+  // 空弹幕的 30 秒重试 / 快速换集防抖：不清的话切集后还会给上一集发请求
   clearDmRetry()
+  if (dmLoadDebounceTimer) {
+    window.clearTimeout(dmLoadDebounceTimer)
+    dmLoadDebounceTimer = undefined
+  }
   // 手选/首屏弹幕请求也要掐掉：退出播放页后旧请求继续下载 4MB XML，
   // 会占着同源连接和带宽（重进后视频卡、换线慢的常见来源）
   if (dmAbortTimer) window.clearTimeout(dmAbortTimer)
@@ -9854,54 +9870,59 @@ watch(
   (v) => {
     clearDmUpgrade()
     dmLocalCount.value = 0
+    if (dmLoadDebounceTimer) {
+      window.clearTimeout(dmLoadDebounceTimer)
+      dmLoadDebounceTimer = undefined
+    }
     /*
-     * 同一集换线路：手选源 URL 不变，不要重新请求。
-     *
-     * 原来这里只看 dmOverrideUrl 非空就再 load 一次；换一次线路打一次、
-     * 换两次打两次。手选源慢/被限流时这些请求全挂在同源连接上，视频分片
-     * 和后续换线请求排队，表现就是「选了弹幕之后换线播不了」。
+     * 快速连续换集/换源防抖 220ms：只让用户最终停留的那一集真正发请求。
+     * 旧请求已经在 loadDanmaku 里用 AbortController + dmLoadSeq 作废。
      */
-    const epKey = dmEpisodeKey()
-    if (dmOverrideUrl.value && dmOverrideEpKey === epKey) return
-    /*
-     * 手选源只对当前集有效（2026-11-09）：
-     *   1. 先尝试在新一集的候选列表里找「同源同集」→ 找到就沿用；
-     *   2. 找不到 → 记住平台，自动抓取时把它排到最前（prefer），
-     *      并清掉手选 URL（否则面板显示手选、实际加载自动结果）。
-     *
-     * 不能直接 clear 了事：旧实现切集后 dmOverrideUrl 还挂着，
-     * 面板显示「已手动指定弹幕源」但实际加载的是自动结果。
-     */
-    const prefer = dmManualSource.value
-    let autoUrl = v
-    if (dmOverrideUrl.value) {
-      const ep = currentEpNo() || episodeFromTitle()
-      const same = pickSameSourceCandidate(dmResults.value, dmManualSource.value, ep)
-      if (same) {
-        dmOverrideUrl.value = same.url
-        saveDmOverride(same.url, dmManualSource.value)
-        showDmHint(`已沿用弹幕源 ${same.label || same.source || ''}`)
-        if (v) void loadDanmaku(proxyDanmakuByUrl(same.url))
-        return
+    dmLoadDebounceTimer = window.setTimeout(() => {
+      dmLoadDebounceTimer = undefined
+      if (props.danmakuUrl !== v) return
+      const epKey = dmEpisodeKey()
+      if (dmOverrideUrl.value && dmOverrideEpKey === epKey) return
+      /*
+       * 手选源只对当前集有效（2026-11-09）：
+       *   1. 先尝试在新一集的候选列表里找「同源同集」→ 找到就沿用；
+       *   2. 找不到 → 记住平台，自动抓取时把它排到最前（prefer），
+       *      并清掉手选 URL（否则面板显示手选、实际加载自动结果）。
+       *
+       * 不能直接 clear 了事：旧实现切集后 dmOverrideUrl 还挂着，
+       * 面板显示「已手动指定弹幕源」但实际加载的是自动结果。
+       */
+      const prefer = dmManualSource.value
+      let autoUrl = v
+      if (dmOverrideUrl.value) {
+        const ep = currentEpNo() || episodeFromTitle()
+        const same = pickSameSourceCandidate(dmResults.value, dmManualSource.value, ep)
+        if (same) {
+          dmOverrideUrl.value = same.url
+          saveDmOverride(same.url, dmManualSource.value)
+          showDmHint(`已沿用弹幕源 ${same.label || same.source || ''}`)
+          if (v) void loadDanmaku(proxyDanmakuByUrl(same.url))
+          return
+        }
+        dmOverrideUrl.value = ''
+        dmManualSource.value = ''
+        clearStoredDmOverride()
+        autoUrl = withDmPrefer(v || '', prefer)
+        showDmHint(prefer ? `已沿用弹幕平台 ${prefer}，其余回退自动` : '手动弹幕源仅对当前集有效，已恢复自动')
       }
-      dmOverrideUrl.value = ''
-      dmManualSource.value = ''
-      clearStoredDmOverride()
-      autoUrl = withDmPrefer(v || '', prefer)
-      showDmHint(prefer ? `已沿用弹幕平台 ${prefer}，其余回退自动` : '手动弹幕源仅对当前集有效，已恢复自动')
-    }
-    if (autoUrl) void loadDanmaku(autoUrl)
-    else {
-      dmCount.value = 0
-    dmTotal.value = 0
-    dmTruncated.value = false
-    dmRawList = []
-    dmHeat.value = null
-    dmHeatRef.value = 1
-    dmHeatBucketSec.value = 0
-    dmQuality.value = null
-      dm.value?.clear()
-    }
+      if (autoUrl) void loadDanmaku(autoUrl)
+      else {
+        dmCount.value = 0
+        dmTotal.value = 0
+        dmTruncated.value = false
+        dmRawList = []
+        dmHeat.value = null
+        dmHeatRef.value = 1
+        dmHeatBucketSec.value = 0
+        dmQuality.value = null
+        dm.value?.clear()
+      }
+    }, 220)
   },
 )
 

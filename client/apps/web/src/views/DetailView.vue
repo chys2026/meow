@@ -80,10 +80,15 @@ function evalCompact() {
 function scrollTop() {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
+let prefetchFirstTimer: number | undefined
 onMounted(() => window.addEventListener('scroll', evalCompact, { passive: true }))
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', evalCompact)
   if (compactRaf) cancelAnimationFrame(compactRaf)
+  if (prefetchFirstTimer) {
+    window.clearTimeout(prefetchFirstTimer)
+    prefetchFirstTimer = undefined
+  }
 })
 
 /**
@@ -342,7 +347,15 @@ function maybePrefetchFirstDanmaku(name: string) {
   const line = lines.value[activeLine.value]
   const first = line?.episodes?.[0]
   if (!first?.name) return
-  prefetchDanmaku(name, first.name, item.value?.vod_year || '')
+  /*
+   * 延迟 1.5s 再预取：快速浏览多部剧时只有停留的那部真正消耗上游额度；
+   * 离开页面时 onBeforeUnmount 会清掉定时器，避免后台积压预取。
+   */
+  if (prefetchFirstTimer) window.clearTimeout(prefetchFirstTimer)
+  prefetchFirstTimer = window.setTimeout(() => {
+    prefetchFirstTimer = undefined
+    prefetchDanmaku(name, first.name, item.value?.vod_year || '')
+  }, 1500)
 }
 
 function play(ep: { name: string; url: string }) {

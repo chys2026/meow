@@ -16,6 +16,7 @@ import {
   probeBackend,
   probeLine,
   proxyDanmaku,
+  proxyDanmakuByUrl,
   proxyStream,
   sanitizeCastHeader,
 } from '@/api'
@@ -897,10 +898,18 @@ async function switchQuality(url: string) {
 /** 弹幕屏蔽词（设置页配置，随 prefs 变化） */
 const dmBlockWords = computed(() => getPrefs().danmakuBlock || '')
 
-/** 弹幕地址：后端多源抓取，前端不用关心源站 */
+/** 弹幕地址：优先用 spider 自带的精确弹幕地址，缺失/失败再回退按片名搜索。 */
 const danmakuUrl = computed(() => {
-  // 优先用 spider 自己给的 danmaku（可能是本地代理形式，PC 上不可用）
-  // 这里统一走我们自己的代理，保证 Web/PC 都能用
+  const spiderDm = typeof play.value?.danmaku === 'string' ? play.value.danmaku.trim() : ''
+  if (spiderDm) {
+    return proxyDanmakuByUrl(spiderDm, {
+      via: 'spider',
+      header: play.value?.header,
+      fallback: title
+        ? { name: title, episode: epName.value || '1', year: titleYear }
+        : undefined,
+    })
+  }
   if (!title) return ''
   return proxyDanmaku(title, epName.value || '1', { year: titleYear })
 })

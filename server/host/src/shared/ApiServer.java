@@ -10190,6 +10190,8 @@ public class ApiServer {
         DANMAKU_LABELS.put("cms", "采集站");
         DANMAKU_LABELS.put("danmu_api", "自建");
         DANMAKU_LABELS.put("aggregator", "聚合");
+        DANMAKU_LABELS.put("spider", "源自带");
+        DANMAKU_LABELS.put("direct", "直取");
     }
 
     private static String danmakuLabel(String source) {
@@ -11277,6 +11279,11 @@ public class ApiServer {
      * 所以候选里先存 cid，真正取弹幕时再解析（见 {@link #fetchTencentByCid}）。
      */
     private static List<JSONObject> searchTencent(String clean) throws Exception {
+        return searchTencent(clean, 0, 0);
+    }
+
+    /** 带目标集号/年份的搜索排序；自动抓取必须传，否则会选到预告/电影等短条目。 */
+    private static List<JSONObject> searchTencent(String clean, int wantEp, int wantYear) throws Exception {
         List<JSONObject> out = new ArrayList<>();
         JSONObject payload = new JSONObject()
                 .put("version", "")
@@ -11324,7 +11331,7 @@ public class ApiServer {
                     .put("label", "腾疼")
                     .put("episode", 1)
                     .put("host", "v.qq.com"));
-            scores.add(danmakuTitleScore(clean, title, eps, 0, 0));
+            scores.add(danmakuTitleScore(clean, title, eps, wantEp, wantYear));
         }
         for (int a = 1; a < picked.size(); a++) {
             for (int b = a; b > 0 && scores.get(b) > scores.get(b - 1); b--) {
@@ -11344,7 +11351,7 @@ public class ApiServer {
      * 腾讯：cid → float_vinfo2 取 video_ids → 拉弹幕。
      *
      * @param cid 搜索结果里的 doc.id（专辑 id）
-     * @param ep  集数（从 1 开始）；越界时取最后一个
+     * @param ep  集数（从 1 开始）；越界直接失败（不能夹到最后一集，否则第 N 集拿到别的集弹幕）
      */
     private static String fetchTencentByCid(String cid, int ep) {
         try {
@@ -11356,8 +11363,12 @@ public class ApiServer {
             JSONObject c = o.optJSONObject("c");
             JSONArray vids = c == null ? null : c.optJSONArray("video_ids");
             if (vids == null || vids.length() == 0) return "";
-            int idx = Math.max(0, Math.min(ep - 1, vids.length() - 1));
-            String vid = vids.optString(idx, "");
+            if (ep < 1 || ep > vids.length()) {
+                System.err.println("[danmaku] tencent cid " + cid + " has " + vids.length()
+                        + " eps, want " + ep + " → skip candidate");
+                return "";
+            }
+            String vid = vids.optString(ep - 1, "");
             if (vid.isEmpty()) return "";
             return fetchTencentXml(vid, ep);
         } catch (Throwable t) {
@@ -11503,6 +11514,37 @@ public class ApiServer {
      * 1 小时冷却的意义：额度真恢复了，最多一小时自动生效，不用等发版。
      */
     private static final long DANMAKU_HOST_COOLDOWN_BUILTIN_MS = 60 * 60_000L;
+
+    /** 本地软限流：danmu_api 默认 3 次/分钟，命中后直接跳过而不是撞 429 再冷却 5 分钟。 */
+    private static final Map<String, long[]> DANMAKU_HOST_RATE = new ConcurrentHashMap<>();
+    private static final int DANMAKU_CUSTOM_RATE_MAX = 3;
+    private static final long DANMAKU_CUSTOM_RATE_WINDOW_MS = 60_000L;
+    private static final ThreadLocal<Boolean> DM_LOCAL_RATE_SKIPPED = new ThreadLocal<>();
+
+    private static boolean danmakuLocalRateAllow(String host) {
+        if (host == null || host.isEmpty() || !isCustomDanmakuHost(host)) return true;
+        long now = System.currentTimeMillis();
+        long[] cell = DANMAKU_HOST_RATE.computeIfAbsent(host, k -> new long[]{now, 0});
+        synchronized (cell) {
+            if (now - cell[0] >= DANMAKU_CUSTOM_RATE_WINDOW_MS) {
+                cell[0] = now;
+                cell[1] = 0;
+            }
+            if (cell[1] >= DANMAKU_CUSTOM_RATE_MAX) return false;
+            cell[1]++;
+        }
+        return true;
+    }
+
+    /** 聚合协议（search/bangumi/comment）的统一抓取入口：自建 host 走 3 次/分钟软限流。 */
+    private static String fetchDanmakuAggText(String host, String url, int timeout) {
+        if (!danmakuLocalRateAllow(host)) {
+            DM_LOCAL_RATE_SKIPPED.set(Boolean.TRUE);
+            System.err.println("[danmaku] local rate guard skip " + host + " (3/min)");
+            return null;
+        }
+        return fetchText(url, timeout, DANMAKU_REFERER);
+    }
 
     /** 该 host 是否在冷却期（刚失败过，别再等它的超时） */
     private static boolean danmakuHostDown(String host) {
@@ -11854,30 +11896,43 @@ public class ApiServer {
                  * 反而更快，预取醒来看到 inflight 会自动放弃。
                  */
                 Thread.sleep(5_000);
-                long t0 = System.currentTimeMillis();
-                String r = fetchDanmakuAutoPrefetch(clean, ep, year);
-                if (r == null) {
-                    // 主请求在跑 → 预取主动让路；这不是"没抓到结果"（日志 A13）
+                /*
+                 * 预取只是"顺手做"：全局并发满了就跳过，别把上游（尤其 danmu_api
+                 * 3 次/分钟）打爆，也别拖慢用户真正点开的主请求。
+                 */
+                if (!DANMAKU_PREFETCH_SLOTS.tryAcquire()) {
                     System.err.println("[danmaku] prefetch " + clean + " ep" + ep
-                            + " 跳过（主请求进行中，由主请求写缓存）");
+                            + " 跳过（全局预取并发已满）");
                     return;
                 }
-                int n = countTags(r);
-                /*
-                 * 质量门：低于 120 条基本是残缺结果（正常剧集几千条）。
-                 * 不删的话主请求会直接命中这份缓存并 return，后台补全也
-                 * 因为“已有缓存”而不触发 —— 用户整集只有几十条弹幕。
-                 */
-                if (n > 0 && n < 120) {
-                    DANMAKU_CACHE.remove(cacheKey);
-                    DANMAKU_SRC_CACHE.remove(cacheKey);
-                    danmakuDiskRemove(cacheKey);
-                    System.err.println("[danmaku] prefetch low-quality " + clean + " ep" + ep
-                            + " (" + n + " 条) → 丢弃，主请求重抓");
-                } else {
-                    System.err.println("[danmaku] prefetch " + clean + " ep" + ep
-                            + (r == null || r.isEmpty() ? " 无结果" : " ← " + n + " 条")
-                            + " (" + (System.currentTimeMillis() - t0) + "ms)");
+                try {
+                    long t0 = System.currentTimeMillis();
+                    String r = fetchDanmakuAutoPrefetch(clean, ep, year);
+                    if (r == null) {
+                        // 主请求在跑 → 预取主动让路；这不是"没抓到结果"（日志 A13）
+                        System.err.println("[danmaku] prefetch " + clean + " ep" + ep
+                                + " 跳过（主请求进行中，由主请求写缓存）");
+                        return;
+                    }
+                    int n = countTags(r);
+                    /*
+                     * 质量门：低于 120 条基本是残缺结果（正常剧集几千条）。
+                     * 不删的话主请求会直接命中这份缓存并 return，后台补全也
+                     * 因为“已有缓存”而不触发 —— 用户整集只有几十条弹幕。
+                     */
+                    if (n > 0 && n < 120) {
+                        DANMAKU_CACHE.remove(cacheKey);
+                        DANMAKU_SRC_CACHE.remove(cacheKey);
+                        danmakuDiskRemove(cacheKey);
+                        System.err.println("[danmaku] prefetch low-quality " + clean + " ep" + ep
+                                + " (" + n + " 条) → 丢弃，主请求重抓");
+                    } else {
+                        System.err.println("[danmaku] prefetch " + clean + " ep" + ep
+                                + (r == null || r.isEmpty() ? " 无结果" : " ← " + n + " 条")
+                                + " (" + (System.currentTimeMillis() - t0) + "ms)");
+                    }
+                } finally {
+                    DANMAKU_PREFETCH_SLOTS.release();
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
@@ -12122,6 +12177,9 @@ public class ApiServer {
      */
     private static final java.util.Set<String> DANMAKU_PREFETCHING =
             java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** 全局预取并发上限：快速浏览多部剧时只保留少量后台预取，其余让路给用户真正点开的集。 */
+    private static final java.util.concurrent.Semaphore DANMAKU_PREFETCH_SLOTS =
+            new java.util.concurrent.Semaphore(2, true);
     /**
      * 预取线程不写负缓存。
      *
@@ -12249,10 +12307,11 @@ public class ApiServer {
             registered = DANMAKU_INFLIGHT.add(cacheKey);
             if (!registered) {
                 /*
-                 * 对方是预取就只等 1 秒：预取可能正在跑 danmu_api 的 10+ 秒，
-                 * 用户点播放不该陪它。等到缓存就赚，等不到立刻自己抓。
+                 * 对方是预取时等满首屏预算（约 7 秒）再决定自己抓：
+                 * 预取一般 1–6 秒落盘，等它写完缓存直接复用；原来只等 1 秒就
+                 * 自己重抓，同一集可能重复打上游，切剧时更容易撞 danmu_api 限流。
                  */
-                int maxLoops = DANMAKU_PREFETCHING.contains(cacheKey) ? 2 : 40;
+                int maxLoops = DANMAKU_PREFETCHING.contains(cacheKey) ? 14 : 40;
                 for (int i = 0; i < maxLoops; i++) {
                     try {
                         Thread.sleep(500);
@@ -12829,16 +12888,18 @@ public class ApiServer {
             System.err.println("[danmaku] tencent via 360 threw: " + t);
         }
         try {
-            List<JSONObject> tx = searchTencent(clean);
-            if (!tx.isEmpty()) {
-                String cid = tx.get(0).optString("id", "").split(":")[1];
+            List<JSONObject> tx = searchTencent(clean, ep, year);
+            for (JSONObject cand : tx) {
+                String cid = cand.optString("id", "").split(":").length > 1
+                        ? cand.optString("id", "").split(":")[1] : "";
+                if (cid.isEmpty()) continue;
                 String s = fetchTencentByCid(cid, ep);
                 if (!s.isEmpty()) {
                     System.err.println("[danmaku] tencent ok (" + s.length() + "B)");
                     return s;
                 }
-                System.err.println("[danmaku] tencent empty for " + clean);
             }
+            if (!tx.isEmpty()) System.err.println("[danmaku] tencent empty for " + clean);
         } catch (Throwable t) {
             System.err.println("[danmaku] tencent threw: " + t);
         }
@@ -12896,17 +12957,21 @@ public class ApiServer {
             try {
                 // 带 {name}/{episode} 的模板（配置里的 danmaku 字段常见形态）
                 // 不是弹弹play 三段式，必须走模板替换后直接取
+                DM_LOCAL_RATE_SKIPPED.remove();
                 String b = isDanmakuTemplate(h)
                         ? fetchDanmakuByTemplate(h, clean, ep)
                         : fetchDanmakuByProtocol(h, clean, ep, year, part);
+                boolean locallySkipped = Boolean.TRUE.equals(DM_LOCAL_RATE_SKIPPED.get());
+                DM_LOCAL_RATE_SKIPPED.remove();
                 boolean ok = b != null && b.contains("<d ");
-                markDanmakuHost(h, ok);
+                if (!locallySkipped) markDanmakuHost(h, ok);
                 if (ok) {
                     System.err.println("[danmaku] aggregator ok in "
                             + (System.currentTimeMillis() - t0) + "ms");
                     return b;
                 }
             } catch (Throwable t) {
+                DM_LOCAL_RATE_SKIPPED.remove();
                 markDanmakuHost(h, false);
             }
             System.err.println("[danmaku] aggregator miss after "
@@ -12921,16 +12986,19 @@ public class ApiServer {
                 try {
                     // 多个自建 host 里也可能混着模板地址（配置 danmaku 字段），
                     // 不能一律按弹弹play 三段式处理。
+                    DM_LOCAL_RATE_SKIPPED.remove();
                     String b = isDanmakuTemplate(h)
                             ? fetchDanmakuByTemplate(h, clean, epf)
                             : fetchDanmakuByProtocol(h, clean, epf, year, part);
+                    boolean locallySkipped = Boolean.TRUE.equals(DM_LOCAL_RATE_SKIPPED.get());
+                    DM_LOCAL_RATE_SKIPPED.remove();
                     boolean ok = b != null && b.contains("<d ");
                     // 只记"被调用过且失败"。成功也记（清掉旧的失败标记）。
-                    // 注意这里不区分"站挂了"和"这站没这部剧"——两者都是
-                    // "这个 host 此刻没给结果"，冷却它对两者都合理。
-                    markDanmakuHost(h, ok);
+                    // 本地限流跳过不算 host 失败，否则会误冷却 5 分钟。
+                    if (!locallySkipped) markDanmakuHost(h, ok);
                     return ok ? b : null;
                 } catch (Throwable t) {
+                    DM_LOCAL_RATE_SKIPPED.remove();
                     markDanmakuHost(h, false);
                     return null;
                 }
@@ -13539,8 +13607,13 @@ public class ApiServer {
                 }
             }
             if (v == null) {
-                int idx = Math.max(0, Math.min(ep - 1, bestVids.length() - 1));
-                v = bestVids.optJSONObject(idx);
+                if (ep < 1 || ep > bestVids.length()) {
+                    System.err.println("[danmaku] iqiyi album " + best.optString("albumTitle", "")
+                            + " has " + bestVids.length() + " eps, want " + ep
+                            + " → skip candidate");
+                    return "";
+                }
+                v = bestVids.optJSONObject(ep - 1);
             }
             if (v == null) return "";
             String tvId = String.valueOf(v.optLong("tvId", 0));
@@ -14193,31 +14266,15 @@ public class ApiServer {
         Map<String, String> q = query(ex);
         String name = q.getOrDefault("name", "");
         String episode = q.getOrDefault("episode", "1");
-        // 用户手选了具体弹幕源：直接用这个 url，不再走搜索
-        String direct = q.getOrDefault("url", "");
+        // 优先用 spider 自带的精确弹幕地址（如 BiliGuard 的 B 站 ?oid=...），
+        // 直取失败/为空且带了片名时再回退按片名搜索链。
+        String direct = q.getOrDefault("url", "").trim();
         if (!direct.isEmpty()) {
-            // 【坑】手动搜索里「直连」候选的 url 是我们自己的相对路径
-            // （/api/proxy/danmaku/xml?id=iqiyi:...），不是外网地址。
-            // 前端 proxyDanmakuByUrl() 会把它再包一层成
-            // /api/proxy/danmaku?url=%2Fapi%2Fproxy%2Fdanmaku%2Fxml...
-            // 这里如果直接 fetchText 相对路径，没有协议和主机，必然抛异常，
-            // 结果是一条弹幕都没有 —— 表现为「直连候选点了没反应」。
-            // 所以先识别自家路径，就地解析，不做 HTTP 自调用。
-            String self = extractSelfDanmakuId(direct);
-            if (self != null) {
-                String xml = loadDanmakuById(self);
-                sendText(ex, 200, xml, "text/xml; charset=utf-8");
-                return;
-            }
-            // 手选直连源同样要短超时：20s 会把浏览器同源连接和 HTTP 线程
-            // 一起占住，视频分片/换线请求排在后面。10s 拿不到就回空 XML。
-            String body = fetchText(direct, 10_000);
-            if (body == null || !body.contains("<d ")) body = "<?xml version=\"1.0\"?><i></i>";
-            sendText(ex, 200, body, "text/xml; charset=utf-8");
+            handleDanmakuDirect(ex, q, direct, name, episode);
             return;
         }
         if (name.isEmpty()) {
-            sendText(ex, 200, "<?xml version=\"1.0\"?><i></i>", "text/xml; charset=utf-8");
+            sendText(ex, 200, EMPTY_DANMAKU_XML, "text/xml; charset=utf-8");
             return;
         }
         String clean = cleanName(name);
@@ -14298,6 +14355,157 @@ public class ApiServer {
         }
         sendText(ex, 200, xml, "text/xml; charset=utf-8");
         return;
+    }
+
+    /**
+     * 直取分支：优先使用 spider 自带的精确弹幕地址（例如 BiliGuard 的 B 站 ?oid=），
+     * 并补齐缓存 / 响应头 / 空态标记；直取失败且带了片名时回退标题搜索链。
+     */
+    private static void handleDanmakuDirect(
+            HttpExchange ex, Map<String, String> q, String direct,
+            String name, String episode) throws IOException {
+        String viaRaw = q.getOrDefault("via", "").trim().toLowerCase(java.util.Locale.ROOT);
+        String via = "spider".equals(viaRaw) ? "spider" : "direct";
+        String self = extractSelfDanmakuId(direct);
+        if (self != null) {
+            String xml = loadDanmakuById(self);
+            sendDanmakuXml(ex, xml, via, "via=" + via + "&self=1");
+            return;
+        }
+        boolean fresh = "1".equals(q.getOrDefault("fresh", ""));
+        String xml = "";
+        String source = via;
+        String referer = safeDmHeaderParam(q.get("referer"));
+        String ua = safeDmHeaderParam(q.get("ua"));
+        String params = "via=" + via + "&direct=1";
+        if (direct.startsWith("http://") || direct.startsWith("https://")) {
+            String[] src = new String[1];
+            xml = fetchDanmakuDirectCached(direct, via, fresh, referer, ua, src);
+            source = src[0] == null ? "none" : src[0];
+            try {
+                params += "&host=" + urlEnc(new java.net.URL(direct).getHost());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (xml.isEmpty() && !name.isEmpty()) {
+            String clean = cleanName(name);
+            int year = parseIntSafe(q.getOrDefault("year", "").trim(), 0);
+            if (year <= 0) year = parseYearOf(name);
+            int epNo;
+            try {
+                epNo = parseEpisodeNo(episode);
+            } catch (Exception e) {
+                epNo = 1;
+            }
+            String part = parseEpisodePart(episode);
+            String[] src = new String[1];
+            xml = fetchDanmakuAuto(clean, epNo, src, false, "", year, part);
+            source = src[0] == null ? "none" : src[0];
+            params += "&fallback=1&q=" + urlEnc(clean) + "&ep=" + epNo;
+            if (!part.isEmpty()) params += "&part=" + urlEnc(part);
+            if (year > 0) params += "&year=" + year;
+        }
+        sendDanmakuXml(ex, xml, source, params);
+    }
+
+    private static String safeDmHeaderParam(String raw) {
+        if (raw == null) return "";
+        String v = raw.trim();
+        if (v.isEmpty() || v.indexOf('\r') >= 0 || v.indexOf('\n') >= 0) return "";
+        return v.length() > 512 ? v.substring(0, 512) : v;
+    }
+
+    private static final String BILI_DANMAKU_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+    private static String fetchSpiderDanmakuXml(String url, String referer, String ua) {
+        String low = url.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("bilibili.com")) {
+            if (referer.isEmpty()) referer = "https://www.bilibili.com";
+            if (ua.isEmpty() || "Mozilla/5.0".equals(ua)) ua = BILI_DANMAKU_UA;
+        } else if (ua.isEmpty()) {
+            ua = "Mozilla/5.0";
+        }
+        String body = fetchText(url, 10_000, referer.isEmpty() ? null : referer, ua);
+        if (body == null) return "";
+        String t = body.trim();
+        if (!t.contains("<i") || !t.contains("</i>")) return "";
+        // 合法 XML 但 0 条弹幕也要原样返回（区别于网络/解析失败）：
+        // 这样直取分支不会误触发标题搜索，避免把别的剧的同名集弹幕串进来。
+        return t;
+    }
+
+    private static String fetchDanmakuDirectCached(
+            String url, String srcTag, boolean fresh, String referer, String ua, String[] sourceOut) {
+        String cacheKey = "dmu|" + md5Hex(url);
+        if (!fresh) {
+            String cached = DANMAKU_CACHE.get(cacheKey);
+            if (cached != null) {
+                if (!cached.isEmpty()) danmakuDiskPut(cacheKey, cached);
+                if (sourceOut != null) sourceOut[0] = cached.isEmpty() ? "none" : cachedSource(cacheKey);
+                return cached;
+            }
+            String onDisk = danmakuDiskGet(cacheKey);
+            if (onDisk != null) {
+                DANMAKU_CACHE.put(cacheKey, onDisk, 30 * 60_000L);
+                DANMAKU_SRC_CACHE.put(cacheKey, "disk", 30 * 60_000L);
+                if (sourceOut != null) sourceOut[0] = "disk";
+                return onDisk;
+            }
+            boolean registered = DANMAKU_INFLIGHT.add(cacheKey);
+            if (!registered) {
+                for (int i = 0; i < 20; i++) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    String now = DANMAKU_CACHE.get(cacheKey);
+                    if (now != null) {
+                        if (sourceOut != null) sourceOut[0] = now.isEmpty() ? "none" : cachedSource(cacheKey);
+                        return now;
+                    }
+                    if (!DANMAKU_INFLIGHT.contains(cacheKey)) break;
+                }
+            } else {
+                try {
+                    return fetchDanmakuDirectStore(cacheKey, srcTag, url, referer, ua, sourceOut);
+                } finally {
+                    DANMAKU_INFLIGHT.remove(cacheKey);
+                }
+            }
+        }
+        return fetchDanmakuDirectStore(cacheKey, srcTag, url, referer, ua, sourceOut);
+    }
+
+    private static String fetchDanmakuDirectStore(
+            String cacheKey, String srcTag, String url, String referer, String ua, String[] sourceOut) {
+        String xml = fetchSpiderDanmakuXml(url, referer, ua);
+        if (!xml.isEmpty()) {
+            boolean hasData = countTags(xml) > 0;
+            DANMAKU_CACHE.put(cacheKey, xml, hasData ? 30 * 60_000L : 30_000L);
+            DANMAKU_SRC_CACHE.put(cacheKey, srcTag, hasData ? 30 * 60_000L : 30_000L);
+            if (hasData) danmakuDiskPut(cacheKey, xml);
+            if (sourceOut != null) sourceOut[0] = srcTag;
+            return xml;
+        }
+        DANMAKU_CACHE.put(cacheKey, "", 30_000L);
+        if (sourceOut != null) sourceOut[0] = "none";
+        return "";
+    }
+
+    private static void sendDanmakuXml(
+            HttpExchange ex, String xml, String source, String params) throws IOException {
+        String out = xml == null ? "" : xml.trim();
+        boolean empty = out.isEmpty() || countTags(out) == 0;
+        if (empty) out = EMPTY_DANMAKU_XML;
+        ex.getResponseHeaders().set("X-Danmaku-Source", source == null || source.isEmpty() ? "none" : source);
+        ex.getResponseHeaders().set("X-Danmaku-Count", String.valueOf(countTags(out)));
+        if (params != null && !params.isEmpty()) ex.getResponseHeaders().set("X-Danmaku-Params", params);
+        if (empty) ex.getResponseHeaders().set("X-Danmaku-Empty", "1");
+        sendText(ex, 200, out, "text/xml; charset=utf-8");
     }
 
     /** 空弹幕的标准回包。抽成常量：要能被"是不是空"的判断按值比较。 */
@@ -14958,8 +15166,12 @@ public class ApiServer {
 
             JSONArray vids = album.optJSONArray("videoinfos");
             if (vids == null || vids.length() == 0) return "";
-            int idx = Math.max(0, Math.min(episode - 1, vids.length() - 1));
-            JSONObject vid = vids.optJSONObject(idx);
+            if (episode < 1 || episode > vids.length()) {
+                System.err.println("[danmaku] iqiyi album has " + vids.length()
+                        + " eps, want " + episode + " → skip candidate");
+                return "";
+            }
+            JSONObject vid = vids.optJSONObject(episode - 1);
             if (vid == null) return "";
 
             String tvId = String.valueOf(vid.optLong("tvId", 0));
@@ -15273,7 +15485,7 @@ public class ApiServer {
                 animes = null;
                 for (String kw : keywordVariants(name)) {
                     String u = host + "/api/v2/search/anime?keyword=" + URLEncoder.encode(kw, "UTF-8");
-                    String find = fetchText(u, 12_000, DANMAKU_REFERER);
+                    String find = fetchDanmakuAggText(host, u, 12_000);
                     if (find == null || !find.trim().startsWith("{")) continue;
                     JSONArray a = new JSONObject(find).optJSONArray("animes");
                     if (a == null || a.length() == 0) continue;
@@ -15334,8 +15546,8 @@ public class ApiServer {
             String bKey = "bg|" + host + "|" + animeId;
             String bg = DM_BANGUMI_CACHE.get(bKey);
             if (bg == null) {
-                bg = fetchText(host + "/api/v2/bangumi/" + URLEncoder.encode(animeId, "UTF-8"),
-                        12_000, DANMAKU_REFERER);
+                bg = fetchDanmakuAggText(host, host + "/api/v2/bangumi/" + URLEncoder.encode(animeId, "UTF-8"),
+                        12_000);
                 if (bg == null) return null;
                 DM_BANGUMI_CACHE.put(bKey, bg, 30 * 60_000L);
             }
@@ -15384,9 +15596,9 @@ public class ApiServer {
             }
             int epId = eps.optJSONObject(idx).optInt("episodeId", -1);
             if (epId < 0) return null;
-            String xml = fetchText(host + "/api/v2/comment/" + epId
+            String xml = fetchDanmakuAggText(host, host + "/api/v2/comment/" + epId
                             + "?format=xml&withRelated=true&chConvert=1",
-                    20_000, DANMAKU_REFERER);
+                    20_000);
             if (xml == null || !xml.contains("<d ") || !xml.contains("</i>")) return null;
             return xml;
         } catch (Throwable t) {

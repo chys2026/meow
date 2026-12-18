@@ -25,9 +25,17 @@ describe('候选季/版本校验', () => {
     expect(backend).not.toContain('break;   // 只取第一个正片')
   })
 
-  it('腾讯搜索结果按标题评分排序后再返回', () => {
-    expect(backend).toContain('scores.add(danmakuTitleScore(clean, title, eps, 0, 0));')
+  it('腾讯搜索结果按标题/目标集号/年份评分排序后再返回', () => {
+    expect(backend).toContain('private static List<JSONObject> searchTencent(String clean, int wantEp, int wantYear)')
+    expect(backend).toContain('scores.add(danmakuTitleScore(clean, title, eps, wantEp, wantYear));')
     expect(backend).toContain('for (int b = a; b > 0 && scores.get(b) > scores.get(b - 1); b--)')
+  })
+
+  it('直取/标题搜索都不会把越界集号夹到最后一集', () => {
+    expect(backend).toContain('has " + bestVids.length() + " eps, want " + ep')
+    expect(backend).toContain('has " + vids.length()\n                        + " eps, want " + ep')
+    expect(backend).not.toContain('Math.min(ep - 1, vids.length() - 1)')
+    expect(backend).not.toContain('Math.min(ep - 1, bestVids.length() - 1)')
   })
 
   it('集数不够这一集、年份对不上都要降权', () => {
@@ -87,9 +95,10 @@ describe('预取质量门与让路', () => {
     expect(backend).toContain('Thread.sleep(2_000)')
   })
 
-  it('主请求撞预取只等 1 秒', () => {
-    expect(backend).toContain('DANMAKU_PREFETCHING.contains(cacheKey) ? 2 : 40')
+  it('主请求撞预取时等待复用预取结果，不 1 秒后重复抓', () => {
+    expect(backend).toContain('DANMAKU_PREFETCHING.contains(cacheKey) ? 14 : 40')
     expect(backend).toContain('if (registered) DANMAKU_INFLIGHT.remove(cacheKey)')
+    expect(backend).toContain('DANMAKU_PREFETCH_SLOTS.tryAcquire()')
   })
 })
 
