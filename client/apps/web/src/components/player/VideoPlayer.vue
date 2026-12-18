@@ -1330,8 +1330,8 @@ function reloadSrc(fromStart = false) {
  */
 function retryNow() {
   errorMsg.value = ''
-lastFailure.value = null
   errorOverlaySuppressed.value = false
+  lastFailure.value = null
   recoverAttempts = 0
   reloadSrc()
 }
@@ -3185,8 +3185,8 @@ function setupSource(url: string) {
   // 的自愈判据基于旧时间点，引擎要么白开一次、要么一直冻着
   dmFrozenForBuffer = false
   errorMsg.value = ''
-lastFailure.value = null
   errorOverlaySuppressed.value = false
+  lastFailure.value = null
   buffering.value = true
   // 起播耗时采集：从换源到第一帧真正可播
   loadStartedAt.value = performance.now()
@@ -3838,8 +3838,8 @@ function stopPlayback() {
   destroyHls()
   stopMedia()
   errorMsg.value = ''
-lastFailure.value = null
   errorOverlaySuppressed.value = false
+  lastFailure.value = null
 }
 
 function stopMedia() {
