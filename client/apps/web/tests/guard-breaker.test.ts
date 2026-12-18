@@ -108,7 +108,7 @@ describe('前端：用户找得到并使用解禁入口', () => {
   })
 
   it('诊断中心支持 ?tab=doctor 直达，熔断区说明只针对 Guard 源并清零次数', () => {
-    expect(diagnostics).toContain("String(route.query.tab || '') === 'doctor'")
+    expect(diagnostics).toMatch(/const q = String\(route\.query\.tab \|\| ''\)[\s\S]{0,80}q === 'doctor'/)
     expect(diagnostics).toContain('void runDoctor()\n    void loadGuard()')
     expect(diagnostics).toContain('只针对加密 Guard 源（调用中崩溃 2 次才暂停）；解禁会清零次数')
     expect(diagnostics).toContain('guardState.value?.blocked')

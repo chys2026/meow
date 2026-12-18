@@ -148,6 +148,7 @@ Cache-Control: no-store, no-cache, must-revalidate
   `builtin:hongguo`，恒出现在列表里；动作仍走 `/api/红果/{home,category,detail,search,play}`，
   后端把它指到 Node 运行时（drpy 插件 / TV·iOS 端内 node）的 `/hongguo/cms` 门面。
   缺 Node 运行时时站点不消失，调用返回 `{code:-1,msg:"红果短剧需要 Node 运行时…"}`。
+- 列表稳定排序：**豆瓣 → 内置源（红果）→ 其余按配置顺序**（多源导入后也不变）。
 
 ### 2.2.1 `GET /api/sites/pending`
 
@@ -447,19 +448,27 @@ spider 对象经 `normalizePlay` 的结果，**不是** `{ok,data}` 包装：
 ### 5.4 `GET /api/proxy/danmaku`
 
 ```
-/api/proxy/danmaku?name=片名&episode=1[&fresh=1]
-/api/proxy/danmaku?url=<urlencoded>
+/api/proxy/danmaku?name=片名&episode=1[&year=…&prefer=tencent|iqiyi][&fresh=1]
+/api/proxy/danmaku?url=<urlencoded>[&via=spider|direct][&referer=…&ua=…][&name=…&episode=…&year=…&prefer=…]
 ```
 
-- `name` 模式：多个弹幕源**并发**抓取、先命中先用（不再按顺序串行）。源集合与顺序由
-  `policy.danmakuOrder` 配置，缺省 `iqiyi,tencent,aggregator`；配了自建 danmu_api 时
-  默认顺序变为 `aggregator,iqiyi,tencent`（aggregator 桶 = `policy.danmakuApi` + 内置镜像）。
-  30 分钟 TTL 缓存；`fresh=1` 跳过缓存强制重抓。`url` 模式：自家 `/xml?id=…` 就地解析、
-  不做 HTTP 自调用，否则直接抓取。
+- `name` 模式：多个自动源**并发**抢占，第一个非空结果立即返回（其余后台补全，≥1.2 倍才写回缓存）。
+  源集合与顺序由 `policy.danmakuOrder` 配置，**缺省始终是 `iqiyi,tencent,aggregator`**；
+  配了自建 `danmu_api` 不会自动改后端默认顺序（设置页保存过 `danmakuOrder` 才生效）。
+  30 分钟 TTL 缓存；`fresh=1` 跳过缓存强制重抓。`prefer` 把指定平台（`tencent` / `iqiyi`）重排到最前但不删其它源。
+- `url` 模式（播放源自带弹幕地址，优先于按片名搜索）：`via=spider` 标记来自 spider；支持 `referer` / `ua` 请求头。
+  `extractSelfDanmakuId()` 识别的自家 id 走 `loadDanmakuById()`，不走 HTTP 自调用。
+  直取 URL 超时 4s；带 `name` 且超过 1.5s 未返回时并行启动标题搜索 hedge，直取成功或**合法空**仍以直取为准，
+  直取失败/为空才回退标题链（`fallback=1`；失败后最多再等 9s 的 hedge 结果）。
+  直取失败且带了片名时会回退标题搜索链。
 - 响应 `text/xml`：`<i><d p="时间,模式,字号,颜色,时间戳,池,用户ID,弹幕ID">文本</d></i>`。
-- 空结果也返回合法 XML `<?xml version="1.0"?><i></i>`，**不返回空 body**。
+- 空结果也返回合法 XML `<?xml version="1.0"?><i></i>`，**不返回空 body**；`url` 模式下源站返回合法空 XML 与抓取失败分开标记。
 - 响应头：`X-Danmaku-Source`（命中的源）、`X-Danmaku-Count`（`<d ` 数量）、
-  `X-Danmaku-Empty: 1`（这集没有弹幕）。
+  `X-Danmaku-Total`（触顶截断时的真实总数，取得到才带）、
+  `X-Danmaku-Params`（本次触发的参数，URL 编码，诊断面板读取）；
+  为空时带 `X-Danmaku-Empty: 1`、`X-Danmaku-Empty-Kind` 与 `X-Danmaku-Reason`：
+  - `X-Danmaku-Empty-Kind: failed`：抓取失败/自动标题链全部空匹配（reason 如 `all-sources-empty` / `direct-failed` / `fallback-no-match` / `self-load-failed`），前端 30 秒后自动重试一次。
+  - `X-Danmaku-Empty-Kind: no-data`：源站返回合法空 XML（reason `source-empty`），前端显示「本集暂无弹幕」，不重试。
 
 ### 5.5 弹幕候选与两段式
 

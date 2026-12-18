@@ -308,7 +308,7 @@ describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () 
 
   it('iOS 壳把 drpy 地址写进 parkRuntimeAddr/hgxRuntimeAddr', () => {
     expect(node).toContain('static func writeEngineRuntimes(url: String)')
-    expect(node).toContain('for key in ["parkRuntimeAddr", "hgxRuntimeAddr"]')
+    expect(node).toContain('for key in ["parkRuntimeAddr", "hgxRuntimeAddr", "drpyRuntimeAddr"]')
     expect(node).toContain('writeEngineRuntimes(url: "http://127.0.0.1:\\(drpyPort)")')
     expect(supervisor).toContain('NodeBridge.writeEngineRuntimes(')
   })

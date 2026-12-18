@@ -92,7 +92,7 @@
 ::: warning 公开 Release 不含源包
 没有 spider jar、没有站点配置、没有弹幕载荷（TV 运行时模块除外，它是执行环境）。
 **主镜像 `meow-apiserver` 同样不含 spider jar**；`meow-sources` 源服务镜像自带默认源与主爬虫。
-装完是空壳，需要自己导入源包，见 [导入源包](/guide/source-pack)。
+除内置的豆瓣元数据、红果短剧（需 Node 运行时）等少量免配置入口外，完整站点需要自己导入源包，见 [导入源包](/guide/source-pack)。
 :::
 
 ## Docker 镜像

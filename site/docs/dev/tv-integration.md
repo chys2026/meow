@@ -442,6 +442,13 @@ TV 内嵌网关跑的就是共享的 `ApiServer`，搜索行为与 [架构](./ar
 - **不做 `cancel()`**（插桩实测）：`Future.cancel(true)` 只是 interrupt，OkHttp 同步
   `execute()` 阻塞在 socket 读上、Java Socket 不检查中断标志，spider 又把
   readTimeout 写死 30 秒——8 秒超时后 Call 仍存活最长 36s。并发由池冗余兜住
+- **搜索会话恢复（2026-12-18）**：`api/searchSession.ts` 持有活动 taskId 与结果快照；
+  `SearchView` 点进 `DetailView` 再返回时复用同一任务，不重启轮询、不自动弹输入法，
+  并保留滚动/焦点；详情页自己拥有的搜索任务离开时取消（`cancel` 通知后端在站点间隙收尾）
+- **首屏轮询与慢源收尾（2026-12-18）**：前端前 1.2 秒无结果约 80ms 轮询一次，之后按 250 / 450 / 800ms 放慢；
+  后端全部目标源返回立刻收尾，已有结果且 ≥80% 真源返回、跑满 5 秒后按「结果增长」计 1.5 秒空闲收尾
+  （`SEARCH_TAIL_MIN_MS` / `SEARCH_TAIL_IDLE_MS` / `lastResultProgress`），空源和重复结果不刷新窗口；
+  其它情况走 3.5 秒空闲兜底（`SEARCH_IDLE_MS`）
 
 ### 6.2 跨形态对比的三个坑（量出来的结论先过这三关）
 

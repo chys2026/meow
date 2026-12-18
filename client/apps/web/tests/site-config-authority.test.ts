@@ -34,7 +34,7 @@ describe('配置权威：基线幽灵站不再下发', () => {
   })
 
   it('/api/sites、ext 统计、搜索都用同一个可见性判据', () => {
-    expect(J).toMatch(/sitesJson[\s\S]{0,400}siteVisible\(e\.getKey\(\)\)/)
+    expect(J).toMatch(/sitesJson[\s\S]{0,1200}siteVisible\(e\.getKey\(\)\)/)
     expect(J).toMatch(/implementedExtCount[\s\S]{0,300}siteVisible\(key\)/)
     expect(J).toMatch(/implementedSiteKeys[\s\S]{0,300}siteVisible\(key\)/)
   })

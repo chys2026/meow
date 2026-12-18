@@ -345,6 +345,10 @@ export const RATE_RESTORE_BUFFER_SEC = 20    // 缓冲到 20 s 才恢复倍速
   `reportClientLog('warn',...,'play')`（后端 `LogBuffer` 可见）；`play_fail` 事件带
   `errorCode/stage/source/retryable/line/traceId/httpCode`，后端 `StateRoutes` 白名单落盘。
   诊断包包含 `diag/player-events.jsonl` 末尾片段；日志页/诊断客户端快照合并持久化的 `netFail`。
+- TV 壳运行时 `media` 类网页解码失败（3e51101d / bb69762f）：**不自动跳原生、不进入整页错误遮罩**；
+  `PlayView` 打 `player.tv_media_hint` span，调 `VideoPlayer.softenError()` 保留播放现场，并在进度条上方
+  提示条给「刷新」（续播）/「重新播放」（错误态从头重建）/「用原生播放」（用户显式选择）；页面恢复起播后提示自动撤掉。
+  启动前按 `nativeCaps` 选路（§二）与这条运行期兜底是两条独立路径。
 - 新增错误码/映射先改 `playError.ts`，再跑 `play-error-contract.test.ts` 与全量 `npx vitest run`。
 
 ## 相关

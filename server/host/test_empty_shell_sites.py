@@ -6,7 +6,7 @@
 空壳会显示 44 个点进去全失败的站点，用户以为“源包没清干净”。
 
 这个脚本用 **空数据目录 + 无 spider.jar** 起一个后端，断言：
-  * /api/sites 只有 NativeSources 里真正有实现的站点（当前是豆瓣）
+  * /api/sites 只有原生源与源码登记的内置 CMS 源；jar 幽灵站点仍必须为空
   * /api/config 的站点表与 /api/sites 一致
   * /api/health 的 sites/ext 与站点表一致，spiderJar=false
   * 没有 ext 幽灵条目
@@ -19,6 +19,7 @@
 """
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -30,6 +31,13 @@ import urllib.request
 
 HOST_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HOST_DIR))
+
+
+def builtin_cms_keys():
+    """从源码取内置 CMS 门面键；这些入口不依赖 jar，但也不是幽灵站。"""
+    src = os.path.join(HOST_DIR, "src", "shared", "ApiServer.java")
+    text = open(src, encoding="utf-8").read()
+    return re.findall(r'BUILTIN_CMS\.put\("([^"]+)"', text)
 
 
 def free_port() -> int:
@@ -101,9 +109,10 @@ def main() -> int:
         keys = [str(s.get("key", "")) for s in sites_body.get("sites", [])]
         cfg_keys = [str(s.get("key", "")) for s in config_body.get("sites", [])]
 
+        expected = ["Douban"] + builtin_cms_keys()
         failures = []
-        if keys != ["Douban"]:
-            failures.append("/api/sites 期望只有 ['Douban']，实际 %r" % keys)
+        if keys != expected:
+            failures.append("/api/sites 期望 %r，实际 %r" % (expected, keys))
         if cfg_keys != keys:
             failures.append("/api/config 与 /api/sites 不一致：%r vs %r" % (cfg_keys, keys))
         if health.get("sites") != len(keys):
@@ -121,7 +130,7 @@ def main() -> int:
             print("sites=" + json.dumps(sites_body, ensure_ascii=False))
             return 1
 
-        print("PASS: 空壳只剩原生站点 %r；health.sites=%d, ext=%d, spiderJar=%r"
+        print("PASS: 空壳只剩原生/内置站点 %r；health.sites=%d, ext=%d, spiderJar=%r"
               % (keys, health.get("sites"), health.get("ext"), health.get("spiderJar")))
         return 0
     finally:

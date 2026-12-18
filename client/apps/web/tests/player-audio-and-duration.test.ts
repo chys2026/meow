@@ -47,9 +47,10 @@ describe('问题1：TV 播放页去掉左上角返回按钮', () => {
   it('刷新 ⟳ 续播到原位置（不是从头）；重播仍从头', () => {
     // 用户口径 2026-11-18：「播放页的刷新 ⟳，应该续播才对吧」
     const src = codeOnly(PLAYER)
-    const i = src.indexOf('function reloadSrc()')
-    expect(i, 'reloadSrc 改了名字，测试需要同步').toBeGreaterThan(-1)
-    expect(src.slice(i, i + 500)).toContain('resumeAfterReload = at > 1 ? at : 0')
+    const match = src.match(/function reloadSrc\((?:fromStart = false)?\)/)
+    expect(match, 'reloadSrc 改了名字，测试需要同步').toBeTruthy()
+    const i = src.indexOf(match![0])
+    expect(src.slice(i, i + 500)).toContain('resumeAfterReload = fromStart ? 0 : at > 1 ? at : 0')
     expect(src).toContain('if (resumeAfterReload > 0)')
     // 重播必须清掉挂起的续播位置，否则"从头"会跳回刷新前的位置
     const r = src.indexOf('function restart()')
@@ -112,7 +113,7 @@ describe('问题3：切集/切线路/返回重播后音轨重叠', () => {
     const code = codeOnly(PLAYER)
     // setupSource 里（切线路：同一个 <video> 换源）
     const s = code.indexOf('function setupSource')
-    const sBody = code.slice(s, s + 1600)
+    const sBody = code.slice(s, s + 2600)
     expect(sBody).toContain('stopMedia()')
     // 卸载里（切集：整个组件被销毁）
     const u = code.indexOf('onBeforeUnmount(() =>')
