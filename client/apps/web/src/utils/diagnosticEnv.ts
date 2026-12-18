@@ -366,6 +366,7 @@ export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
     { label: '内核', value: c.kernel },
     { label: '架构/位数', value: `${c.arch} / ${c.bits}` },
     { label: '页面引擎', value: c.engine },
+    { label: 'WebView 内核', value: c.webviewKernel },
     { label: '版本', value: appVer },
   ]
   if (c.runtime && !c.runtime.startsWith('未知')) {
@@ -430,6 +431,7 @@ export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
   lines.push(`内核: ${c.kernel}`)
   lines.push(`架构/位数: ${c.arch} / ${c.bits}`)
   lines.push(`页面引擎: ${c.engine}`)
+  lines.push(`WebView 内核: ${c.webviewKernel}`)
   const buildText =
     c.shellBuild && !c.shellBuild.startsWith('未知') ? `（构建 ${c.shellBuild}）` : ''
   lines.push(`应用版本: 壳 ${c.shellVersion}${buildText} / Web ${c.webVersion}`)

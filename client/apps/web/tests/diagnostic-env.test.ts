@@ -11,6 +11,7 @@ import {
 } from '../src/utils/diagnosticEnv'
 
 const ROOT = join(__dirname, '..')
+const ORIGINAL_UA = navigator.userAgent
 
 function resetEnv(): void {
   document.documentElement.dataset.shell = 'web'
@@ -26,6 +27,11 @@ afterEach(() => {
   resetEnv()
   try {
     delete (navigator as any).userAgentData
+  } catch {
+    /* ignore */
+  }
+  try {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: ORIGINAL_UA })
   } catch {
     /* ignore */
   }
@@ -48,6 +54,7 @@ describe('本机环境采集：原生信息与降级口径', () => {
           abis: ['arm64-v8a', 'armeabi-v7a'],
           bits: 64,
           webview: 'Android WebView 66.0.3359.158',
+          webviewKernel: 'Chromium 66.0.3359.158',
           appVersion: '1.5.14',
           appBuild: 1514,
         }),
@@ -62,6 +69,7 @@ describe('本机环境采集：原生信息与降级口径', () => {
     expect(env.arch).toBe('arm64')
     expect(env.bits).toBe('64 位')
     expect(env.engine).toBe('Android WebView 66.0.3359.158')
+    expect(env.webviewKernel).toBe('Chromium 66.0.3359.158')
     expect(env.shellVersion).toBe('1.5.14')
     expect(env.shellBuild).toBe('1514')
   })
@@ -104,6 +112,29 @@ describe('本机环境采集：原生信息与降级口径', () => {
     expect(env.engine).toBe('WKWebView (WebKit)')
     expect(env.shellBuild).toBe('1514')
     expect(env.runtime).toBe('OpenJDK 9 Zero')
+  })
+
+  it('PC Tauri(WebView2)：识别 Chromium 内核版本，不冒充 Edge 浏览器', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'tauri'
+    ;(window as any).__TAURI_INTERNALS__ = {}
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36 Edg/131.0.2903.86',
+    })
+    const env = await collectClientEnv({
+      platform: 'windows-x64',
+      os: 'Windows',
+      osVersion: '11 23H2',
+      kernel: '10.0.26100',
+      arch: 'x64',
+      bits: 64,
+      appVersion: '1.5.14',
+      build: '1514',
+    })
+    expect(env.webviewKernel).toBe('Chromium 131.0.6778.86')
+    expect(env.engine).toBe('WebView2 (Chromium 131.0.6778.86)')
   })
 
   it('fnOS 托管页：识别 fpk，展示应用版本与 Java/Node/Python 依赖', async () => {
@@ -151,6 +182,7 @@ describe('本机环境采集：原生信息与降级口径', () => {
     expect(env.arch).toBe('x86')
     expect(env.bits).toBe('64 位')
     expect(env.engine).toBe('Chrome 131.0.6778.86 (Chromium)')
+    expect(env.webviewKernel).toBe('Chromium 131.0.6778.86')
     expect(env.kernel).toBe('未知（浏览器不提供）')
   })
 })
@@ -207,6 +239,7 @@ describe('本机环境快照与文本', () => {
 
     const text = formatDiagnosticEnvText(snap)
     expect(text).toContain('## 猫窝运行环境')
+    expect(text).toContain('WebView 内核:')
     expect(text).toContain('后端宿主: 系统 Debian GNU/Linux 12')
     expect(text).toContain('当前后端: 外部后端（手填地址） · 已连接')
     expect(text).not.toContain('token=')
@@ -253,6 +286,7 @@ describe('本机环境快照与文本', () => {
         arch: 'x64',
         bits: '64 位',
         engine: 'Edge 131.0 (Chromium)',
+        webviewKernel: 'Chromium 131.0.6778.86',
         shellVersion: '1.5.14',
         shellBuild: '未知（旧版壳未提供）',
         webVersion: '1.5.14',

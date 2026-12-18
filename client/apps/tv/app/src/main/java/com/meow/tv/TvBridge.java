@@ -441,6 +441,7 @@ public class TvBridge {
             boolean is64 = Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0;
             o.put("bits", is64 ? 64 : 32);
             o.put("webview", webViewVersion());
+            o.put("webviewKernel", webViewKernelVersion());
             o.put("appVersion", BuildConfig.VERSION_NAME);
             o.put("appBuild", BuildConfig.VERSION_CODE);
         } catch (Throwable ignored) {
@@ -449,23 +450,41 @@ public class TvBridge {
         return o.toString();
     }
 
-    /** 当前 WebView/Chromium 版本（只读诊断，取不到返回空串）。 */
-    private String webViewVersion() {
-        String ua = "";
+    /** 当前 WebView 的用户代理串（只读诊断，取不到返回空串）。 */
+    private String webViewUa() {
         try {
             if (webView != null) {
-                ua = webView.getSettings().getUserAgentString();
-            } else {
-                ua = android.webkit.WebSettings.getDefaultUserAgent(activity);
+                return webView.getSettings().getUserAgentString();
             }
+            return android.webkit.WebSettings.getDefaultUserAgent(activity);
         } catch (Throwable ignored) {
+            return "";
         }
+    }
+
+    /** 当前 WebView/Chromium 版本（只读诊断，取不到返回空串）。 */
+    private String webViewVersion() {
+        String ua = webViewUa();
         if (ua == null || ua.isEmpty()) return "";
         Matcher m = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
         if (m.find()) return "Android WebView " + m.group(1);
         Matcher v = Pattern.compile("Version/([0-9.]+)").matcher(ua);
         if (v.find()) return "Android WebView " + v.group(1);
         return "Android WebView";
+    }
+
+    /**
+     * 渲染内核版本：Android WebView 是 Chromium 内核，取 UA 中的 Chrome/ 版本；
+     * 不是浏览器产品版本，也不把 Chromium 冒充 Google Chrome 浏览器。
+     */
+    private String webViewKernelVersion() {
+        String ua = webViewUa();
+        if (ua == null || ua.isEmpty()) return "";
+        Matcher m = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
+        if (m.find()) return "Chromium " + m.group(1);
+        Matcher v = Pattern.compile("Version/([0-9.]+)").matcher(ua);
+        if (v.find()) return "WebKit " + v.group(1);
+        return "";
     }
 
     // ---------------------------------------------------------------- 文本输入

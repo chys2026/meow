@@ -60,6 +60,8 @@ export interface ClientEnv {
   arch: string
   bits: string
   engine: string
+  /** 渲染内核版本：Chromium x / WebKit x / Gecko（不是浏览器产品版本） */
+  webviewKernel: string
   shellVersion: string
   shellBuild: string
   webVersion: string
@@ -302,6 +304,7 @@ export async function collectClientEnv(
   let arch = ''
   let bits = ''
   let engine = ''
+  let webviewKernel = ''
   let shellVersion = ''
   let shellBuild = ''
   let runtime = ''
@@ -327,9 +330,21 @@ export async function collectClientEnv(
     shellVersion = String(desktop?.appVersion || '').trim()
     shellBuild = String(desktop?.build || '').trim() || MISSING_NATIVE
     setNativeDefaults()
-    // WebView2 / WebKit 版本从 UA 里补；架构/内核不从 UA 猜
-    const ua = browserFromUa(uaText())
-    engine = ua.engine && ua.version ? `${ua.name} ${ua.version} (${ua.engine})` : ua.name || MISSING_NATIVE
+    // Tauri Windows 用 WebView2（Chromium），macOS/Linux 用 WebKit；版本从 UA 取，
+    // 架构/内核不从 UA 猜。
+    const rawUa = uaText()
+    const ua = browserFromUa(rawUa)
+    const chromeVer = (rawUa.match(/Chrome\/([\d.]+)/) || [])[1] || ''
+    const webkitVer = (rawUa.match(/AppleWebKit\/([\d.]+)/) || [])[1] || ''
+    if (chromeVer) {
+      webviewKernel = `Chromium ${chromeVer}`
+      engine = /Edg\//.test(rawUa) ? `WebView2 (${webviewKernel})` : `${ua.name || 'Chromium'} ${ua.version || chromeVer}`.trim()
+    } else if (webkitVer) {
+      webviewKernel = `WebKit ${webkitVer}`
+      engine = `WKWebView (${webviewKernel})`
+    } else {
+      engine = ua.engine && ua.version ? `${ua.name} ${ua.version} (${ua.engine})` : ua.name || MISSING_NATIVE
+    }
   } else if (shell === 'tv') {
     const w = window as unknown as {
       meowTv?: {
@@ -351,6 +366,7 @@ export async function collectClientEnv(
         bits?: string | number
         abis?: string[]
         webview?: string
+        webviewKernel?: string
         appVersion?: string
         appBuild?: string | number
       }>(bridge?.deviceInfo?.()) || null
@@ -365,6 +381,11 @@ export async function collectClientEnv(
         arch = normalizeArch(String(info.arch || (info.abis && info.abis[0]) || ''))
         bits = normalizeBits(info.bits)
         engine = String(info.webview || '').trim()
+        webviewKernel = String(info.webviewKernel || '').trim()
+        if (!webviewKernel && engine) {
+          const m = engine.match(/(?:Chrome\/|Android WebView\s+)([\d.]+)/)
+          if (m) webviewKernel = `Chromium ${m[1]}`
+        }
         shellVersion = String(info.appVersion || '').trim()
         shellBuild = info.appBuild != null ? String(info.appBuild) : ''
       }
@@ -374,10 +395,15 @@ export async function collectClientEnv(
       /* 老桥访问异常按未知处理 */
     }
     // 老壳没有 deviceInfo()：只从 UA 补系统名/WebView 版本，内核/架构/位数不猜
-    if (!osName || !engine) {
-      const ua = browserFromUa(uaText())
-      if (!osName) osName = platformToOsName('android', '', uaText())
+    if (!osName || !engine || !webviewKernel) {
+      const rawUa = uaText()
+      const ua = browserFromUa(rawUa)
+      if (!osName) osName = platformToOsName('android', '', rawUa)
       if (!engine) engine = ua.engine && ua.version ? `${ua.name} ${ua.version} (${ua.engine})` : ua.name
+      if (!webviewKernel) {
+        const chromeVer = (rawUa.match(/Chrome\/([\d.]+)/) || [])[1] || ''
+        if (chromeVer) webviewKernel = `Chromium ${chromeVer}`
+      }
     }
     if (!shellVersion) shellVersion = MISSING_NATIVE
     if (!shellBuild) shellBuild = MISSING_NATIVE
@@ -402,10 +428,9 @@ export async function collectClientEnv(
       /* 桥访问异常按未知处理 */
     }
     // WKWebView 引擎：原生未给时只报 WKWebView/WebKit，不把 WebKit 版本冒充 Safari 版本
-    if (!engine) {
-      const wk = uaText().match(/AppleWebKit\/([\d.]+)/)
-      engine = wk ? `WKWebView (WebKit ${wk[1]})` : 'WKWebView (WebKit)'
-    }
+    const wk = uaText().match(/AppleWebKit\/([\d.]+)/)
+    if (!engine) engine = wk ? `WKWebView (WebKit ${wk[1]})` : 'WKWebView (WebKit)'
+    webviewKernel = wk ? `WebKit ${wk[1]}` : 'WebKit'
     if (!shellVersion) shellVersion = MISSING_NATIVE
     if (!shellBuild) shellBuild = MISSING_NATIVE
     setNativeDefaults()
@@ -448,6 +473,16 @@ export async function collectClientEnv(
     engine = browserName
       ? `${browserName}${browserVer ? ' ' + browserVer : ''}${browserEngine ? ` (${browserEngine})` : ''}`
       : MISSING_WEB
+    // WebView/浏览器内核版本单独给出：Chrome/Edge/Opera 都是 Chromium，按 UA 里的
+    // Chrome/ 版本（Edge 的 Edg/ 是产品版本，不能当内核版本）；Safari 取 WebKit。
+    const chromeCore = (ua.match(/Chrome\/([\d.]+)/) || [])[1] || ''
+    const webkitCore = (ua.match(/AppleWebKit\/([\d.]+)/) || [])[1] || ''
+    if (chromeCore) webviewKernel = `Chromium ${chromeCore}`
+    else if (browserEngine === 'Chromium' && chromiumBrand?.version) {
+      webviewKernel = `Chromium ${chromiumBrand.version}`
+    } else if (webkitCore) webviewKernel = `WebKit ${webkitCore}`
+    else if (/Gecko\//.test(ua)) webviewKernel = 'Gecko'
+    else webviewKernel = MISSING_WEB
 
     arch = normalizeArch(String(high?.architecture || ''))
     bits = normalizeBits(high?.bitness)
@@ -482,6 +517,7 @@ export async function collectClientEnv(
     arch: arch || MISSING_NATIVE,
     bits: bits || MISSING_NATIVE,
     engine: engine || MISSING_NATIVE,
+    webviewKernel: webviewKernel || MISSING_NATIVE,
     shellVersion: shellVersion || MISSING_NATIVE,
     shellBuild: shellBuild || MISSING_NATIVE,
     webVersion: webVersion || MISSING_NATIVE,
