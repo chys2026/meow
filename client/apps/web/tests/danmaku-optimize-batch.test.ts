@@ -23,6 +23,7 @@ import {
 const dir = join(__dirname, '..', 'src')
 const PLAY = readFileSync(join(dir, 'views', 'PlayView.vue'), 'utf8')
 const PLAYER = readFileSync(join(dir, 'components', 'player', 'VideoPlayer.vue'), 'utf8')
+const RULES = readFileSync(join(dir, 'components', 'player', 'dmRules.ts'), 'utf8')
 const DETAIL = readFileSync(join(dir, 'views', 'DetailView.vue'), 'utf8')
 const SWIFT_PLAYER = readFileSync(
   join(dir, '..', '..', 'ios', 'Meow', 'NativeVlcPlayer.swift'),
@@ -77,7 +78,7 @@ describe('2) 手选弹幕源持久化（本剧长期偏好）', () => {
     expect(PLAYER).toContain('if (seq !== dmSeriesLookupSeq) return')
     expect(PLAYER).toContain('if (props.danmakuUrl !== baseUrl || dmEpisodeKey() !== epKey || dmOverrideUrl.value) return')
     expect(PLAYER).toContain('pickSameSourceCandidate(r.items || [], source, ep)')
-    expect(PLAYER).toContain('void loadDanmaku(withDmPrefer(baseUrl, pref.source))')
+    expect(PLAYER).toContain('void loadDanmaku(withDmPrefer(baseUrl, source))')
     // 面板「恢复自动」才清长期偏好
     const clear = PLAYER.indexOf('function clearDmOverride()')
     const cb = PLAYER.slice(clear, clear + 500)
@@ -108,12 +109,15 @@ describe('3) 投屏 / 原生交接跟当前手选弹幕', () => {
 
 describe('10) 屏蔽规则增强', () => {
   it('分词不拆 /正则/ 内的逗号；同文 1.5s 合并 ×N 且不改 raw 原对象', () => {
-    expect(PLAYER).toContain('function splitDmBlockTokens(raw: string): string[]')
-    expect(PLAYER).toContain('if (inRe) {')
-    expect(PLAYER).toContain("if (ch === '/' && !cur.trim()) {")
-    expect(PLAYER).toContain('const tokens = splitDmBlockTokens(raw)')
-    expect(PLAYER).toContain("out[prev.idx] = { ...out[prev.idx], text: `${d.text} ×${prev.count}` }")
-    expect(PLAYER).toContain('const prev = last.get(d.text)')
+    expect(RULES).toContain('export function splitDmBlockTokens(raw: string): string[]')
+    expect(RULES).toContain('if (inRe) {')
+    expect(RULES).toContain("if (ch === '/' && !cur.trim()) {")
+    expect(RULES).toContain('const tokens = splitDmBlockTokens(raw)')
+    expect(RULES).toContain("out[prev.idx] = { ...out[prev.idx], text: `${d.text} ×${prev.count}` }")
+    expect(RULES).toContain('const prev = last.get(d.text)')
+    // VideoPlayer 必须走抽出的共享规则（与跨端 golden fixture 同一实现）
+    expect(PLAYER).toContain("} from './dmRules'")
+    expect(PLAYER).toContain('filterDanmaku(usable, dmBlockWordsLocal.value)')
   })
 })
 
@@ -166,7 +170,7 @@ describe('12) iOS 原生与 Web 规则统一', () => {
     expect(SWIFT_OVERLAY).toContain('private var effectiveAreaRatio')
     expect(SWIFT_OVERLAY).toContain('let visOpacity = effectiveOpacity()')
     expect(SWIFT_OVERLAY).toContain('NSRegularExpression(pattern: pattern, options: opts)')
-    expect(SWIFT_OVERLAY).toContain('abs(timeMs - prev.timeMs) < 1_500')
+    expect(SWIFT_OVERLAY).toContain('abs(item.timeMs - prev.timeMs) < 1_500')
     expect(SWIFT_OVERLAY).toContain('×\\(count)')
   })
 

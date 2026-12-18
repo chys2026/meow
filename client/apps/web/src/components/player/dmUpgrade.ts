@@ -107,6 +107,28 @@ export function isSafeDanmakuSwap(
  * <p>本地缓存的 key 必须仍用**原地址**，所以这个函数只用于 fetch，
  * 不能拿返回值去读写 IndexedDB。
  */
+/** 后台补全检查点（毫秒，相对首屏成功）：8/12/16/22/30 秒。 */
+export const DM_UPGRADE_CHECKPOINTS = [8_000, 12_000, 16_000, 22_000, 30_000] as const
+
+/**
+ * 后台补全动作决策（纯函数，已有与 VideoPlayer 相同的输入）：
+ * - 合法空/手选源/新结果不够多 → ignore
+ * - 从 0 条补上或处于安全点 → apply
+ * - 更全但播放中段不安全 → pending（等暂停/seek 再应用）
+ */
+export type DanmakuUpgradeAction = 'apply' | 'pending' | 'ignore'
+export function decideDanmakuUpgrade(i: {
+  empty: boolean
+  hasOverride: boolean
+  better: boolean
+  fillEmpty: boolean
+  safe: boolean
+}): DanmakuUpgradeAction {
+  if (i.empty || i.hasOverride) return 'ignore'
+  if (!i.better && !i.fillEmpty) return 'ignore'
+  return i.fillEmpty || i.safe ? 'apply' : 'pending'
+}
+
 export function freshDanmakuUrl(url: string): string {
   if (!url) return url
   return url + (url.includes('?') ? '&' : '?') + 'fresh=1'
@@ -126,4 +148,72 @@ export function pickSameSourceCandidate<T extends DanmakuCandidateLike>(
   if (!source || !episode) return undefined
   const want = dmPlatformOf({ source })
   return list.find((r) => dmPlatformOf(r) === want && (r.episode || 0) === episode)
+}
+
+/**
+ * 本剧候选缓存（切集优先解析同源，避免先放自动源再切源）。
+ *
+ * <p>手动搜索一次通常会拿到全剧各集候选；只把候选留在内存里时，
+ * 重启 App 或换组件后切下一集就得重新搜 —— 搜索期间只能先加载自动源，
+ * 等结果回来再切换（用户能看到来源闪一下）。把候选按「站点|片」落本地
+ * 缓存，切集时能立刻命中同源同集，连请求都省了。
+ *
+ * <p>纯函数（JSON 字符串进出），便于单测；存储与过期策略由调用方决定。
+ */
+export interface SeriesCandidateCache {
+  /** 和 DanmakuCandidate 兼容的常用字段（多余字段原样保留） */
+  name?: string
+  url?: string
+  host?: string
+  source?: string
+  label?: string
+  episode?: number
+  part?: string
+  id?: string
+  platform?: string
+  via?: string
+}
+
+const SERIES_CAND_MAX = 200
+
+export function encodeSeriesCandidateCache(
+  items: SeriesCandidateCache[],
+  now = Date.now(),
+): string {
+  const clean = (items || [])
+    .filter((x) => x && typeof x.url === 'string' && x.url)
+    .slice(0, SERIES_CAND_MAX)
+    .map((x) => ({
+      name: x.name || '',
+      url: x.url,
+      host: x.host || '',
+      source: x.source || '',
+      label: x.label || '',
+      episode: Number(x.episode) || 0,
+      part: x.part || '',
+      id: x.id || '',
+      platform: x.platform || '',
+      via: x.via || '',
+    }))
+  return JSON.stringify({ v: 1, at: now, items: clean })
+}
+
+export function decodeSeriesCandidateCache(
+  raw: string | null | undefined,
+  now = Date.now(),
+  maxAgeMs = 7 * 24 * 3600 * 1000,
+): SeriesCandidateCache[] {
+  if (!raw) return []
+  try {
+    const obj = JSON.parse(raw) as { v?: number; at?: number; items?: unknown }
+    if (!obj || obj.v !== 1 || !Array.isArray(obj.items)) return []
+    const at = Number(obj.at) || 0
+    if (at > 0 && now - at > maxAgeMs) return []
+    return obj.items.filter(
+      (x): x is SeriesCandidateCache =>
+        !!x && typeof x === 'object' && typeof (x as SeriesCandidateCache).url === 'string',
+    )
+  } catch {
+    return []
+  }
 }

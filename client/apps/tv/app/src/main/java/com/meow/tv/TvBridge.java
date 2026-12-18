@@ -259,6 +259,26 @@ public class TvBridge {
     }
 
     /**
+     * 最近一次 TV 原生播放器弹幕诊断（解析/过滤/合并/轨道/字号/autoFit 指标）。
+     *
+     * <p>原生播放器解析弹幕时落盘；Web 播放信息面板与日志页在返回/回到前台后
+     * 通过它展示「原生层到底解析了多少、丢了哪一层」，不再只能 adb logcat。
+     * 老壳没有这个方法 → 调用方按空处理。
+     */
+    @JavascriptInterface
+    public String nativeDanmakuStats() {
+        if (!trustedOrigin()) return "";
+        try {
+            android.content.SharedPreferences sp = activity.getSharedPreferences(
+                    "meow_native_danmaku", android.content.Context.MODE_PRIVATE);
+            String v = sp.getString("last", "");
+            return v == null ? "" : v;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
      * 首投确认框（页面里的 confirmDialog）的结果回填。
      *
      * <p>接收端 HTTP 线程在 {@link CastReceiverBridge#confirm} 里等这个结果；

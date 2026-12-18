@@ -43,7 +43,8 @@ import { detectCodecCaps } from '@/utils/codecCaps'
 import { transcodeBadge, transcodeMediaInfo, type MediaSourceInfo } from '@/utils/mediaInfo'
 import { fmtSeekClock, transcodeRestartStart } from '@/utils/transcodeSeek'
 import type { CastEpisode, MediaProbeResult } from '@/api/library'
-import { embedPlay, hasEmbedPlayer, hasIosNativePlayer, hasNativePlayer, isIosNativeLayer, iosNativeOpen, nativeCodecCaps, onIosNativeClosed, openIosNative, openNative } from '@/api/nativeBridge'
+import { embedPlay, hasEmbedPlayer, hasIosNativePlayer, hasNativePlayer, isIosNativeLayer, iosNativeOpen, nativeCodecCaps, onIosNativeClosed, openIosNative, openNative, syncNativeDanmakuStats } from '@/api/nativeBridge'
+import { logEvent } from '@/api/logs'
 import { activeTrace, addSpan, beginTrace, endTrace, hash8, lastFailHint } from '@/trace'
 import { registerAction, unregisterAction, waitPlaying } from '@/actions/registry'
 import { meowDiagnose } from '@/ai/tools'
@@ -464,6 +465,20 @@ const player = ref<InstanceType<typeof VideoPlayer>>()
 const castDmState = ref<{ overrideUrl: string; prefer: string }>({ overrideUrl: '', prefer: '' })
 /** 预取状态摘要（播放器诊断面板展示） */
 const prefetchState = ref('')
+/*
+ * 调试桥（__meowPrefetch.state）与响应式 prefetchState 同步：
+ * 该对象原先只在预取进度回调里重建，路由切换清空 prefetchState 后，
+ * 调试读取仍会看到上一集文案直到下一次进度 tick（用户可见面板不受影响）。
+ * flush: 'sync' 保证在路由 watcher 清空的那一拍就同步更新。
+ */
+watch(
+  prefetchState,
+  (v) => {
+    const dbg = (window as unknown as { __meowPrefetch?: { state?: string } }).__meowPrefetch
+    if (dbg && typeof dbg === 'object') dbg.state = v
+  },
+  { flush: 'sync' },
+)
 function onDmSourceState(s: { overrideUrl: string; prefer: string }) {
   castDmState.value = { overrideUrl: s.overrideUrl || '', prefer: s.prefer || '' }
 }
@@ -3733,8 +3748,39 @@ function switchToLowerLine() {
  * 若属于当前这一集就 seek 过去并继续播（用户退出原生时本来就在播）。
  * 失败静默：同步不上最多是回到旧位置，不能因此打断观看。
  */
+let lastNativeDmDiagAt = 0
+/**
+ * 原生播放器退出/回前台：同步一次原生弹幕诊断。
+ *
+ * <p>原生解析指标（raw/filtered/kept/rules/offset/autoFit/轨道/字号）以前只在
+ * logcat；现在桥落盘后由这里缓存进 localStorage，并写一条客户端事件日志，
+ * 播放信息面板和诊断日志页都能看到。同一个 at 只记一次，避免重复刷屏。
+ */
+function syncNativeDanmakuDiag() {
+  try {
+    const j = syncNativeDanmakuStats()
+    if (!j || !j.at || j.at === lastNativeDmDiagAt) return
+    lastNativeDmDiagAt = j.at
+    const ov = j.overlay || {}
+    if (j.ok === false) {
+      logEvent('warn', 'danmaku', `原生弹幕失败 ${j.error || 'unknown'}（host=${j.host || '—'}）`)
+      return
+    }
+    logEvent(
+      'info',
+      'danmaku',
+      `原生弹幕 raw=${j.raw ?? '-'} filtered=${j.filtered ?? '-'} kept=${j.kept ?? '-'} rules=${j.rules ?? '-'} offsetMs=${j.offsetMs ?? 0} ` +
+        `lanes=${ov.lanes ?? '-'} text=${ov.text ?? '-'} area=${ov.area ?? '-'} opacity=${ov.opacity ?? '-'} fit=${j.autoFit ? 1 : 0} ` +
+        `active=${ov.active ?? '-'} spawned=${ov.spawned ?? '-'} removed=${ov.removed ?? '-'}`,
+    )
+  } catch {
+    /* 诊断同步失败不影响播放 */
+  }
+}
+
 async function syncProgressFromNative() {
   syncNativeTracks()
+  syncNativeDanmakuDiag()
   if (!vodId || !site) return
   try {
     const items = await fetchStateProgress()
@@ -4816,6 +4862,9 @@ watch(
     resumeTip.value = null
     // 新的一集要重新计"播过 30 秒"，否则换集后再也不预取下一集
     prefetchArmed = false
+    // 路由切换先清空预取摘要：新 load() 还没跑到取地址前，诊断面板不能继续
+    // 挂着上一集的「命中/未命中（旧集名）」，否则容易被误读成当前集状态。
+    prefetchState.value = ''
     // 换线/换集：线路成功标记与看门狗预算重算（#16）
     lineOkNoted = false
     refreshLineWatch()

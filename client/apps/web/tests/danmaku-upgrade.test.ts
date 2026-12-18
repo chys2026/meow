@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  DM_UPGRADE_CHECKPOINTS,
+  decideDanmakuUpgrade,
   freshDanmakuUrl,
   isBetterDanmaku,
   isSafeDanmakuSwap,
@@ -201,7 +203,23 @@ describe('首屏空 → 后台补全能救回来（2026-11-16 复查）', () => 
     // isBetterDanmaku 对 current<=0 返回 false（它是给"换更全的"设计的），
     // 首屏全源失败时后台补全拿到 4 万条也应用不了 → 整集没弹幕。
     expect(player).toContain('const fillEmpty = dmCount.value === 0 && usable > 0')
-    expect(player).toContain('if (fillEmpty || safe) applyDmUpgrade(up)')
+    expect(player).toContain("if (action === 'apply') applyDmUpgrade(up)")
+    expect(player).toContain('const action = decideDanmakuUpgrade({')
+  })
+
+  it('后台补全决策（纯函数）：空/手选/不够多忽略，安全或从零补上才应用，否则挂起', () => {
+    expect(decideDanmakuUpgrade({ empty: true, hasOverride: false, better: true, fillEmpty: false, safe: true }))
+      .toBe('ignore')
+    expect(decideDanmakuUpgrade({ empty: false, hasOverride: true, better: true, fillEmpty: true, safe: true }))
+      .toBe('ignore')
+    expect(decideDanmakuUpgrade({ empty: false, hasOverride: false, better: false, fillEmpty: false, safe: true }))
+      .toBe('ignore')
+    expect(decideDanmakuUpgrade({ empty: false, hasOverride: false, better: true, fillEmpty: false, safe: true }))
+      .toBe('apply')
+    expect(decideDanmakuUpgrade({ empty: false, hasOverride: false, better: true, fillEmpty: false, safe: false }))
+      .toBe('pending')
+    expect(decideDanmakuUpgrade({ empty: false, hasOverride: false, better: true, fillEmpty: true, safe: false }))
+      .toBe('apply')
   })
 
   it('首屏空也要安排检查点（不能只在非空时排）', () => {
@@ -247,7 +265,10 @@ describe('后台补全检查点（2026-11-16 前移）', () => {
   it('检查点是 8/12/16/22/30 秒，而不是旧的 12/30/60', () => {
     // 聚合源实测 7~14 秒才写完缓存；旧的 12s 那个点常赶在它之前，
     // MuMu 上表现为"要等到 +25 秒才升级"。前移到 8s 起每 4~6 秒探一次。
-    expect(player).toMatch(/DM_UPGRADE_CHECKPOINTS = \[8_000, 12_000, 16_000, 22_000, 30_000\]/)
+    expect([...DM_UPGRADE_CHECKPOINTS]).toEqual([8_000, 12_000, 16_000, 22_000, 30_000])
+    const upg = read('src/components/player/dmUpgrade.ts')
+    expect(upg).toContain('export const DM_UPGRADE_CHECKPOINTS = [8_000, 12_000, 16_000, 22_000, 30_000] as const')
+    expect(player).toContain('for (const at of DM_UPGRADE_CHECKPOINTS) {')
     // 每个点都必须只读后端缓存（serverOnly），不能改成 fresh（会落回小份）
     const i = player.indexOf('function scheduleDmUpgrade')
     const body = player.slice(i, i + 1400)

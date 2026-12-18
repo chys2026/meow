@@ -2,7 +2,6 @@ package com.meow.tv;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -36,7 +35,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -113,6 +116,9 @@ public class NativePlayerActivity extends Activity {
     private double lastReportedPos = -1;
     private int dmOffsetMs = 0;
     private String dmBlock = "";
+    private float dmOpacity = 0.9f, dmScale = 1f, dmArea = 0.7f;
+    private int dmDuration = 12;
+    private boolean dmAutoFit = true;
     private final Runnable progressTick = new Runnable() {
         @Override
         public void run() {
@@ -120,6 +126,75 @@ public class NativePlayerActivity extends Activity {
             if (player != null && player.isPlaying()) ui.postDelayed(this, 12_000);
         }
     };
+
+    private static final String PREFS_DANMAKU_DIAG = "meow_native_danmaku";
+    private static final String KEY_DANMAKU_DIAG = "last";
+
+    private void writeDanmakuDiag(JSONObject o) {
+        try {
+            getSharedPreferences(PREFS_DANMAKU_DIAG, MODE_PRIVATE)
+                    .edit().putString(KEY_DANMAKU_DIAG, o.toString()).apply();
+        } catch (Throwable ignored) {
+            /* 诊断落盘失败不影响播放 */
+        }
+    }
+
+    /** 把本次原生解析/渲染指标落盘，Web 播放信息面板通过桥读取。 */
+    private void persistDanmakuDiag(DanmakuRules.Result parsed, String url) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("source", "tv-native");
+            o.put("at", System.currentTimeMillis());
+            o.put("ok", true);
+            try {
+                android.net.Uri u = android.net.Uri.parse(url);
+                o.put("host", u.getHost() == null ? "" : u.getHost());
+            } catch (Throwable ignored) {
+            }
+            o.put("raw", parsed.raw);
+            o.put("filtered", parsed.filtered);
+            o.put("kept", parsed.items.size());
+            o.put("rules", parsed.rules);
+            o.put("offsetMs", dmOffsetMs);
+            o.put("block", dmBlock == null ? "" : dmBlock);
+            o.put("autoFit", dmAutoFit);
+            o.put("opacity", dmOpacity);
+            o.put("scale", dmScale);
+            o.put("duration", dmDuration);
+            o.put("area", dmArea);
+            if (danmaku != null) o.put("overlay", danmaku.debugStatsJson());
+            writeDanmakuDiag(o);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistDanmakuError(String reason) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("source", "tv-native");
+            o.put("at", System.currentTimeMillis());
+            o.put("ok", false);
+            o.put("error", reason == null ? "unknown" : reason);
+            if (danmaku != null) o.put("overlay", danmaku.debugStatsJson());
+            writeDanmakuDiag(o);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 退出/暂停时刷新当前在场计数（解析时的 overlay 计数还没开始播）。 */
+    private void persistCurrentOverlayStats() {
+        if (danmaku == null) return;
+        try {
+            String raw = getSharedPreferences(PREFS_DANMAKU_DIAG, MODE_PRIVATE)
+                    .getString(KEY_DANMAKU_DIAG, "");
+            JSONObject o = raw == null || raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+            o.put("source", "tv-native");
+            o.put("at", System.currentTimeMillis());
+            o.put("overlay", danmaku.debugStatsJson());
+            writeDanmakuDiag(o);
+        } catch (Throwable ignored) {
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -157,8 +232,6 @@ public class NativePlayerActivity extends Activity {
         }
         String title = getIntent().getStringExtra(EXTRA_TITLE);
         long startMs = getIntent().getLongExtra(EXTRA_POSITION_MS, 0L);
-        float dmOpacity = 0.9f, dmScale = 1f, dmArea = 0.7f;
-        int dmDuration = 12;
         String metaRaw = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_META);
         String metaB64 = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_META_B64);
         if (!TextUtils.isEmpty(metaB64)) {
@@ -184,6 +257,7 @@ public class NativePlayerActivity extends Activity {
                     dmArea = (float) dm.optDouble("area", 0.7);
                     dmBlock = dm.optString("block", "");
                     dmOffsetMs = (int) Math.round(dm.optDouble("offset", 0) * 1000);
+                    dmAutoFit = dm.optBoolean("autoFit", true);
                 }
             } catch (Throwable ignored) {
                 /* 老/坏 meta 一律当没传，不影响播放 */
@@ -200,7 +274,7 @@ public class NativePlayerActivity extends Activity {
         hint = findViewById(R.id.native_hint);
         titleText = title == null ? "" : title;
         hint.setText(titleText);
-        danmaku.setOptions(dmOpacity, dmScale, dmDuration, dmArea);
+        danmaku.setOptions(dmOpacity, dmScale, dmDuration, dmArea, dmAutoFit);
 
         http = new OkHttpClient.Builder()
                 .followRedirects(true)
@@ -360,79 +434,42 @@ public class NativePlayerActivity extends Activity {
             @Override
             public void onFailure(Call call, IOException e) {
                 android.util.Log.w("MeowNative", "danmaku fetch failed: " + e);
+                persistDanmakuError("fetch-failed");
                 runOnUiThread(() -> showTransientHint("弹幕获取失败（不影响播放）"));
             }
 
             @Override
             public void onResponse(Call call, Response response) {
                 try (Response r = response) {
-                    if (!r.isSuccessful() || r.body() == null) return;
+                    if (!r.isSuccessful() || r.body() == null) {
+                        persistDanmakuError("http-" + r.code());
+                        return;
+                    }
                     String xml = r.body().string();
-                    List<DanmakuOverlay.Item> list = parseDanmaku(xml, dmOffsetMs, dmBlock);
+                    DanmakuRules.Result parsed = DanmakuRules.parse(xml, dmOffsetMs, dmBlock);
+                    List<DanmakuOverlay.Item> list = new ArrayList<>();
+                    for (DanmakuRules.Item it : parsed.items) {
+                        list.add(new DanmakuOverlay.Item(it.timeMs, it.text, it.mode, it.color));
+                    }
+                    android.util.Log.i("MeowNative", "danmaku raw=" + parsed.raw
+                            + " filtered=" + parsed.filtered
+                            + " kept=" + list.size() + " offsetMs=" + dmOffsetMs
+                            + " block=" + dmBlock + " rules=" + parsed.rules);
                     if (list.isEmpty()) {
+                        persistDanmakuDiag(parsed, url);
                         runOnUiThread(() -> showTransientHint("弹幕为空或解析失败（不影响播放）"));
                     } else {
-                        runOnUiThread(() -> danmaku.setItems(list));
+                        runOnUiThread(() -> {
+                            danmaku.setItems(list);
+                            persistDanmakuDiag(parsed, url);
+                        });
                     }
                 } catch (Throwable t) {
                     android.util.Log.w("MeowNative", "danmaku parse failed: " + t);
+                    persistDanmakuError("parse-failed");
                 }
             }
         });
-    }
-
-    private static List<DanmakuOverlay.Item> parseDanmaku(String xml, int offsetMs, String blockCsv) {
-        List<DanmakuOverlay.Item> out = new ArrayList<>();
-        if (xml == null || xml.isEmpty()) return out;
-        int rawCount = 0;
-        String[] blocks = blockCsv == null ? new String[0]
-                : blockCsv.split("[,，\\s]+");
-        for (int i = 0; i < blocks.length; i++) blocks[i] = blocks[i].trim();
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("<d p=\"([^\"]*)\"[^>]*>(.*?)</d>", java.util.regex.Pattern.DOTALL)
-                .matcher(xml);
-        while (m.find()) {
-            rawCount++;
-            String[] p = m.group(1).split(",");
-            if (p.length < 4) continue;
-            try {
-                double sec = Double.parseDouble(p[0]);
-                int mode = (int) Double.parseDouble(p[1]);
-                int color = (int) Double.parseDouble(p[3]);
-                String text = unescape(m.group(2));
-                if (text.isEmpty()) continue;
-                boolean blocked = false;
-                for (String b : blocks) {
-                    if (!b.isEmpty() && text.contains(b)) {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if (blocked) continue;
-                /*
-                 * ★ XML 里的 color 是 RGB（如 16777215 = 白），不是 ARGB。
-                 * Paint.setColor 要 ARGB，直接传 0x00FFFFFF 的 alpha=0
-                 * → 填充画不出来，只剩黑色描边，用户看到的就是"弹幕全黑"
-                 * （2026-11-20 投影仪实锤）。这里补不透明 alpha。
-                 */
-                if (color <= 0) color = Color.WHITE;
-                else color = 0xFF000000 | (color & 0xFFFFFF);
-                long t = (long) (sec * 1000) + offsetMs;
-                if (t < 0) t = 0;
-                out.add(new DanmakuOverlay.Item(t, text, mode, color));
-            } catch (Throwable ignored) {
-            }
-        }
-        out.sort((a, b) -> Long.compare(a.timeMs, b.timeMs));
-        android.util.Log.i("MeowNative", "danmaku raw=" + rawCount + " kept=" + out.size()
-                + " offsetMs=" + offsetMs + " block=" + blockCsv);
-        return out;
-    }
-
-    private static String unescape(String s) {
-        return s.replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&#39;", "'")
-                .replace("&amp;", "&");
     }
 
     private ExoPlayer buildPlayer(Map<String, String> headers) {
@@ -621,6 +658,7 @@ public class NativePlayerActivity extends Activity {
     @Override
     protected void onPause() {
         reportProgress(true);
+        persistCurrentOverlayStats();
         super.onPause();
         if (player != null) player.setPlayWhenReady(false);
     }
@@ -628,6 +666,7 @@ public class NativePlayerActivity extends Activity {
     @Override
     protected void onDestroy() {
         reportProgress(true);
+        persistCurrentOverlayStats();
         ui.removeCallbacks(progressTick);
         cancelWatchdog();
         if (view != null) view.setPlayer(null);

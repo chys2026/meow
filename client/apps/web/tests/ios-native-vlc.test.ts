@@ -128,8 +128,9 @@ describe('原生弹幕：参数与 TV / 网页渲染器对齐', () => {
     expect(DANMAKU).toContain('private func staticLane(')
   })
 
-  it('解析 B 站 XML（p=time,mode,size,color）', () => {
-    expect(DANMAKU).toContain('<d p=\\"([^\\"]*)\\"')
+  it('解析 B 站 XML（p=time,mode,size,color，支持单/双引号）', () => {
+    expect(DANMAKU).toContain('let pRe = try? NSRegularExpression(')
+    expect(DANMAKU).toContain("\\\\bp\\\\s*=\\\\s*(?:\\\"([^\\\"]*)\\\"|'([^']*)')")
     expect(DANMAKU).toContain('split(separator: ","')
   })
 
@@ -524,7 +525,7 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
   it('弹幕解析与网页 filterDanmaku 对齐（数字实体 / 纯符号 / 同文 1.5s 合并 ×N / 正则屏蔽）', () => {
     expect(DANMAKU).toContain('decodeNumericEntities')
     expect(DANMAKU).toContain('rangeOfCharacter(from: .alphanumerics)')
-    expect(DANMAKU).toContain('abs(timeMs - prev.timeMs) < 1_500')
+    expect(DANMAKU).toContain('abs(item.timeMs - prev.timeMs) < 1_500')
     expect(DANMAKU).toContain('×\\(count)')
     expect(DANMAKU).toContain('NSRegularExpression(pattern: pattern, options: opts)')
     expect(PLAYER).toContain('private static func splitBlockRules')

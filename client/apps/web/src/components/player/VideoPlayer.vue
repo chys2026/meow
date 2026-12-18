@@ -65,6 +65,8 @@ import {
   tvPowerTimerState,
   tvProbeRoot,
   tvStartPowerTimer,
+  getCachedNativeDanmakuStats,
+  readNativeDanmakuStats,
 } from '@/api/nativeBridge'
 import {
   POWER_ACTION_LABEL,
@@ -100,13 +102,23 @@ import type { PlayErrorKind, PlayErrorPayload } from './playError'
 import { parseHlsError, type ParsedHlsError } from './playError'
 import { hasNativeHls, looksLikeHls } from './mediaKind'
 import {
+  decodeSeriesCandidateCache,
+  decideDanmakuUpgrade,
+  DM_UPGRADE_CHECKPOINTS,
   dmPlatformOf,
+  encodeSeriesCandidateCache,
   freshDanmakuUrl,
   isBetterDanmaku,
   isSafeDanmakuSwap,
   pickSameSourceCandidate,
   shouldSkipDanmakuBody,
 } from './dmUpgrade'
+import {
+  filterDanmaku,
+  isBlockedDmText,
+  parseDmBlockRules,
+  splitDmBlockTokens,
+} from './dmRules'
 import {
   capLevelForRate,
   hlsBufferProfile,
@@ -2287,8 +2299,18 @@ function collectDebug() {
           cover: q.cover,
           warn: dmQualityWarn(q),
           offset: dmOffset.value,
+          // 高密度洪峰采样与位图缓存预算（排障高密度/内存时看）
+          sampled: (dmr?.debugState() as { sampled?: number } | undefined)?.sampled ?? 0,
+          bursts: (dmr?.debugState() as { bursts?: number } | undefined)?.bursts ?? 0,
+          emitted: (dmr?.debugState() as { emitted?: number } | undefined)?.emitted ?? 0,
+          dropped: (dmr?.debugState() as { dropped?: number } | undefined)?.dropped ?? 0,
+          spriteCachePx: (dmr?.debugState() as { spriteCachePx?: number } | undefined)?.spriteCachePx ?? 0,
+          spriteCacheBudgetPx:
+            (dmr?.debugState() as { spriteCacheBudgetPx?: number } | undefined)?.spriteCacheBudgetPx ?? 0,
         }
       })(),
+      // 最近一次 TV 原生播放器的弹幕诊断（返回 Web 后由桥/缓存读到）
+      nativeDanmaku: readNativeDanmakuStats() || getCachedNativeDanmakuStats(),
     },
     // ---- 播放器状态 ----
     state: {
@@ -6758,10 +6780,44 @@ interface DmSeriesPref {
   at?: number
 }
 const DM_SERIES_PREF_PREFIX = 'meow.dm.sourcePref:'
+/** 本剧搜索候选的本地缓存：切集/重启后无需重新等搜索结果才切回同源源 */
+const DM_SERIES_CAND_PREFIX = 'meow.dm.sourceCands:'
 const dmSeriesPref = ref<DmSeriesPref | null>(null)
 let dmSeriesLookupSeq = 0
 function dmSeriesStorageKey(): string {
   return `${props.site || ''}|${props.vodId || ''}`
+}
+function readDmSeriesCands(): DanmakuCandidate[] {
+  try {
+    if (typeof localStorage === 'undefined') return []
+    return decodeSeriesCandidateCache(
+      localStorage.getItem(DM_SERIES_CAND_PREFIX + dmSeriesStorageKey()),
+    ) as DanmakuCandidate[]
+  } catch {
+    return []
+  }
+}
+function writeDmSeriesCands(items: DanmakuCandidate[]) {
+  if (!items || !items.length) return
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        DM_SERIES_CAND_PREFIX + dmSeriesStorageKey(),
+        encodeSeriesCandidateCache(items),
+      )
+    }
+  } catch {
+    /* 存储满/隐私模式：只影响切集首帧是否少一次搜索，不影响主流程 */
+  }
+}
+function clearDmSeriesCands() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DM_SERIES_CAND_PREFIX + dmSeriesStorageKey())
+    }
+  } catch {
+    /* 忽略 */
+  }
 }
 function readDmSeriesPref(): DmSeriesPref | null {
   try {
@@ -6795,6 +6851,7 @@ function writeDmSeriesPref(pref: DmSeriesPref) {
 function clearDmSeriesPref() {
   dmSeriesLookupSeq++
   dmSeriesPref.value = null
+  clearDmSeriesCands()
   try {
     if (typeof localStorage !== 'undefined') localStorage.removeItem(DM_SERIES_PREF_PREFIX + dmSeriesStorageKey())
   } catch {
@@ -6929,18 +6986,7 @@ const dmPendingUpgrade = ref<{
 const dmUpgradeApplied = ref(false)
 /** 每集只做一次后台补全检查 */
 let dmUpgradeChecked = false
-/**
- * 后台补全的检查点（毫秒，相对首屏成功那一刻）。
- *
- * 为什么是这五个点：聚合源实测 7~14 秒才写完缓存，"写完 → 前端看到"还要
- * 等下一个检查点。原来只有 12/30/60 —— 12s 那次常赶在聚合写缓存之前
- * （MuMu 实测 +25s 才升级，就是被迫等 30s 那个点）。8s 起每 4~6 秒探一次，
- * 最早能在聚合写完后的 4 秒内替换，30s 兜住慢源。
- *
- * 成本：每个点只是一次后端内存缓存查询（命中即返回，微秒级），**不会重复
- * 打上游**——首屏失败时已写 30 秒负缓存，前四个点都会命中负缓存返回空。
- */
-const DM_UPGRADE_CHECKPOINTS = [8_000, 12_000, 16_000, 22_000, 30_000]
+/* 后台补全检查点（8/12/16/22/30 秒）与替换决策统一在 dmUpgrade.ts（带单测） */
 let dmUpgradeTimers: number[] = []
 /** 最近一次用户主动 seek 的时间（判断"刚 seek"） */
 let dmLastSeekAt = 0
@@ -7136,6 +7182,7 @@ async function runDmSearch() {
     dmResults.value = r.items
     dmServerSources.value = r.sources
     dmFixedLabels.value = r.fixed
+    writeDmSeriesCands(r.items)
     if (!r.items.length) {
       dmSearchError.value =
         '没有找到弹幕，换个名字或去掉季数试试；自建 danmu_api 可能被限流（默认 3 次/分钟，建议调到 50）'
@@ -7206,6 +7253,9 @@ async function pickDm(item: DanmakuCandidate) {
   dmNoticeDismissed.value = false
   // 记住平台（360 候选取 platform，其余取 source），切集时用于同源沿用
   dmManualSource.value = dmPlatformOf(item)
+  // 把本次搜索结果按「站点|片」缓存：切下一集/重启 App 后直接命中同源同集，
+  // 不必先加载自动源再等搜索回来切源。
+  writeDmSeriesCands(dmResults.value)
   // 退出播放页/换线路再回来还要用它，否则手选源会丢
   saveDmOverride(
     item.url,
@@ -7267,38 +7317,82 @@ function applySameSourceCandidate(item: DanmakuCandidate, epKey: string, hint = 
 }
 
 /**
- * 非内置平台没有 prefer 参数：后台按片名搜一次，找到「同源同集」就切换。
- * 校验片名/URL/集 key/代数，旧搜索晚到现在也不允许串集覆盖。
+ * 非内置平台没有 prefer 参数：切集时**先按片名解析同源同集**再决定加载谁。
+ *
+ * <p>旧实现先 `loadDanmaku(自动源)` 再后台搜同源候选，命中后再切过去：
+ * 用户能先看到自动源弹幕 1~2 秒再闪成偏好源。现在：
+ *   1. 本剧候选缓存 / dmResults 已命中同源同集 → 直接应用（不发请求）；
+ *   2. 没有 → 等 search 最多 3.5 秒：命中直接加载同源；超时/无结果/失败
+ *      再回退自动源（并提示）；
+ *   3. 超时后旧搜索回来结果被 seq/位置校验丢弃，不会再次闪切。
+ * 内置平台（iqiyi/tencent）有 prefer 排序，直接加载自动源不等待。
  */
-function maybeLookupSeriesCandidate(baseUrl: string, ep: number, epKey: string) {
-  const pref = dmSeriesPref.value
+const DM_SERIES_LOOKUP_WAIT_MS = 3_500
+function maybeLookupSeriesCandidate(
+  baseUrl: string,
+  ep: number,
+  epKey: string,
+  prefOverride?: DmSeriesPref | null,
+) {
+  const pref = prefOverride || dmSeriesPref.value
   if (!pref?.source) return
   const source = pref.source
+  let loaded = false
+  function loadAutoFallback() {
+    if (loaded) return
+    loaded = true
+    if (props.danmakuUrl !== baseUrl || dmEpisodeKey() !== epKey || dmOverrideUrl.value) return
+    void loadDanmaku(withDmPrefer(baseUrl, source))
+  }
   const platform = dmPlatformOf({ source })
-  if (platform === 'iqiyi' || platform === 'tencent') return // 已有 prefer 排序
+  if (platform === 'iqiyi' || platform === 'tencent') {
+    // 已有 prefer 排序：自动源就是平台优选项，不等待搜索
+    loadAutoFallback()
+    return
+  }
   const seq = ++dmSeriesLookupSeq
   const keyword = showName.value || (props.title || '').split(' · ')[0].trim()
-  if (!keyword) return
-  void searchDanmaku(keyword)
-    .then((r) => {
-      if (seq !== dmSeriesLookupSeq) return
-      // 切集/换线/用户又手选了别的源：这次搜索结果作废
-      if (props.danmakuUrl !== baseUrl || dmEpisodeKey() !== epKey || dmOverrideUrl.value) return
-      if (r.items?.length) {
-        dmResults.value = r.items
-        dmServerSources.value = r.sources
-        dmFixedLabels.value = r.fixed
-      }
-      const same = pickSameSourceCandidate(r.items || [], source, ep)
-      if (!same?.url) {
-        showDmHint(`本剧偏好的弹幕源「${pref.label || source}」本集无结果，已用自动源`)
-        return
-      }
+  if (!keyword) {
+    loadAutoFallback()
+    return
+  }
+  let settled = false
+  let timer = 0
+  const finish = (
+    r: { items: DanmakuCandidate[]; sources: DanmakuSourceGroup[]; fixed: string[] } | null,
+    reason: 'ok' | 'timeout' | 'error' = 'ok',
+  ) => {
+    if (settled) return
+    settled = true
+    window.clearTimeout(timer)
+    if (seq !== dmSeriesLookupSeq) return
+    // 切集/换线/用户又手选了别的源：这次搜索结果作废
+    if (props.danmakuUrl !== baseUrl || dmEpisodeKey() !== epKey || dmOverrideUrl.value) return
+    if (r?.items?.length) {
+      dmResults.value = r.items
+      dmServerSources.value = r.sources
+      dmFixedLabels.value = r.fixed
+      writeDmSeriesCands(r.items)
+    }
+    const same = r ? pickSameSourceCandidate(r.items || [], source, ep) : undefined
+    if (same?.url) {
+      loaded = true
       applySameSourceCandidate(same, epKey)
-    })
-    .catch(() => {
-      /* 静默：后台补源失败不打断播放，自动源仍可用 */
-    })
+      return
+    }
+    showDmHint(
+      reason === 'timeout'
+        ? `本剧偏好的弹幕源「${pref.label || source}」检索较慢，已用自动源`
+        : reason === 'error'
+          ? `本剧偏好的弹幕源「${pref.label || source}」检索失败，已用自动源`
+          : `本剧偏好的弹幕源「${pref.label || source}」本集无结果，已用自动源`,
+    )
+    loadAutoFallback()
+  }
+  timer = window.setTimeout(() => finish(null, 'timeout'), DM_SERIES_LOOKUP_WAIT_MS)
+  void searchDanmaku(keyword)
+    .then((r) => finish(r, 'ok'))
+    .catch(() => finish(null, 'error'))
 }
 
 /**
@@ -8279,105 +8373,7 @@ if (iosNative) {
  * 会白吃 CPU；加载时一次性过滤，之后每帧只处理剩下的。播放中修改屏蔽词时
  * 通过 {@link applyDmBlockLocal} 立即重过滤当前队列和在场弹幕。
  */
-interface DmBlockRule {
-  re?: RegExp
-  lower?: string
-}
-
-/**
- * 屏蔽词分词：逗号/中文逗号/换行分隔；但 `/正则/` 里的逗号、空格不拆
- * （剪辑/引流正则常带逗号，旧实现会把它拆成两条普通词，正则直接失效）。
- */
-function splitDmBlockTokens(raw: string): string[] {
-  const s = String(raw || '')
-  const out: string[] = []
-  let cur = ''
-  let inRe = false
-  let esc = false
-  const push = () => {
-    const t = cur.trim()
-    if (t) out.push(t)
-    cur = ''
-  }
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]
-    if (inRe) {
-      cur += ch
-      if (esc) esc = false
-      else if (ch === '\\') esc = true
-      else if (ch === '/') inRe = false
-      continue
-    }
-    if (ch === '/' && !cur.trim()) {
-      inRe = true
-      cur += ch
-      continue
-    }
-    if (ch === ',' || ch === '，' || ch === '\n' || ch === '\r') {
-      push()
-      continue
-    }
-    cur += ch
-  }
-  push()
-  return out
-}
-
-function parseDmBlockRules(raw: string): DmBlockRule[] {
-  const rules: DmBlockRule[] = []
-  const tokens = splitDmBlockTokens(raw)
-  for (const token of tokens) {
-    const m = /^\/(.+)\/([a-zA-Z]*)$/.exec(token)
-    if (m) {
-      try {
-        // 去掉 g/y，避免 test() 的 lastIndex 状态导致漏判
-        const flags = m[2].replace(/[^imsu]/g, '')
-        rules.push({ re: new RegExp(m[1], flags) })
-        continue
-      } catch {
-        /* 非法正则退回普通词匹配，不能让一条坏规则让屏蔽失效 */
-      }
-    }
-    rules.push({ lower: token.toLowerCase() })
-  }
-  return rules
-}
-
-function isBlockedDmText(text: string, rules: DmBlockRule[]): boolean {
-  if (!text) return true
-  // 纯符号/纯空白（去掉常见标点后什么都不剩）
-  if (!/[\p{L}\p{N}]/u.test(text)) return true
-  for (const r of rules) {
-    if (r.re) {
-      r.re.lastIndex = 0
-      if (r.re.test(text)) return true
-    } else if (r.lower && text.toLowerCase().includes(r.lower)) {
-      return true
-    }
-  }
-  return false
-}
-
-function filterDanmaku(list: Danmu[], rawRules?: string): Danmu[] {
-  const rules = parseDmBlockRules(rawRules ?? dmBlockWordsLocal.value)
-  if (!rules.length && !list.length) return list
-
-  const out: Danmu[] = []
-  // 同文本 1.5 秒内连发 = 刷屏：合并成一条并标 ×N（不修改 dmRawList 原对象）
-  const last = new Map<string, { idx: number; time: number; count: number }>()
-  for (const d of list) {
-    if (isBlockedDmText(d.text, rules)) continue
-    const prev = last.get(d.text)
-    if (prev && Math.abs(d.time - prev.time) < 1.5) {
-      prev.count += 1
-      out[prev.idx] = { ...out[prev.idx], text: `${d.text} ×${prev.count}` }
-      continue
-    }
-    last.set(d.text, { idx: out.length, time: d.time, count: 1 })
-    out.push(d)
-  }
-  return out
-}
+/* 屏蔽/刷屏合并规则已抽到 dmRules.ts（与原生层共用同一份 golden fixture） */
 
 /** 只更新本地规则并立即重过滤（不写 prefs；用于 props 外部同步） */
 function applyDmBlockLocal(raw: string) {
@@ -8455,7 +8451,7 @@ function applyDmList(
   dmHeat.value = heat?.counts ?? null
   dmHeatRef.value = heat?.ref ?? 1
   dmHeatBucketSec.value = heat?.bucketSec ?? 0
-  const filtered = filterDanmaku(usable)
+  const filtered = filterDanmaku(usable, dmBlockWordsLocal.value)
   /*
    * keepActive：后台补全/片长修正只换 queue，不清屏。
    * 走 load() 会把 lastSync 置 -1，紧接着的 sync 必然判成跳转，
@@ -8580,6 +8576,9 @@ async function loadDanmaku(
         if (cached.length) {
           dmSource.value = local.source || 'local'
           dmLocalCount.value = cached.length
+          // 本地缓存命中没有走网络响应头，必须清掉上一次弹幕（尤其手选源）的
+          // 参数文案；否则「恢复自动」命中缓存时诊断面板会残留旧源 diag。
+          dmDiag.value = ''
           dmEmptyKind.value = ''
           dmEmptyReason.value = ''
           dmRetryAt.value = null
@@ -8708,11 +8707,18 @@ async function loadDanmaku(
        */
       const fillEmpty = dmCount.value === 0 && usable > 0
       const better = isBetterDanmaku(dmCount.value, usable)
-      if (!empty && (fillEmpty || better) && !dmOverrideUrl.value) {
+      const v = video.value
+      const safe = isSafeDanmakuSwap(v?.currentTime || 0, dmLastSeekAt, Date.now(), v?.paused === true)
+      const action = decideDanmakuUpgrade({
+        empty,
+        hasOverride: !!dmOverrideUrl.value,
+        better,
+        fillEmpty,
+        safe,
+      })
+      if (action !== 'ignore') {
         const up = { url, xml, count: list.length, total: totalHeader, source: src }
-        const v = video.value
-        const safe = isSafeDanmakuSwap(v?.currentTime || 0, dmLastSeekAt, Date.now(), v?.paused === true)
-        if (fillEmpty || safe) applyDmUpgrade(up)
+        if (action === 'apply') applyDmUpgrade(up)
         else dmPendingUpgrade.value = up
       }
       return
@@ -8813,9 +8819,10 @@ async function loadDanmaku(
     if (fallback) {
       const cached: Danmu[] = parseDanmakuXml(fallback.xml)
       dmSource.value = (fallback.source || 'local') + '（离线）'
+      dmDiag.value = ''
       dmCount.value = cached.length
       dmLocalCount.value = cached.length
-      dm.value?.load(filterDanmaku(cached))
+      dm.value?.load(filterDanmaku(cached, dmBlockWordsLocal.value))
       const fv = video.value
       if (fv) dm.value?.sync(fv.currentTime)
     } else {
@@ -9172,10 +9179,18 @@ onMounted(() => {
   } else if (props.danmakuUrl) {
     const pref = dmSeriesPref.value
     if (pref?.source) {
-      // 本剧有长期偏好，但这一集还没有手选 URL：先按平台排前，再后台搜同源
+      // 本剧有长期偏好，但这一集还没有手选 URL：
+      // 先看本地缓存候选（上次搜索通常含全剧集）→ 直接命中同源同集；
+      // 否则 maybeLookupSeriesCandidate 先解析同源再回退自动，不闪自动源。
       const baseUrl = props.danmakuUrl
-      void loadDanmaku(withDmPrefer(baseUrl, pref.source))
-      maybeLookupSeriesCandidate(baseUrl, currentEpNo() || episodeFromTitle(), dmEpisodeKey())
+      const ep = currentEpNo() || episodeFromTitle()
+      const epKey = dmEpisodeKey()
+      const same = pickSameSourceCandidate(readDmSeriesCands(), pref.source, ep)
+      if (same?.url) {
+        applySameSourceCandidate(same, epKey)
+      } else {
+        maybeLookupSeriesCandidate(baseUrl, ep, epKey, pref)
+      }
     } else {
       loadDanmaku(props.danmakuUrl)
     }
@@ -10402,16 +10417,19 @@ watch(
       const series = dmSeriesPref.value
       const prefer = dmManualSource.value || series?.source || ''
       let autoUrl = v
-      let needLookup = false
+      let lookupPref: DmSeriesPref | null = null
       /*
        * 手选源沿用策略（2026-12-18 增强为「本剧长期偏好」）：
-       *   1. 本集候选里已有「同源同集」→ 直接沿用；
+       *   1. 本集候选（dmResults 或本地候选缓存）已有「同源同集」→ 直接沿用；
        *   2. 没有 → 自动抓取按平台排前（prefer），并保留本剧偏好；
-       *      非内置平台后台按片名搜一次，找到同源同集再切过去（防串集校验）。
+       *      非内置平台先按片名搜同源同集，命中直接用，超时/无结果才回退自动
+       *      （避免先放自动源再切源造成来源闪现）。
        * 面板的「恢复自动」会清掉长期偏好；单纯切集不会。
        */
       if (dmOverrideUrl.value) {
-        const same = pickSameSourceCandidate(dmResults.value, dmManualSource.value, ep)
+        const same =
+          pickSameSourceCandidate(dmResults.value, dmManualSource.value, ep) ||
+          pickSameSourceCandidate(readDmSeriesCands(), dmManualSource.value, ep)
         if (same?.url) {
           applySameSourceCandidate(same, epKey)
           return
@@ -10425,19 +10443,23 @@ watch(
             ? `已沿用弹幕平台 ${prefer}，其余回退自动`
             : '手动弹幕源仅对当前集有效，已恢复自动',
         )
-        needLookup = !!prefer
+        if (prefer && series?.source) lookupPref = series
       } else if (series?.source && series.epKey !== epKey) {
-        const same = pickSameSourceCandidate(dmResults.value, series.source, ep)
+        const same =
+          pickSameSourceCandidate(dmResults.value, series.source, ep) ||
+          pickSameSourceCandidate(readDmSeriesCands(), series.source, ep)
         if (same?.url) {
           applySameSourceCandidate(same, epKey)
           return
         }
         autoUrl = withDmPrefer(v, series.source)
-        needLookup = true
+        lookupPref = series
       }
-      if (autoUrl) {
+      if (lookupPref) {
+        // 先解析同源（内置平台直接走 prefer），回退加载在函数内部完成
+        maybeLookupSeriesCandidate(v, ep, epKey, lookupPref)
+      } else if (autoUrl) {
         void loadDanmaku(autoUrl)
-        if (needLookup) maybeLookupSeriesCandidate(v, ep, epKey)
       } else {
         dmCount.value = 0
         dmTotal.value = 0
@@ -11292,6 +11314,9 @@ defineExpose({
               手选 {{ debugSnapshot.biz.danmaku.overrideSource || '源' }}
             </span>
             <span v-if="debugSnapshot.biz.danmaku.warn" class="text-warn">⚠ {{ debugSnapshot.biz.danmaku.warn }}</span>
+            <span v-if="debugSnapshot.biz.danmaku.sampled > 0" class="text-warn">
+              洪峰采样 {{ debugSnapshot.biz.danmaku.sampled }}（{{ debugSnapshot.biz.danmaku.bursts }} 次）
+            </span>
             <span>校准 {{ debugSnapshot.biz.danmaku.offset > 0 ? '+' : '' }}{{ debugSnapshot.biz.danmaku.offset.toFixed(1) }}s</span>
           </div>
           <div v-if="debugSnapshot.biz.danmaku.reason" class="break-all text-warn">
@@ -11299,6 +11324,39 @@ defineExpose({
           </div>
           <div v-if="debugSnapshot.biz.danmaku.diag" class="break-all text-ink-3">
             参数 {{ debugSnapshot.biz.danmaku.diag }}
+          </div>
+          <!-- TV 原生播放器最近一次弹幕诊断（解析/过滤/规则/轨道/字号等），返回 Web 后可见 -->
+          <div
+            v-if="debugSnapshot.biz.nativeDanmaku"
+            class="mt-0.5 flex flex-wrap gap-x-3 text-ink-3"
+          >
+            <span>原生弹幕</span>
+            <template v-if="debugSnapshot.biz.nativeDanmaku.ok === false">
+              <span class="text-warn">失败 {{ debugSnapshot.biz.nativeDanmaku.error || 'unknown' }}</span>
+            </template>
+            <template v-else>
+              <span>
+                raw {{ debugSnapshot.biz.nativeDanmaku.raw ?? '—' }} →
+                filtered {{ debugSnapshot.biz.nativeDanmaku.filtered ?? '—' }} →
+                kept {{ debugSnapshot.biz.nativeDanmaku.kept ?? '—' }}
+              </span>
+              <span>
+                规则 {{ debugSnapshot.biz.nativeDanmaku.rules ?? 0 }} ·
+                偏移 {{ debugSnapshot.biz.nativeDanmaku.offsetMs ?? 0 }}ms
+              </span>
+              <span v-if="debugSnapshot.biz.nativeDanmaku.overlay">
+                轨 {{ debugSnapshot.biz.nativeDanmaku.overlay.lanes ?? '—' }} ·
+                字号 {{ debugSnapshot.biz.nativeDanmaku.overlay.text ?? '—' }} ·
+                区域 {{ debugSnapshot.biz.nativeDanmaku.overlay.area ?? '—' }} ·
+                透明 {{ debugSnapshot.biz.nativeDanmaku.overlay.opacity ?? '—' }} ·
+                fit {{ debugSnapshot.biz.nativeDanmaku.overlay.autoFit ? 1 : 0 }}
+              </span>
+              <span v-if="debugSnapshot.biz.nativeDanmaku.overlay">
+                在场 {{ debugSnapshot.biz.nativeDanmaku.overlay.active ?? 0 }}/{{ debugSnapshot.biz.nativeDanmaku.overlay.items ?? 0 }} ·
+                上屏 {{ debugSnapshot.biz.nativeDanmaku.overlay.spawned ?? 0 }} ·
+                移除 {{ debugSnapshot.biz.nativeDanmaku.overlay.removed ?? 0 }}
+              </span>
+            </template>
           </div>
         </div>
 

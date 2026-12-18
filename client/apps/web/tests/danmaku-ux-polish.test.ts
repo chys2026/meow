@@ -86,6 +86,7 @@ describe('预取更早触发 + 失败重试一次', () => {
     expect(play).toContain('if (used >= 1) return')
     expect(play).toContain('prefetchedPlayEp.delete(key)')
     expect(play).toContain('prefetchArmed = false')
+    expect(play).toContain("prefetchState.value = ''")
     expect(play).toContain("notePrefetch('fail:empty')")
     expect(play).toContain('retryPrefetchNextPlayOnce(key)')
     expect(play).toContain('retryPrefetchNextPlayOnce(key)\n  }\n}')
@@ -158,12 +159,13 @@ describe('默认预设的矮屏自适应（autoFit）', () => {
 
 describe('屏蔽词：正则 + 面板编辑 + 即时重过滤', () => {
   const player = read('src/components/player/VideoPlayer.vue')
+  const rules = read('src/components/player/dmRules.ts')
 
   it('支持 /正则/i 规则，非法正则降级为普通词', () => {
-    expect(player).toContain('const m = /^\\/(.+)\\/([a-zA-Z]*)$/.exec(token)')
-    expect(player).toContain("const flags = m[2].replace(/[^imsu]/g, '')")
-    expect(player).toContain('r.re.lastIndex = 0')
-    expect(player).toContain('text.toLowerCase().includes(r.lower)')
+    expect(rules).toContain('const m = /^\\/(.+)\\/([a-zA-Z]*)$/.exec(token)')
+    expect(rules).toContain("const flags = m[2].replace(/[^imsu]/g, '')")
+    expect(rules).toContain('r.re.lastIndex = 0')
+    expect(rules).toContain('text.toLowerCase().includes(r.lower)')
   })
 
   it('播放器面板可直接编辑并即时重过滤当前队列和在场弹幕', () => {

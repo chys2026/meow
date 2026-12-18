@@ -564,13 +564,16 @@ final class VlcDanmakuOverlay: UIView {
      * 不做 ③④ 的话，原生弹幕会比点播页"多出一堆重复的刷屏"。
      */
     static func parse(xml: String, offsetMs: Int, blockWords: [String] = []) -> [Item] {
-        var out: [Item] = []
+        var candidates: [Item] = []
         guard let re = try? NSRegularExpression(
-            pattern: "<d p=\"([^\"]*)\"[^>]*>(.*?)</d>",
-            options: [.dotMatchesLineSeparators]) else { return out }
+            pattern: "<d\\b([^>]*)>(.*?)</d>",
+            options: [.dotMatchesLineSeparators]),
+              let pRe = try? NSRegularExpression(
+                pattern: "\\bp\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+        else { return [] }
         let ns = xml as NSString
         let matches = re.matches(in: xml, range: NSRange(location: 0, length: ns.length))
-        out.reserveCapacity(matches.count)
+        candidates.reserveCapacity(matches.count)
         // 与网页 parseDmBlockRules 同口径：`/正则/i` + 普通词（不区分大小写）
         let parsedRules: [(String?, NSRegularExpression?)] = blockWords.compactMap { rawToken -> (String?, NSRegularExpression?)? in
             let t = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -589,45 +592,48 @@ final class VlcDanmakuOverlay: UIView {
             }
             return (t.lowercased(), nil)
         }
-        var last: [String: (idx: Int, timeMs: Int, count: Int)] = [:]
         for m in matches {
             guard m.numberOfRanges >= 3 else { continue }
-            let p = ns.substring(with: m.range(at: 1))
-            let text = ns.substring(with: m.range(at: 2))
+            let attrs = ns.substring(with: m.range(at: 1))
+            let attrsRange = NSRange(attrs.startIndex..<attrs.endIndex, in: attrs)
+            guard let pm = pRe.firstMatch(in: attrs, range: attrsRange) else { continue }
+            let p = pm.range(at: 1).location != NSNotFound
+                ? (attrs as NSString).substring(with: pm.range(at: 1))
+                : (attrs as NSString).substring(with: pm.range(at: 2))
+            var text = ns.substring(with: m.range(at: 2))
+            var wasCdata = false
+            if text.hasPrefix("<![CDATA[") && text.hasSuffix("]]>") {
+                text = String(text.dropFirst(9).dropLast(3))
+                wasCdata = true
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if p.isEmpty || text.isEmpty { continue }
+            if !wasCdata && text.contains("<") { continue }
             let parts = p.split(separator: ",", omittingEmptySubsequences: false)
             guard parts.count >= 4 else { continue }
             let seconds = Double(parts[0]) ?? 0
             let mode = Int(parts[1]) ?? 1
+            if mode >= 7 { continue }
             let color = Int(parts[3]) ?? 0xFFFFFF
-            let decoded = decodeEntities(text)
+            // 与网页一致：解两层实体（&amp;lt; → &lt; → <；&amp;#128077; → 👍）
+            let decoded = decodeEntities(decodeEntities(text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !decoded.isEmpty else { continue }
             // 纯符号 / 纯 emoji（网页 pureSymbol 同一判据）
             guard decoded.rangeOfCharacter(from: .alphanumerics) != nil else { continue }
             var blocked = false
             let lowerDecoded = decoded.lowercased()
             let textRange = NSRange(decoded.startIndex..<decoded.endIndex, in: decoded)
-            for (word, re) in parsedRules {
+            for (word, reRule) in parsedRules {
                 if let word, !word.isEmpty, lowerDecoded.contains(word) { blocked = true; break }
-                if let re, re.firstMatch(in: decoded, range: textRange) != nil { blocked = true; break }
+                if let reRule, reRule.firstMatch(in: decoded, range: textRange) != nil { blocked = true; break }
             }
             if blocked { continue }
             let timeMs = Int(seconds * 1000) + offsetMs
             guard timeMs >= 0 else { continue }
-            // 同文本 1.5s 内重复 = 刷屏：合并成一条标 ×N（与网页一致）
-            if let prev = last[decoded], abs(timeMs - prev.timeMs) < 1_500 {
-                let count = prev.count + 1
-                last[decoded] = (prev.idx, prev.timeMs, count)
-                let old = out[prev.idx]
-                out[prev.idx] = Item(timeMs: old.timeMs,
-                                     text: "\(decoded) ×\(count)",
-                                     mode: old.mode,
-                                     color: old.color,
-                                     gradient: old.gradient)
-                continue
-            }
             /*
              * 渐变弹幕 `<d p="…" g="FF0000,00FF00">`：g 不在 p 里，从整段标签里抠。
-             * 单色（无 g）时保持 undefined（走纯色路径，零额外开销）。
+             * 单色（无 g）时保持 nil（走纯色路径，零额外开销）。
              */
             var gradient: [UIColor]? = nil
             let whole = ns.substring(with: m.range)
@@ -636,13 +642,41 @@ final class VlcDanmakuOverlay: UIView {
                 if let end = tail.firstIndex(of: "\"") {
                     gradient = Self.parseGradient(String(tail[..<end]))
                 }
+            } else if let gr = whole.range(of: "g='") {
+                let tail = whole[gr.upperBound...]
+                if let end = tail.firstIndex(of: "'") {
+                    gradient = Self.parseGradient(String(tail[..<end]))
+                }
             }
-            out.append(Item(timeMs: timeMs,
-                            text: decoded,
-                            mode: mode,
-                            color: Self.color(fromDecimal: color),
-                            gradient: gradient))
-            last[decoded] = (out.count - 1, timeMs, 1)
+            candidates.append(Item(timeMs: timeMs,
+                                   text: decoded,
+                                   mode: mode,
+                                   color: Self.color(fromDecimal: color),
+                                   gradient: gradient))
+        }
+        // 与网页/Android 一致：先按时间排序，再同文本 1.5 秒内合并 ×N
+        let sorted = candidates.enumerated().sorted { a, b in
+            a.element.timeMs != b.element.timeMs
+                ? a.element.timeMs < b.element.timeMs
+                : a.offset < b.offset
+        }.map { $0.element }
+        var out: [Item] = []
+        out.reserveCapacity(sorted.count)
+        var last: [String: (idx: Int, timeMs: Int, count: Int)] = [:]
+        for item in sorted {
+            if let prev = last[item.text], abs(item.timeMs - prev.timeMs) < 1_500 {
+                let count = prev.count + 1
+                last[item.text] = (prev.idx, prev.timeMs, count)
+                let old = out[prev.idx]
+                out[prev.idx] = Item(timeMs: old.timeMs,
+                                     text: "\(item.text) ×\(count)",
+                                     mode: old.mode,
+                                     color: old.color,
+                                     gradient: old.gradient)
+                continue
+            }
+            last[item.text] = (out.count, item.timeMs, 1)
+            out.append(item)
         }
         return out
     }

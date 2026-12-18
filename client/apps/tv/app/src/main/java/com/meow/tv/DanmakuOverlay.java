@@ -25,6 +25,11 @@ import java.util.List;
  * <p>与播放器的关系：只读 {@link Player#getCurrentPosition()}，不控制播放。
  * 位置跳变 > 2.5 秒视为 seek，清空在场弹幕重新开始，避免"拖完进度弹幕
  * 一次性糊满屏"。
+ *
+ * <p>2026-12-18 与网页 DanmakuRenderer 对齐：字号（窄屏/矮屏补偿）、
+ * 车道高度/数量、显示区域/透明度 autoFit、顶/底静态弹幕位置与遮挡、
+ * 长弹幕加速与追尾判定；不再使用旧的 h/32、固定预留行与
+ * 350ms 投放间隔。
  */
 public class DanmakuOverlay extends View {
 
@@ -50,8 +55,13 @@ public class DanmakuOverlay extends View {
 
     private static final long STATIC_MS = 4_000L;
     private static final long SPAWN_WINDOW_MS = 1_200L;
-    /** 同车道两次投放的最小间隔：防止密集段两条弹幕贴在一起 */
-    private static final long LANE_GAP_MS = 350L;
+    /** 同时在场硬上限，与网页 MAX_ACTIVE 一致 */
+    private static final int MAX_ACTIVE = 120;
+    /** 文字上下/左右留白（网页 spritePadY/spritePadX = 4） */
+    private static final float SPRITE_PAD_Y = 4f;
+    private static final float SPRITE_PAD_X = 4f;
+    /** 同轨/静态弹幕避让横向间隙（网页 pickLane GAP = 12） */
+    private static final float LANE_GAP_PX = 12f;
 
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -64,18 +74,18 @@ public class DanmakuOverlay extends View {
     private final List<Active> active = new ArrayList<>();
     private long lastPosMs = -1;
 
-    private float textSize = 32f;
-    private float laneH = 48f;
+    private float textSize = 22f;
+    private float laneH = 32f;
     private int lanes = 8;
-    /** 顶部/底部静态弹幕各预留几行；滚动弹幕只在中间走 */
-    private int topRows = 2;
-    private int bottomRows = 2;
-    /** 这些是可被网页设置覆盖的项（2026-11-20：不再写死 40%/12s） */
+    /** 网页设置项（可被 meta / setOptions 覆盖） */
     private float opacity = 0.9f;
     private float scale = 1f;
     private long scrollMs = 12_000L;
     private float areaRatio = 0.7f;
-    private final long[] laneLastAt = new long[64];
+    /** 预设档位开启矮屏补偿；custom 档关闭（与网页 autoFit 同口径） */
+    private boolean autoFit = true;
+    private int fillAlpha = 230;
+    private int outlineAlpha = 195;
     /** 验收/排障计数（只在 debug 打开时展示，不参与渲染决策） */
     private long spawnedCount = 0, removedCount = 0;
     private boolean debugDraw = false;
@@ -83,15 +93,21 @@ public class DanmakuOverlay extends View {
 
     private static final class Active {
         final Item item;
-        float x;
         float w;
         int lane;
+        final float top;
+        /** 弹幕进入的播放器时间（滚动弹幕按自身时间定位，静态按此过期） */
         final long bornAt;
+        /** 实际滚动时长（长弹幕按网页 durFor 加速） */
+        final long durMs;
 
-        Active(Item item, int lane, long bornAt) {
+        Active(Item item, int lane, float top, long bornAt, long durMs, float w) {
             this.item = item;
             this.lane = lane;
+            this.top = top;
             this.bornAt = bornAt;
+            this.durMs = durMs;
+            this.w = w;
         }
     }
 
@@ -137,10 +153,16 @@ public class DanmakuOverlay extends View {
      * 老网页没有这些字段时不会把原生端调歪。
      */
     public void setOptions(float opacity, float scale, int durationSec, float areaRatio) {
-        this.opacity = Math.max(0.1f, Math.min(1f, opacity));
+        setOptions(opacity, scale, durationSec, areaRatio, true);
+    }
+
+    /** 含 autoFit 的完整设置（网页 meta/dm.autoFit；旧调用方走 4 参默认 true）。 */
+    public void setOptions(float opacity, float scale, int durationSec, float areaRatio, boolean autoFit) {
+        this.opacity = Math.max(0.2f, Math.min(1f, opacity));
         this.scale = Math.max(0.5f, Math.min(2f, scale));
         this.scrollMs = Math.max(4, Math.min(30, durationSec)) * 1000L;
-        this.areaRatio = Math.max(0.2f, Math.min(1f, areaRatio));
+        this.areaRatio = Math.max(0.3f, Math.min(1f, areaRatio));
+        this.autoFit = autoFit;
         active.clear();
         recomputeMetrics();
         postInvalidateOnAnimation();
@@ -175,8 +197,27 @@ public class DanmakuOverlay extends View {
     public String debugStats() {
         return "items=" + items.size() + " active=" + active.size()
                 + " spawned=" + spawnedCount + " removed=" + removedCount
-                + " lanes=" + lanes + " top=" + topRows + " bot=" + bottomRows
-                + " text=" + (int) textSize;
+                + " lanes=" + lanes + " text=" + (int) textSize
+                + " area=" + effectiveArea() + " op=" + effectiveOpacity()
+                + " fit=" + (autoFit ? 1 : 0);
+    }
+
+    /** 结构化诊断（写入原生弹幕诊断存储，供 Web 播放信息面板读取）。 */
+    public org.json.JSONObject debugStatsJson() {
+        org.json.JSONObject o = new org.json.JSONObject();
+        try {
+            o.put("items", items.size());
+            o.put("active", active.size());
+            o.put("spawned", spawnedCount);
+            o.put("removed", removedCount);
+            o.put("lanes", lanes);
+            o.put("text", (int) textSize);
+            o.put("area", effectiveArea());
+            o.put("opacity", effectiveOpacity());
+            o.put("autoFit", autoFit);
+        } catch (Throwable ignored) {
+        }
+        return o;
     }
 
     @Override
@@ -185,29 +226,53 @@ public class DanmakuOverlay extends View {
         recomputeMetrics();
     }
 
+    /** 与网页 DanmakuRenderer.fitBoost 同公式：容器高度 <540 时抬显示区域。 */
+    private float fitBoost() {
+        if (!autoFit) return 0f;
+        float h = getHeight();
+        if (h <= 1f || h >= 540f) return 0f;
+        return Math.min(0.15f, ((540f - h) / 540f) * 0.28f);
+    }
+
+    /** 实际显示区域：预设档位下按矮屏补偿；custom 不补偿。 */
+    private float effectiveArea() {
+        float base = Math.max(0.3f, Math.min(1f, areaRatio));
+        return Math.min(1f, Math.round((base + fitBoost()) * 100f) / 100f);
+    }
+
+    /** 实际透明度：矮屏略微提高可读性，上限 1；大屏保持用户原值。 */
+    private float effectiveOpacity() {
+        float base = Math.max(0.2f, Math.min(1f, opacity));
+        float boost = autoFit ? Math.min(0.12f, fitBoost() * 0.8f) : 0f;
+        return Math.min(1f, Math.round((base + boost) * 100f) / 100f);
+    }
+
+    private float spriteH() {
+        return (float) Math.ceil(textSize) + SPRITE_PAD_Y * 2f;
+    }
+
     /**
-     * 字号/车道/区域全部按网页设置重算。
+     * 字号/车道/区域全部按网页 DanmakuRenderer 重算。
      *
-     * <p>顶/底静态各占 2 行（区域小则 1 行），滚动从 topRows 开始；
-     * 不分开的话密集时静态弹幕会压在滚动弹幕上（2026-11-20 真机截图可见）。
+     * <p>字号：22 * scale * 窄屏补偿 * 矮屏补偿（12~40）；
+     * 行高：ceil(字号) + 8px 留白 + 2；车道数：floor(H * effectiveArea / 行高)，至少 3；
+     * 顶部/底部静态弹幕不再预留固定行，而是与滚动弹幕共用车道并按纵向区间避让。
      */
     private void recomputeMetrics() {
+        int w = getWidth();
         int h = getHeight();
         if (h <= 0) return;
-        textSize = Math.max(18f, Math.min(56f, (h / 32f) * scale));
+        float base = 22f * scale;
+        float narrow = w >= 640 ? 1f : Math.max(0.62f, w / 640f);
+        float shortFactor = Math.min(1f, Math.max(0.66f, h / 480f));
+        textSize = Math.max(12f, Math.min(40f, base * narrow * shortFactor));
+        laneH = (float) Math.ceil(textSize) + SPRITE_PAD_Y * 2f + 2f;
+        lanes = Math.max(3, (int) Math.floor((h * effectiveArea()) / laneH));
         fill.setTextSize(textSize);
         outline.setTextSize(textSize);
-        fill.setAlpha((int) (255 * opacity));
-        outline.setAlpha((int) (255 * Math.min(1f, opacity * 0.85f)));
-        laneH = textSize * 1.5f;
-        lanes = Math.max(3, (int) ((h * areaRatio) / laneH));
-        topRows = lanes >= 8 ? 2 : (lanes >= 5 ? 1 : 0);
-        bottomRows = topRows;
-        if (lanes - topRows - bottomRows < 2) {
-            topRows = 0;
-            bottomRows = 0;
-            lanes = Math.max(3, lanes);
-        }
+        float effOp = effectiveOpacity();
+        fillAlpha = Math.max(0, Math.min(255, Math.round(effOp * 255f)));
+        outlineAlpha = Math.max(0, Math.min(255, Math.round(Math.min(1f, effOp * 0.85f) * 255f)));
     }
 
     @Override
@@ -256,18 +321,26 @@ public class DanmakuOverlay extends View {
             if (it.timeMs > pos) break;
             if (it.timeMs < pos - SPAWN_WINDOW_MS) continue;
             if (contains(it)) continue;
-            Active a = new Active(it, -1, pos);
-            a.w = fill.measureText(it.text);
+            if (active.size() >= MAX_ACTIVE) continue;
+            float width = Math.max(24f, (float) Math.ceil(fill.measureText(it.text)) + SPRITE_PAD_X * 2f);
             if (it.mode == 4 || it.mode == 5) {
-                a.lane = staticLane(it.mode);
-                if (a.lane < 0) continue;   // 静态位已满：丢弃，不叠字
+                boolean isTop = it.mode == 5;
+                int lane = findStaticLane(isTop);
+                if (lane < 0) continue; // 静态位已满：丢弃，不叠字
+                float top = staticTopOf(isTop, lane);
+                // 静态弹幕优先：同纵向区间的滚动弹幕让位
+                evictScrollingAt(top);
+                active.add(new Active(it, lane, top, pos, scrollMs, width));
+                spawnedCount++;
             } else {
-                a.lane = scrollLane();
-                if (a.lane < 0) continue;   // 轨道满了：丢弃（宁可少，不叠）
+                long durMs = durFor(width, getWidth(), scrollMs);
+                long born = Math.min(it.timeMs, pos);
+                int lane = pickLane(width, durMs, born, pos);
+                if (lane < 0) continue; // 所有轨道都占着：丢弃，不叠到别人身上
+                float top = lane * laneH + SPRITE_PAD_Y;
+                active.add(new Active(it, lane, top, born, durMs, width));
+                spawnedCount++;
             }
-            a.x = getWidth();
-            spawnedCount++;
-            active.add(a);
         }
     }
 
@@ -278,78 +351,140 @@ public class DanmakuOverlay extends View {
         return false;
     }
 
-    /** 滚动轨：右侧还有安全距离的轨道里取最靠上的那条 */
-    private int scrollLane() {
-        float w = getWidth();
-        long now = System.currentTimeMillis();
-        int from = topRows;
-        int to = Math.max(from + 1, lanes - bottomRows);
-        for (int lane = from; lane < to && lane < laneLastAt.length; lane++) {
-            if (now - laneLastAt[lane] < LANE_GAP_MS) continue;
-            float right = -1e9f;
-            for (int i = 0; i < active.size(); i++) {
-                Active a = active.get(i);
-                if (a.lane == lane && a.item.mode != 4 && a.item.mode != 5) {
-                    right = Math.max(right, a.x + a.w);
-                }
-            }
-            if (right < w - 40f) {
-                laneLastAt[lane] = now;
-                return lane;
-            }
+    /**
+     * 长弹幕加速（网页 DanmakuRenderer.durFor）：宽度超过屏宽 20% 时按时长
+     * 比例缩短，下限 30% 且不超过 1.6 倍基准线速度；短弹幕保持基准时长。
+     */
+    private static long durFor(float width, float viewWidth, long baseMs) {
+        float refW = viewWidth * 0.2f;
+        if (width <= refW) return baseMs;
+        float factor = Math.max(0.3f, refW / width);
+        long byFactor = (long) Math.max(2_000f, baseMs * factor);
+        if (byFactor >= baseMs) return byFactor;
+        float vBase = (viewWidth + refW) / (baseMs / 1000f); // px/s
+        float maxSpeed = vBase * 1.6f;
+        float minDurMs = (viewWidth + width) / maxSpeed * 1000f;
+        return (long) Math.max(2_000f, Math.max((float) byFactor, minDurMs));
+    }
+
+    private float staticTopOf(boolean isTop, int lane) {
+        if (isTop) return lane * laneH + SPRITE_PAD_Y;
+        return getHeight() - 14f - (float) Math.ceil(textSize) - lane * laneH;
+    }
+
+    /** 给定 top 的纵向区间是否已与 active 中弹幕重叠（staticOnly 只查静态弹幕）。 */
+    private boolean occupies(float top, boolean staticOnly) {
+        float h = spriteH();
+        for (int i = 0; i < active.size(); i++) {
+            Active a = active.get(i);
+            boolean stat = a.item.mode == 4 || a.item.mode == 5;
+            if (staticOnly && !stat) continue;
+            if (top < a.top + h && a.top < top + h) return true;
+        }
+        return false;
+    }
+
+    /** 顶/底静态弹幕共享占用判断，从最靠边的一侧向内找空位；找不到返回 -1。 */
+    private int findStaticLane(boolean isTop) {
+        for (int lane = 0; lane < lanes; lane++) {
+            if (!occupies(staticTopOf(isTop, lane), true)) return lane;
         }
         return -1;
     }
 
-    /** 顶/底静态位：取当前同模式数量，最多 3 行 */
-    private int staticLane(int mode) {
-        int n = 0;
-        for (int i = 0; i < active.size(); i++) {
-            Item it = active.get(i).item;
-            if (it.mode == mode) n++;
+    /** 静态弹幕占位后，清掉同一纵向区间内的滚动弹幕。 */
+    private void evictScrollingAt(float top) {
+        float h = spriteH();
+        Iterator<Active> it = active.iterator();
+        while (it.hasNext()) {
+            Active a = it.next();
+            if (a.item.mode == 4 || a.item.mode == 5) continue;
+            if (top < a.top + h && a.top < top + h) it.remove();
         }
-        int max = Math.max(1, mode == 5 ? topRows : bottomRows);
-        return n < max ? n : -1;
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    /**
+     * 与网页 DanmakuRenderer.pickLane 同口径找轨道：
+     * 跳过被静态弹幕占据的纵向区间，按滚动弹幕当前横向位置 + 入场窗口 + 追尾判定
+     * 判断冲突；全部占满返回 -1（宁可少，不叠字）。
+     */
+    private int pickLane(float width, long durMs, long born, long pos) {
+        float w = getWidth();
+        float pNew = clamp((pos - born) / (float) durMs, 0f, 1.6f);
+        float x0 = w - pNew * (w + width);
+        float newLeft = x0 - width - LANE_GAP_PX;
+        for (int lane = 0; lane < lanes; lane++) {
+            float laneTop = lane * laneH + SPRITE_PAD_Y;
+            if (occupies(laneTop, true)) continue;
+            boolean blocked = false;
+            for (int i = 0; i < active.size(); i++) {
+                Active a = active.get(i);
+                if (a.item.mode == 4 || a.item.mode == 5) continue;
+                if (a.lane != lane) continue;
+                float p = clamp((pos - a.bornAt) / (float) a.durMs, 0f, 1.6f);
+                float left = w - p * (w + a.w);
+                float right = left + a.w;
+                if (left <= w && right > newLeft) {
+                    blocked = true;
+                    break;
+                }
+                if (durMs < a.durMs) {
+                    float vNew = (w + width) / (float) durMs; // px/ms
+                    float vOld = (w + a.w) / (float) a.durMs;
+                    if (vNew > vOld) {
+                        float gapNow = right - newLeft;
+                        float catchUp = gapNow > 0 ? gapNow / (vNew - vOld) : 0f;
+                        float oldRemain = (1f - p) * a.durMs;
+                        if (catchUp < oldRemain) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!blocked) return lane;
+        }
+        return -1;
     }
 
     private void drawActive(Canvas canvas, long pos) {
         float w = getWidth();
-        float h = getHeight();
+        Paint.FontMetrics fm = fill.getFontMetrics();
         Iterator<Active> iter = active.iterator();
         while (iter.hasNext()) {
             Active a = iter.next();
             Item it = a.item;
             boolean stat = it.mode == 4 || it.mode == 5;
+            float x;
             if (stat) {
                 if (pos - a.bornAt > STATIC_MS) {
                     removedCount++;
                     iter.remove();
                     continue;
                 }
-                a.x = (w - a.w) / 2f;
+                x = (w - a.w) / 2f;
             } else {
-                float speed = (w + a.w) / (scrollMs / 1000f);
-                a.x = w - (pos - it.timeMs) / 1000f * speed;
-                if (a.x + a.w < 0) {
+                float p = clamp((pos - a.bornAt) / (float) a.durMs, 0f, 1.6f);
+                x = w - p * (w + a.w);
+                if (x + a.w < 0) {
                     removedCount++;
                     iter.remove();
                     continue;
                 }
             }
-            float baseY;
-            if (it.mode == 5) {
-                baseY = textSize + a.lane * laneH;
-            } else if (it.mode == 4) {
-                baseY = h - 80f - a.lane * laneH;
-            } else {
-                baseY = textSize + a.lane * laneH;
-            }
+            float baseline = a.top - fm.ascent;
             int save = canvas.save();
-            canvas.clipRect(0, 0, w, h);
+            canvas.clipRect(0, 0, w, getHeight());
             fill.setColor(it.color);
+            fill.setAlpha(fillAlpha);
             outline.setColor(Color.BLACK);
-            canvas.drawText(it.text, a.x, baseY, outline);
-            canvas.drawText(it.text, a.x, baseY, fill);
+            outline.setAlpha(outlineAlpha);
+            canvas.drawText(it.text, x, baseline, outline);
+            canvas.drawText(it.text, x, baseline, fill);
             canvas.restoreToCount(save);
         }
     }

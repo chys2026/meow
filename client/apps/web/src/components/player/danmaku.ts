@@ -417,6 +417,9 @@ export class DanmakuRenderer {
   /** 诊断计数：成功上屏 / 因满轨或总上限被丢弃的条数 */
   private emitted = 0
   private dropped = 0
+  /** 高密度洪峰采样：被采样省略的条数 / 触发次数（dropped 的子集，诊断可区分） */
+  private sampled = 0
+  private bursts = 0
   /** 最近一条成功上屏弹幕的发射延迟（now - d.time，秒） */
   private lastEmitDelay = 0
 
@@ -870,6 +873,8 @@ export class DanmakuRenderer {
     this.lastFont = ''
     this.emitted = 0
     this.dropped = 0
+    this.sampled = 0
+    this.bursts = 0
     this.lastEmitDelay = 0
     this.dirty = true
     this.clearCanvas()
@@ -911,6 +916,8 @@ export class DanmakuRenderer {
     this.anchorTime = -1
     this.emitted = 0
     this.dropped = 0
+    this.sampled = 0
+    this.bursts = 0
     this.lastEmitDelay = 0
     this.clearCanvas()
   }
@@ -953,6 +960,9 @@ export class DanmakuRenderer {
     lastEmitDelay: number
     emitted: number
     dropped: number
+    /** 高密度洪峰里按代表性采样省略的条数（已计入 dropped）与触发次数 */
+    sampled: number
+    bursts: number
     running: boolean
   } {
     return {
@@ -971,6 +981,8 @@ export class DanmakuRenderer {
       lastEmitDelay: this.lastEmitDelay,
       emitted: this.emitted,
       dropped: this.dropped,
+      sampled: this.sampled,
+      bursts: this.bursts,
       running: this.running,
     }
   }
@@ -1062,12 +1074,97 @@ export class DanmakuRenderer {
       // 只补跳转前 0.5 秒：再多就是把“早该飞到左边”的弹幕重新倒出来
       this.cursor = lowerBound(this.queue, t - SEEK_REPLAY_SEC)
     }
-    while (this.cursor < this.queue.length && this.queue[this.cursor].time <= t) {
-      this.emit(this.queue[this.cursor])
-      this.cursor++
+    const dueStart = this.cursor
+    let dueEnd = dueStart
+    while (dueEnd < this.queue.length && this.queue[dueEnd].time <= t) dueEnd++
+    const dueCount = dueEnd - dueStart
+    const budget = Math.min(64, Math.max(12, this.laneCount * 2))
+    if (dueCount > budget) {
+      this.emitBurstSample(dueStart, dueEnd, budget)
+    } else {
+      for (let i = dueStart; i < dueEnd; i++) this.emit(this.queue[i])
     }
+    this.cursor = dueEnd
     this.prune()
     this.paint()
+  }
+
+  /**
+   * 高密度洪峰采样：同一次 sync 到期弹幕远超轨道容量时，与其按顺序只看前几条、
+   * 其余全部静默丢弃（同一时刻的洪峰里前 11 条占满轨道后 1989 条全丢），
+   * 不如按代表性队列挑选有上限的一批去尝试上屏：
+   *   1. 等距抽样保留整段时间分布（不会只看到洪峰开头）；
+   *   2. 少量高权重（短句/表情/点赞）名额替换低权重样本（最多 1/4）；
+   *   3. 同刻内权重高的先入场，避免采样后仍被先到的长弹幕占满轨道；
+   *   4. 被省略的条数计入 sampled（同时仍计入 dropped 以保持总丢弃口径）。
+   * 正常情况下 dueCount ≤ budget，完全不进入此分支，行为与旧版一致。
+   */
+  private emitBurstSample(start: number, end: number, budget: number) {
+    const n = end - start
+    if (n <= 0) return
+    this.bursts++
+    const weights = new Map<number, number>()
+    const wOf = (idx: number): number => {
+      let w = weights.get(idx)
+      if (w === undefined) {
+        w = this.weightOf(this.queue[idx])
+        weights.set(idx, w)
+      }
+      return w
+    }
+    const limit = Math.max(1, Math.min(budget, n))
+    const pickedList: number[] = []
+    const picked = new Set<number>()
+    for (let i = 0; i < limit; i++) {
+      const idx = start + Math.min(n - 1, Math.floor(((i + 0.5) * n) / limit))
+      if (picked.has(idx)) continue
+      picked.add(idx)
+      pickedList.push(idx)
+    }
+    // 高权重替换名额：从最多 2000 个等距扫描点里找高权重候选，替换当前样本里最低权重者。
+    // 有表情/短句比长弹幕权重高明显（≥1.15x）才替换，权重相同时保持等距样本的多样性。
+    const topK = Math.max(1, Math.floor(limit / 4))
+    const step = Math.max(1, Math.floor(n / 2000))
+    const candidates: Array<{ idx: number; w: number }> = []
+    for (let i = 0; i < n; i += step) {
+      const idx = start + i
+      if (!picked.has(idx)) candidates.push({ idx, w: wOf(idx) })
+    }
+    candidates.sort((a, b) => b.w - a.w || a.idx - b.idx)
+    let replaced = 0
+    for (const c of candidates) {
+      if (replaced >= topK) break
+      let minPos = -1
+      let minW = Infinity
+      for (let j = 0; j < pickedList.length; j++) {
+        const w = wOf(pickedList[j])
+        if (w < minW) {
+          minW = w
+          minPos = j
+        }
+      }
+      if (minPos >= 0 && c.w >= minW * 1.15) {
+        picked.delete(pickedList[minPos])
+        pickedList[minPos] = c.idx
+        picked.add(c.idx)
+        replaced++
+      }
+    }
+    // 时间顺序优先；同一时刻（≤50ms）内权重高者先入场，避免高权重样本被先占轨道的低权重挡掉
+    pickedList.sort((a, b) => {
+      const da = this.queue[a]
+      const db = this.queue[b]
+      const dt = da.time - db.time
+      if (Math.abs(dt) > 0.05) return dt
+      const dw = wOf(b) - wOf(a)
+      return dw !== 0 ? dw : a - b
+    })
+    for (const idx of pickedList) this.emit(this.queue[idx])
+    const skipped = n - pickedList.length
+    if (skipped > 0) {
+      this.sampled += skipped
+      this.dropped += skipped
+    }
   }
 
   // ------------------------------------------------------------ 渲染循环

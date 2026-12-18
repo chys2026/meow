@@ -27,6 +27,8 @@ interface MeowTvBridge {
    * 老壳没有这个方法 → 返回空串，调用方按"未知"处理。
    */
   nativeCaps?(): string
+  /** 最近一次 TV 原生播放器弹幕诊断（JSON 串）；老壳没有这个方法 */
+  nativeDanmakuStats?(): string
   openNative(url: string, title: string, headers: string, positionMs: number): boolean
   /** 1.2.18+：带弹幕地址的原生播放；老壳没有这个方法 */
   openNativeWithDanmaku?(
@@ -136,6 +138,78 @@ export function hasNativePlayer(): boolean {
     return !!b && typeof b.openNative === 'function' && b.nativePlayerAvailable()
   } catch {
     return false
+  }
+}
+
+/** 原生弹幕诊断结构（TV 壳 NativePlayerActivity 落盘，桥读取）。 */
+export interface NativeDanmakuDiag {
+  source?: string
+  at?: number
+  ok?: boolean
+  error?: string
+  host?: string
+  raw?: number
+  filtered?: number
+  kept?: number
+  rules?: number
+  offsetMs?: number
+  block?: string
+  autoFit?: boolean
+  opacity?: number
+  scale?: number
+  duration?: number
+  area?: number
+  overlay?: {
+    items?: number
+    active?: number
+    spawned?: number
+    removed?: number
+    lanes?: number
+    text?: number
+    area?: number
+    opacity?: number
+    autoFit?: boolean
+  }
+}
+
+export const NATIVE_DANMAKU_DIAG_KEY = 'meow.native.danmaku.v1'
+
+/** 直接读 TV 桥里的原生弹幕诊断（无桥/老壳/坏 JSON 返回 null）。 */
+export function readNativeDanmakuStats(): NativeDanmakuDiag | null {
+  try {
+    const b = (window as unknown as { meowTv?: MeowTvBridge }).meowTv
+    if (!b || typeof b.nativeDanmakuStats !== 'function') return null
+    const raw = b.nativeDanmakuStats()
+    if (!raw) return null
+    const o = JSON.parse(raw) as NativeDanmakuDiag
+    return o && typeof o === 'object' ? o : null
+  } catch {
+    return null
+  }
+}
+
+/** 从桥同步一次并缓存到 localStorage（Web 播放信息面板/日志页之后可读）。 */
+export function syncNativeDanmakuStats(): NativeDanmakuDiag | null {
+  const j = readNativeDanmakuStats()
+  if (!j) return null
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(NATIVE_DANMAKU_DIAG_KEY, JSON.stringify(j))
+  } catch {
+    /* 存储满不影响 */
+  }
+  return j
+}
+
+/** 读最近一次缓存的原生弹幕诊断（无则 null）。 */
+export function getCachedNativeDanmakuStats(): NativeDanmakuDiag | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    const raw = localStorage.getItem(NATIVE_DANMAKU_DIAG_KEY)
+    if (!raw) return null
+    const o = JSON.parse(raw) as NativeDanmakuDiag
+    return o && typeof o === 'object' ? o : null
+  } catch {
+    return null
   }
 }
 

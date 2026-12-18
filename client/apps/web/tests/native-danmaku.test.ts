@@ -30,6 +30,10 @@ const OVERLAY = readFileSync(
   join(REPO, 'client', 'apps', 'tv', 'app', 'src', 'main', 'java', 'com', 'meow', 'tv', 'DanmakuOverlay.java'),
   'utf8',
 )
+const RULES = readFileSync(
+  join(REPO, 'client', 'apps', 'tv', 'app', 'src', 'main', 'java', 'com', 'meow', 'tv', 'DanmakuRules.java'),
+  'utf8',
+)
 
 describe('TV 原生播放器弹幕接线', () => {
   it('Web 侧 openNative 支持第 5 参，且优先走显式方法名', () => {
@@ -50,7 +54,7 @@ describe('TV 原生播放器弹幕接线', () => {
     expect(TV_BRIDGE).toContain('openNativeWithDanmaku')
     expect(ACTIVITY).toContain('EXTRA_DANMAKU_URL = "danmaku_url"')
     expect(ACTIVITY).toContain('loadDanmaku(dmUrl)')
-    expect(ACTIVITY).toContain('parseDanmaku(')
+    expect(ACTIVITY).toContain('DanmakuRules.parse(')
   })
 
   it('overlay 覆盖滚动/顶底/seek 清场/控制栏让路', () => {
@@ -78,19 +82,46 @@ describe('原生弹幕：设置/进度/分道（2026-11-20）', () => {
 
   it('原生按 meta 初始化弹幕设置，并按段回传进度', () => {
     expect(ACTIVITY).toContain('EXTRA_META = "meta"')
-    expect(ACTIVITY).toContain('danmaku.setOptions(dmOpacity, dmScale, dmDuration, dmArea)')
+    expect(ACTIVITY).toContain('danmaku.setOptions(dmOpacity, dmScale, dmDuration, dmArea, dmAutoFit)')
+    expect(ACTIVITY).toContain('dmAutoFit = dm.optBoolean("autoFit", true)')
     expect(ACTIVITY).toContain('reportProgress(false)')
     expect(ACTIVITY).toContain('postDelayed(this, 12_000)')
     expect(ACTIVITY).toContain('/api/state/progress')
     expect(ACTIVITY).toContain('dmBlock')
   })
 
-  it('overlay 顶/底预留行 + 同车道最小间隔，不再和滚动抢 0–2 道', () => {
-    expect(OVERLAY).toContain('topRows')
-    expect(OVERLAY).toContain('bottomRows')
-    expect(OVERLAY).toContain('LANE_GAP_MS')
+  it('overlay 与网页对齐字号/车道/区域/autoFit，不再用旧预留行与固定间隔', () => {
+    expect(OVERLAY).toContain('autoFit')
+    expect(OVERLAY).toContain('fitBoost()')
+    expect(OVERLAY).toContain('effectiveArea()')
+    expect(OVERLAY).toContain('effectiveOpacity()')
+    expect(OVERLAY).toContain('22f * scale')
+    expect(OVERLAY).toContain('shortFactor')
+    expect(OVERLAY).not.toContain('LANE_GAP_MS')
+    expect(OVERLAY).not.toContain('topRows')
+    expect(OVERLAY).toContain('pickLane(')
+    expect(OVERLAY).toContain('durFor(')
     expect(OVERLAY).toContain('scrollMs')
     expect(OVERLAY).toContain('public void setOptions')
+  })
+
+  it('原生解析与网页屏蔽/合并规则统一：/正则/ 逗号、×N 合并、纯符号过滤', () => {
+    expect(RULES).toContain('splitDmBlockTokens(')
+    expect(RULES).toContain('parseDmBlockRules(')
+    expect(RULES).toContain('Pattern.compile(body, f)')
+    expect(RULES).toContain(' ×" + prev.count')
+    expect(RULES).toContain('hasLetterOrDigit(text)')
+    // 纯 Java 规则类不依赖 Android，可直接跑 golden 校验
+    expect(RULES).not.toContain('android.')
+    expect(ACTIVITY).not.toContain('android.graphics.Color')
+  })
+
+  it('原生弹幕诊断落盘 + 桥透出 + Web 播放信息展示', () => {
+    expect(ACTIVITY).toContain('persistDanmakuDiag(parsed, url)')
+    expect(ACTIVITY).toContain('persistCurrentOverlayStats()')
+    expect(OVERLAY).toContain('debugStatsJson()')
+    expect(TV_BRIDGE).toContain('nativeDanmakuStats()')
+    expect(PLAY_VIEW).toContain('syncNativeDanmakuDiag()')
   })
 })
 
