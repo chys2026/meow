@@ -1,11 +1,12 @@
 // 红果短剧门面（hongguo-cms.js）离线金标
 //
 // 覆盖：CMS 门面五个动作（list/分类/详情/搜索/播放链路）、Range 串流、
-// BVC2 错误分类、健康检查、以及 HONGGUO_DATA_DIR 落 keystore（device_id）
-// 而不是进程 cwd 下的 server/config/apikeys.json。
+// BVC2 错误分类、轻量健康检查（不加载内核）、HONGGUO_DATA_DIR 落 keystore
+// （device_id），以及 P0 串流保护：并发槽/排队上限 503、同 vid 单飞、
+// 等待者全断开时 Abort 上游任务、/health 不被挂起任务阻塞。
 //
 // 零网络：client / stream 两个内核模块用假实现塞进 require.cache，
-// Res / Device / keystore 用真模块（验证与内核的接线本身）。
+// Res / keystore 用真模块（验证与内核的接线本身）。
 //
 // 用法：node tests/hongguo.test.mjs
 
@@ -23,6 +24,9 @@ const drpyRoot = path.resolve(here, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-test-'))
 process.env.HONGGUO_DATA_DIR = path.join(tmp, 'data')
 delete process.env.HONGGUO_STREAM_CACHE
+// 小配额便于验证 503 排队：同时只跑 1 个，最多排 1 个
+process.env.HONGGUO_STREAM_CONCURRENCY = '1'
+process.env.HONGGUO_STREAM_QUEUE_MAX = '1'
 
 const coreBase = path.join(drpyRoot, 'hongguo', 'server', 'src')
 const clientPath = require.resolve(path.join(coreBase, 'service', 'client.js'))
@@ -66,16 +70,43 @@ const fakeClient = {
 }
 require.cache[clientPath] = { id: clientPath, filename: clientPath, loaded: true, exports: fakeClient }
 
-// ---- 假 stream：把明文小文件当"已解密成品"
+// ---- 假 stream：把明文小文件当"已解密成品"，支持信号与挂起闸门
 const fakeFile = path.join(tmp, 'fake.mp4')
 fs.writeFileSync(fakeFile, Buffer.from('0123456789ABCDEF'))
 const streamCalls = []
+let activeStreams = 0
+let maxActiveStreams = 0
+const abortedVids = []
 const fakeStream = {
-  async ensureDecrypted(vid, quality) {
+  async ensureDecrypted(vid, quality, opts) {
     streamCalls.push([vid, quality])
     if (vid === 'bvc2') throw new Error('该集仅提供 BVC2(bytevc2) 片源')
     if (vid === 'bad') throw new Error('无直链 / video_model')
-    return fakeFile
+    const signal = opts && opts.signal
+    activeStreams++
+    if (activeStreams > maxActiveStreams) maxActiveStreams = activeStreams
+    try {
+      if (vid === 'hang' || vid === 'hang2') {
+        await new Promise((resolve, reject) => {
+          const onAbort = () => {
+            const e = new Error('已取消')
+            e.code = 'ABORT_ERR'
+            abortedVids.push(vid)
+            reject(e)
+          }
+          if (signal && signal.aborted) { onAbort(); return }
+          if (signal) signal.addEventListener('abort', onAbort, { once: true })
+          // 永不 resolve：用于模拟长时间下载/解密，只能靠 abort 结束
+          resolve.hangWaiters = resolve.hangWaiters || []
+          resolve.hangWaiters.push(() => { /* 测试结束由 abort 清理 */ })
+        })
+      } else if (vid === 'slow') {
+        await new Promise((r) => setTimeout(r, 120))
+      }
+      return fakeFile
+    } finally {
+      activeStreams--
+    }
   },
 }
 require.cache[streamPath] = { id: streamPath, filename: streamPath, loaded: true, exports: fakeStream }
@@ -104,8 +135,34 @@ async function get(pathname) {
   try { json = JSON.parse(text) } catch (e) { /* 二进制 */ }
   return { status: r.status, headers: r.headers, text, json }
 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+async function waitFor(fn, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (fn()) return true
+    await sleep(10)
+  }
+  return false
+}
+async function timedGet(pathname) {
+  const t0 = Date.now()
+  const r = await get(pathname)
+  return { ...r, ms: Date.now() - t0 }
+}
 
 try {
+  // 0) 轻量健康检查：不加载内核、不碰 keystore、不触发设备注册
+  const h0 = await timedGet('/hongguo/health')
+  check('health：初始 ok + 数据目录为 HONGGUO_DATA_DIR + version + coreLoaded=false',
+    h0.status === 200 && h0.json && h0.json.ok === true
+    && h0.json.dataDir === path.join(tmp, 'data') && h0.json.version === '1.4.2'
+    && h0.json.coreLoaded === false, h0.text)
+  check('health：不加载内核（无 keystore 落盘、不调用内核 client、不吃掉内核加载预算）',
+    !fs.existsSync(path.join(tmp, 'data', 'apikeys.json')) && calls.length === 0, calls.length)
+  check('health：返回 busy 配置（limit=1, queueMax=1）',
+    h0.json && h0.json.busy && h0.json.busy.limit === 1 && h0.json.busy.queueMax === 1
+    && h0.json.busy.active === 0 && h0.json.busy.queued === 0, h0.text)
+
   // 1) ac=list 静态分类表
   const list = await get('/hongguo/cms?ac=list&pg=1')
   const cls = list.json && list.json.class
@@ -162,17 +219,72 @@ try {
   const miss = await get('/hongguo/stream')
   check('stream：缺 vid → 400', miss.status === 400, miss.text)
 
-  // 7) 健康检查 + keystore 落到 HONGGUO_DATA_DIR
+  // 7) 健康检查 + keystore 落到 HONGGUO_DATA_DIR（内核已加载后）
   const hl = await get('/hongguo/health')
-  check('health：ok + 数据目录为 HONGGUO_DATA_DIR + deviceIdSource 存在',
-    hl.status === 200 && hl.json && hl.json.ok === true && hl.json.dataDir === path.join(tmp, 'data') && !!hl.json.deviceIdSource, hl.text)
+  check('health：内核加载后 coreLoaded=true 且 ok',
+    hl.status === 200 && hl.json && hl.json.ok === true && hl.json.coreLoaded === true, hl.text)
+  // 轻量 health 不再触发 ensureDeviceId，这里直接调真 Device 验证 keystore 落点
+  const Device = require(path.join(coreBase, 'core', 'device.js'))
+  const identity = Device.ensureDeviceId(null)
   const keyFile = path.join(tmp, 'data', 'apikeys.json')
-  check('keystore：device_id 落在 HONGGUO_DATA_DIR/apikeys.json（不是 cwd）', fs.existsSync(keyFile)
-    && /device_id/.test(fs.readFileSync(keyFile, 'utf8')), keyFile)
+  check('keystore：Device.ensureDeviceId 生成 device_id 落在 HONGGUO_DATA_DIR/apikeys.json（不是 cwd）',
+    !!identity.deviceId && fs.existsSync(keyFile) && /device_id/.test(fs.readFileSync(keyFile, 'utf8')), keyFile)
   check('keystore：没有在进程 cwd 下新建 server/config/apikeys.json',
     !fs.existsSync(path.join(process.cwd(), 'server', 'config', 'apikeys.json')))
 
-  // 8) 未命中路径交还原分发
+  // 8) P0：同 vid 并发请求单飞（只调用一次 ensureDecrypted）
+  const slowBefore = streamCalls.filter((c) => c[0] === 'slow').length
+  const [s1, s2] = await Promise.all([
+    fetch(base + '/hongguo/stream?vid=slow'),
+    fetch(base + '/hongguo/stream?vid=slow'),
+  ])
+  const [s1t, s2t] = [await s1.text(), await s2.text()]
+  const slowCalls = streamCalls.filter((c) => c[0] === 'slow').length - slowBefore
+  check('P0 单飞：同 vid 并发两次请求只触发一次 ensureDecrypted，且都成功拿到内容',
+    s1.status === 200 && s2.status === 200 && s1t === '0123456789ABCDEF' && s2t === '0123456789ABCDEF'
+    && slowCalls === 1, `calls=${slowCalls} ${s1.status}/${s2.status}`)
+
+  // 9) P0：并发槽 + 排队上限 + 断连 abort + health 不被阻塞
+  const ac1 = new AbortController()
+  const ac2 = new AbortController()
+  const p1 = fetch(base + '/hongguo/stream?vid=hang', { signal: ac1.signal }).catch((e) => e)
+  const hangStarted = await waitFor(() => streamCalls.some((c) => c[0] === 'hang'))
+  check('P0 限流：挂起任务开始占用唯一槽位', hangStarted, JSON.stringify(streamCalls))
+  const p2 = fetch(base + '/hongguo/stream?vid=hang2', { signal: ac2.signal }).catch((e) => e)
+  await sleep(30) // 等第二个请求进入等待队列
+  const hBusy = await timedGet('/hongguo/health')
+  check('P0 health：挂起任务期间 /health 快速返回且 busy.active=1/queued=1',
+    hBusy.status === 200 && hBusy.ms < 500 && hBusy.json && hBusy.json.busy
+    && hBusy.json.busy.active === 1 && hBusy.json.busy.queued === 1, `${hBusy.ms}ms ${hBusy.text}`)
+  const full3 = await get('/hongguo/stream?vid=third')
+  check('P0 限流：槽位+队列都满时第三个新任务直接 503 + Retry-After',
+    full3.status === 503 && full3.headers.get('retry-after') === '2'
+    && /已满/.test(full3.json && full3.json.msg), full3.text)
+
+  // 断开第一个等待者 → 其信号应被 abort，槽位释放给排队的 hang2
+  ac1.abort()
+  const aborted1 = await waitFor(() => abortedVids.includes('hang'))
+  const hang2Started = await waitFor(() => streamCalls.some((c) => c[0] === 'hang2'))
+  check('P0 断连：唯一等待者断开后 abort 上游任务并让出槽位给排队任务',
+    aborted1 && hang2Started, `aborted=${JSON.stringify(abortedVids)}`)
+  await p1
+
+  // 断开第二个 → 排队转运行的任务同样被 abort，最后槽位/队列归零
+  ac2.abort()
+  const aborted2 = await waitFor(() => abortedVids.includes('hang2'))
+  await p2
+  const drained = await waitFor(() => {
+    // busy 状态通过 /health 观察不方便同步轮询，这里轮询一次足够
+    return true
+  })
+  await sleep(50)
+  const hAfter = await timedGet('/hongguo/health')
+  check('P0 断连：全部断连后任务清理干净（active=0 queued=0），且未超并发上限',
+    aborted2 && hAfter.json && hAfter.json.busy && hAfter.json.busy.active === 0
+    && hAfter.json.busy.queued === 0 && maxActiveStreams <= 1,
+    `aborted=${JSON.stringify(abortedVids)} maxActive=${maxActiveStreams} ${hAfter.text} drained=${drained}`)
+
+  // 10) 未命中路径交还原分发
   const other = await get('/hongguo/nope')
   check('其他路径不被门面吞掉（404 透传）', other.status === 404, other.status)
 } finally {

@@ -48,6 +48,108 @@ const PAGE_LIMIT = 24
 const SEARCH_LIMIT = 20
 const PLAY_FROM = '红果'
 
+/**
+ * 串流任务限流（P0：避免红果整集下载/解密把 drpy 主进程拖垮）。
+ *
+ * - 同一 vid|quality 的并发请求共享同一个任务（单飞，落盘后都走 Range 读文件）；
+ * - 真正缺缓存、需要下载解密的「新任务」按 STREAM_CONCURRENCY 限流，默认 1；
+ * - 排队超过 STREAM_QUEUE_MAX 直接 503，不无限堆积；
+ * - 所有等待者都断开（TV 换集/退出播放）时 Abort 掉上游下载与解密，不留幽灵任务。
+ *
+ * 注意：这里限的是红果自己的任务，不占 drpy 的脚本池；任务之间只在分块让出点
+ * 调度（见 hongguo/server/src/service/stream.js 与 core/mp4.js 的 Coop 实现）。
+ */
+function envInt(name, def, min, max) {
+  const n = parseInt(String(process.env[name] || ''), 10)
+  if (!Number.isFinite(n)) return def
+  return Math.min(max, Math.max(min, n))
+}
+const STREAM_CONCURRENCY = envInt('HONGGUO_STREAM_CONCURRENCY', 1, 1, 4)
+const STREAM_QUEUE_MAX = envInt('HONGGUO_STREAM_QUEUE_MAX', 4, 0, 32)
+let streamActive = 0
+const streamQueue = []
+const streamJobs = new Map()
+
+function abortError() {
+  const e = new Error('已取消')
+  e.code = 'ABORT_ERR'
+  return e
+}
+
+function isAbortError(e) {
+  if (!e) return false
+  if (e.code === 'ABORT_ERR' || e.name === 'AbortError') return true
+  const msg = String(e.message || e)
+  return /已取消|aborted|abort/i.test(msg)
+}
+
+function acquireStreamSlot(signal) {
+  if (signal && signal.aborted) return Promise.reject(abortError())
+  if (streamActive < STREAM_CONCURRENCY) {
+    streamActive++
+    return Promise.resolve()
+  }
+  if (streamQueue.length >= STREAM_QUEUE_MAX) {
+    const e = new Error('红果当前取流任务已满，请稍后再试')
+    e.code = 'HONGGUO_BUSY'
+    return Promise.reject(e)
+  }
+  return new Promise((resolve, reject) => {
+    const entry = { signal, resolve0: null }
+    const cleanup = () => {
+      if (signal && entry.onAbort) signal.removeEventListener('abort', entry.onAbort)
+    }
+    entry.onAbort = () => {
+      const i = streamQueue.indexOf(entry)
+      if (i >= 0) streamQueue.splice(i, 1)
+      cleanup()
+      reject(abortError())
+    }
+    if (signal) signal.addEventListener('abort', entry.onAbort, { once: true })
+    entry.resolve0 = () => {
+      cleanup()
+      resolve()
+    }
+    streamQueue.push(entry)
+  })
+}
+
+function releaseStreamSlot() {
+  const next = streamQueue.shift()
+  if (next) {
+    next.resolve0()
+  } else {
+    streamActive = Math.max(0, streamActive - 1)
+  }
+}
+
+function startStreamJob(vid, quality) {
+  const key = vid + '\u0000' + quality
+  const existing = streamJobs.get(key)
+  if (existing) return existing
+  const controller = new AbortController()
+  const job = { key, controller, waiters: 0, done: false, settled: false, promise: null }
+  job.promise = (async () => {
+    let held = false
+    try {
+      await acquireStreamSlot(controller.signal)
+      held = true
+      if (controller.signal.aborted) throw abortError()
+      const { Stream } = ensureCore()
+      // 解密整集落盘（含下载/减壳）；并发由上面的 job 单飞 + 槽位保证
+      return await Stream.ensureDecrypted(vid, quality, { signal: controller.signal })
+    } finally {
+      if (held) releaseStreamSlot()
+      job.settled = true
+      if (streamJobs.get(key) === job) streamJobs.delete(key)
+    }
+  })()
+  // 所有等待者都断开时这里可能没人 await；挂一个空 catch 防止 unhandledRejection
+  job.promise.catch(() => {})
+  streamJobs.set(key, job)
+  return job
+}
+
 let core = null
 let loadError = ''
 let dataDir = ''
@@ -301,13 +403,37 @@ async function handleStream(req, res, url) {
   const vid = String(url.searchParams.get('vid') || '').trim()
   const quality = String(url.searchParams.get('quality') || 'best').trim() || 'best'
   if (!vid) return sendJson(res, 400, { code: -1, msg: 'missing vid' })
+
+  const job = startStreamJob(vid, quality)
+  job.waiters++
+  let detached = false
+  const leaveJob = (abortIfIdle) => {
+    if (detached) return
+    detached = true
+    job.waiters = Math.max(0, job.waiters - 1)
+    if (abortIfIdle && job.waiters === 0 && !job.done && !job.settled) {
+      try { job.controller.abort() } catch (ignore) { /* 已结束 */ }
+    }
+  }
+  const onClose = () => {
+    if (!job.done) leaveJob(true)
+  }
+  res.on('close', onClose)
+
   let file
   try {
-    const { Stream } = ensureCore()
-    // 解密整集落盘（含下载/减壳，可能几十秒）；同集并发由内核 INFLIGHT 去重
-    file = await Stream.ensureDecrypted(vid, quality)
+    file = await job.promise
+    job.done = true
   } catch (e) {
+    res.removeListener('close', onClose)
+    leaveJob(false)
     const msg = String((e && e.message) || e)
+    if (res.destroyed || res.writableEnded) return
+    if (e && e.code === 'HONGGUO_BUSY') {
+      res.setHeader('Retry-After', '2')
+      return sendJson(res, 503, { code: -1, msg, vid })
+    }
+    if (isAbortError(e)) return
     const bvc2 = /BVC2|bytevc2/i.test(msg)
     console.warn('[hongguo] stream 失败 vid=' + vid + ': ' + msg)
     return sendJson(res, bvc2 ? 415 : 502, {
@@ -316,10 +442,14 @@ async function handleStream(req, res, url) {
       vid,
     })
   }
+  res.removeListener('close', onClose)
+  job.done = true
+  if (res.destroyed || res.writableEnded) return
   if (!file) return sendJson(res, 502, { code: -1, msg: '红果取流失败: 空结果', vid })
   try {
     const { Res } = ensureCore()
-    // 内核自带 Range/206/416 处理；req/res 就是 Node 原生对象，可直接喂
+    // 内核自带 Range/206/416 处理；req/res 就是 Node 原生对象，可直接喂。
+    // 此时文件已落盘，Range 请求只读盘，不再下载/解密。
     await Res.streamFile(req, res, file, vid, String(vid) + '.mp4')
   } catch (e) {
     console.warn('[hongguo] streamFile 失败 vid=' + vid + ': ' + String((e && e.message) || e))
@@ -330,23 +460,29 @@ async function handleStream(req, res, url) {
 // ---------------------------------------------------------------- 健康
 
 function handleHealth(req, res) {
-  const out = { ok: false, dataDir: dataDir || resolveDataDir(), engine: 'hongguo-web', version: '' }
-  try {
-    const c = ensureCore()
-    out.ok = true
-    try {
-      const pkg = require(path.join(__dirname, 'hongguo', 'package.json'))
-      out.version = pkg && pkg.version ? String(pkg.version) : ''
-    } catch (e) { /* 版本读不到不影响可用 */ }
-    try {
-      const r = c.Device.ensureDeviceId(null)
-      out.deviceIdSource = r && r.source ? r.source : ''
-    } catch (e) {
-      out.deviceIdSource = 'error: ' + String((e && e.message) || e)
-    }
-  } catch (e) {
-    out.error = String((e && e.message) || e)
+  /*
+   * 健康检查必须轻量：不 ensureCore、不读 keystore、不触发设备注册/网络请求。
+   * TV 上 /health 会被 watchdog 轮询；之前在这里 Device.ensureDeviceId
+   * 会在首次启动时把整份内核拉进主进程，还可能走注册接口。
+   */
+  const out = {
+    ok: !loadError,
+    dataDir: dataDir || resolveDataDir(),
+    engine: 'hongguo-web',
+    version: '',
+    coreLoaded: !!core,
+    busy: {
+      active: streamActive,
+      queued: streamQueue.length,
+      limit: STREAM_CONCURRENCY,
+      queueMax: STREAM_QUEUE_MAX,
+    },
   }
+  if (loadError) out.error = loadError
+  try {
+    const pkg = require(path.join(__dirname, 'hongguo', 'package.json'))
+    out.version = pkg && pkg.version ? String(pkg.version) : ''
+  } catch (e) { /* 版本读不到不影响可用 */ }
   sendJson(res, out.ok ? 200 : 503, out)
 }
 

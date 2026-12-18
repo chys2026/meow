@@ -591,18 +591,21 @@ node 模块）。
 
 | 层 | 文件 / 符号 | 说明 |
 | --- | --- | --- |
-| 上游内核 | `server/drpy/hongguo/**`（23 文件）+ `UPSTREAM.md` | 零第三方依赖，只用 Node 内置模块；无 `child_process`。唯一补丁：`core/keystore.js` 的 `KEYS_FILE` 认 `HONGGUO_DATA_DIR` |
-| 门面 | `server/drpy/hongguo-cms.js`；`server.js` 在 POST 分发前调用 | `GET /hongguo/cms`（`ac=list/detail` + `wd`）、`GET /hongguo/stream?vid=&quality=`（Range/206/416）、`GET /hongguo/health`；不校验 `DRPY_TOKEN`（只读、只收 `vid` 不收任意 URL，与 `/health` 同级公开面） |
-| 后端路由 | `ApiServer.java`：`BUILTIN_CMS`（`红果→/hongguo/cms`）、`isBuiltinCmsSite()` / `builtinCmsBase()` | 无配置 override 时 `sitesJson` 输出 `api:"builtin:hongguo"`；`siteVisible/siteImplemented` 恒真；`callInner` 把 `directApi` 指到 Node 运行时，缺 Node 时回可操作提示 |
-| SSRF 与超时 | `ApiServer.java`：`isRuntimeOwnUrl()`、`handleStreamInner()`、`handleTranscode()`；`CmsSource.READ_MS` 6s→8s | 仅对「scheme+host+port 精确等于运行时基址」的 URL 放行回环（不做前缀/端口段放行）；运行时自有流首包等头 300s、正文 120s（门面要先整集下载+解密+减壳才回头，20s 会掐死） |
+| 上游内核 | `server/drpy/hongguo/**`（23 文件）+ `UPSTREAM.md` | 零第三方依赖，只用 Node 内置模块；无 `child_process`。补丁：`core/keystore.js` 的 `KEYS_FILE` 认 `HONGGUO_DATA_DIR`；`util/http.js` 新增流式下载 `downloadToFile`（不把整集缓冲进堆）；`core/mp4.js` 新增 `decryptTrackCoop` / 异步协作式 `stripEncryption`（分块拷贝 + 每 ~6ms 让出事件循环 + AbortSignal）；`service/stream.js` 接流式落盘、协作解密/减壳、abort 清理半成品 |
+| 门面 | `server/drpy/hongguo-cms.js`；`server.js` 在 POST 分发前调用 | `GET /hongguo/cms`（`ac=list/detail` + `wd`）、`GET /hongguo/stream?vid=&quality=`（Range/206/416）、`GET /hongguo/health`（轻量：不 ensureCore/不碰 keystore/不注册设备，只回报 `coreLoaded/version/busy`）；不校验 `DRPY_TOKEN`（只读、只收 `vid` 不收任意 URL，与 `/health` 同级公开面） |
+| 流保护（P0） | `hongguo-cms.js` 顶部串流任务池 | 同 `vid|quality` 单飞共享任务；新任务按 `HONGGUO_STREAM_CONCURRENCY`（默认 1，1..4）限流；排队上限 `HONGGUO_STREAM_QUEUE_MAX`（默认 4，0..32），满则 503 + `Retry-After: 2`；同一任务全部等待者断开（换集/退出）才 Abort 上游下载/解密并清理半成品；落盘后 Range 只读盘 |
+| 后端路由 | `ApiServer.java`：`BUILTIN_CMS`（`红果→/hongguo/cms`）、`isBuiltinCmsSite()` / `builtinCmsBase()` | 无配置 override 时 `sitesJson` 输出 `api:"builtin:hongguo"`；`siteVisible/siteImplemented` 恒真；`callInner` 把 `directApi` 指到 Node 运行时，缺 Node 时回可操作提示；`sitesJson` 稳定排序 **豆瓣→内置源（红果）→其余**；前端 `stores/app.ts` `sortedSites` 同样把内置源固定紧跟豆瓣第二（导入多源/包排序后也不变） |
+| SSRF 与超时 | `ApiServer.java`：`isRuntimeOwnUrl()`、`handleStreamInner()`、`handleTranscode()`；`CmsSource.invoke(...,readMs)` + `READ_MS_OVERRIDE` | 仅对「scheme+host+port 精确等于运行时基址且路径以 `/hongguo/` 开头」的 URL 放行回环（不放行 drpy 其他回环端点）；运行时自有流首包等头 300s、正文 120s；`CmsSource.READ_MS` 恢复 6s，仅内置源经重载按调用传 `BUILTIN_CMS_READ_MS=15s`（不拖慢普通采集站） |
 | 数据目录 | 显式 `HONGGUO_DATA_DIR`；未设时门面按 `MEOW_DRPY_STATE/PARKRT_SOURCES/HGXRT_STATE/HPPRT_STATE` 同级 `hongguo/` 推出 | PC 插件 manifest：`{appData}/data/hongguo`；Docker：`/data/hongguo`（compose 挂卷）；TV：`files/gateway/hongguo`；iOS：`Documents/gateway/hongguo`。必须持久，否则丢 device_id 触发上游重注册频控 |
 | 各端路由 | TV `GatewayServer.ensureDrpyRuntime` 写 `policy.drpyRuntimeAddr`；iOS `NodeBridge.writeEngineRuntimes` 增加写 `drpyRuntimeAddr` | iOS 的 `policy.jsRuntime` 可能被对齐到 pyrt（19331），不写 `drpyRuntimeAddr` 时门面和流地址放行都会打错/被拒 |
-| 打包 | `deploy/payloads/drpy.json`、`drpy.manifest.json`（0.2.0）、`Dockerfile.drpy`、TV `build-drpy-payload.ps1` + 重打 zip、iOS `prepare-drpy-payload.sh` | 各处整目录打包并断言 `hongguo-cms.js` + 内核入口 |
-| 测试 | `server/drpy/tests/hongguo.test.mjs`（22 条离线金标，已进 `npm test`） | 桩 client/stream + 真 Res/Device/keystore：列表/probe/翻页/搜索/详情/Range/415/502/400/health/keystore 落盘位置 |
+| 打包 | `deploy/payloads/drpy.json`、`drpy.manifest.json`（0.2.1）、`Dockerfile.drpy`、TV `build-drpy-payload.ps1` + 重打 zip、iOS `prepare-drpy-payload.sh` | 各处整目录打包并断言 `hongguo-cms.js` + 内核入口 |
+| 测试 | `server/drpy/tests/hongguo.test.mjs`（31 条离线金标，已进 `npm test`） | 桩 client/stream + 真 Res/Device/keystore：列表/probe/翻页/搜索/详情/Range/415/502/400/轻量 health/keystore 落盘位置/P0 单飞/并发排队 503/断连 abort/health 不被阻塞 |
 
 ### 11.2 已实测（2026-12-18）
 
-* 离线 `node tests/hongguo.test.mjs`：22 passed / 0 failed。
+* 离线 `node tests/hongguo.test.mjs`：31 passed / 0 failed（含 P0：轻量 health 不加载内核、同 vid 单飞、并发槽+队列满 503、等待者断开 abort 上游任务并让出槽位、挂起任务期间 /health 快速响应）。
+* P0 模块级实测：`downloadToFile` 1MB 整包/302 重定向/中途 abort 后临时文件清理通过；`decryptTrackCoop` 预取消抛 `ABORT_ERR`；`stripEncryption` 异常布局回落 false。
+* P0 真实网络端到端（门面独立起服务，`/hongguo/cms` 搜「凤影昭昭」→详情 60 集→首集 `/hongguo/stream` Range 0-4095）：**206 / 4096B / `bytes 0-4095/12575268`**（1.79s，流式下载+协作解密+减壳全通）。
 * 真实网络 + 真实 Java ApiServer（drpy 19397、Java 19877，env `MEOW_JS_RUNTIME/MEOW_DRPY_RUNTIME`）：
   `/api/sites` 出现 `{"name":"红果短剧","api":"builtin:hongguo","key":"红果"}`；
   `home` 1.14s（6 分类）；`category latest:short_play` 24 条（命中缓存 18ms）；
@@ -610,14 +613,19 @@ node 模块）。
   `http://127.0.0.1:19397/hongguo/stream?vid=…`）；`play` 8ms；再经
   `/api/proxy/stream?url=…` + `Range: bytes=0-2047` 返回 **206 / 2048B /
   Content-Range: bytes 0-2047/6039301**（3.75s，解密+减壳+串流全通）。
-* 注：上游 `search` 实测 2–5s，`CmsSource.READ_MS=8s` 对 TV 弱机仍偏紧；门面仍有
-  列表/详情短缓存（`HONGGUO_CACHE_MAX_FILES=8`）。
+* 注：上游 `search` 实测 2–5s；P0 起 `CmsSource.READ_MS` 默认恢复 6s，仅内置源按调用用 15s 读超时（`BUILTIN_CMS_READ_MS`），TV 弱机余量更足且不拖慢普通采集站。门面仍有列表/详情短缓存（`HONGGUO_CACHE_MAX_FILES=8`）。
 * TV 真机（`.78`，Android 16 / SM-S9210，release 1.5.14 APK，2026-12-18）：
   端内网关 `/api/sites` 含 `红果|builtin:hongguo|unsupported=false`；
   `/api/红果/home` 4.60s、`category` 18ms/24 条、`search 重生` 4.82s/20 条、
   `detail` 0.74s/1000 集、`play` 5ms、`/api/proxy/stream` Range **206 / 2048B /
   6039301B**（11.84s）；UI 站点下拉出现「红果短剧」，切站后首页、60 集详情页、
   点击「立即播放」出画面且逐帧推进正常。
+* TV 真机复验 P0（同上 `.78`，重打并覆盖安装 release APK）：
+  `/api/sites` 顺序 **Douban(豆瓣) → 红果(红果短剧/builtin:hongguo)**（红果 index=1）；
+  端内 Node 门面 `/hongguo/health` 返回 `coreLoaded:true, busy:{active:0,queued:0,limit:1,queueMax:4}`；
+  `/api/红果/home` 恢复 6 个分类 tab（首次紧贴启动时可能命中 60s 失败短缓存，过期后恢复）；
+  新集（第 2 集，未缓存）直连 `/hongguo/stream` Range 0-2047 → **206 / 2048B /
+  `bytes 0-2047/11952236`**（3.23s，TV 弱机上新流式下载+协作解密+减壳全通）。
 * TV 踩坑（已修）：启动预热 `siteKeysForWarmup` 把内置红果也拿去 `instance()`，
   导致 `/api/sites` 被标 `unsupported`（`cannot load spider 红果`）。现在
   `siteKeysForWarmup` / `warmInstance` / `computeUnsupportedReasons` 均跳过内置源。

@@ -737,6 +737,55 @@ function decryptTrack(bufOrStore, track, keyHex, baseIvHex) {
   return new DecryptResult(done, track.sampleCount);
 }
 
+/** [Meow patch] 取消错误（与上层 facade 约定的 ABORT_ERR）。 */
+function abortError() {
+  const e = new Error('已取消');
+  e.code = 'ABORT_ERR';
+  return e;
+}
+
+/**
+ * [Meow patch] decryptTrack 的协作式异步版：逐样本解密不变，但每 ~6ms 让出事件循环
+ * （setImmediate）并检查 AbortSignal，避免长剧集/弱机上一次性占满 drpy 主线程。
+ */
+async function decryptTrackCoop(bufOrStore, track, keyHex, baseIvHex, opts) {
+  const store = asStore(bufOrStore);
+  const key = Crypto.unhex(keyHex);
+  if (key.length !== 16) throw new Error('content key 长度非法');
+  const hasIvs = track.ivs != null && track.ivs.length > 0;
+  if (!hasIvs && baseIvHex == null) {
+    throw new Error('该轨既无逐样本 IV 也无 base_iv，无法解密');
+  }
+  const signal = opts && opts.signal;
+  const yieldLoop = () => new Promise((resolve) => setImmediate(resolve));
+  const storeLen = store.length();
+  let done = 0;
+  let lastYield = Date.now();
+  for (let i = 0; i < track.sampleCount; i++) {
+    if ((i & 15) === 0) {
+      if (signal && signal.aborted) throw abortError();
+      const now = Date.now();
+      if (now - lastYield >= 6) {
+        await yieldLoop();
+        lastYield = Date.now();
+        if (signal && signal.aborted) throw abortError();
+      }
+    }
+    const off = track.offsets[i];
+    const size = track.sizes[i];
+    if (size == null || size <= 0) continue;
+    if (off < 0 || off + size > storeLen) continue;
+    const counter = counterFor(track, baseIvHex, i);
+    const sample = store.read(off, size);
+    const plain = Crypto.aes128Ctr(key, counter, sample);
+    // AES-CTR 长度守恒：plain.length == size，原地覆写同一区间
+    store.write(off, plain);
+    done++;
+  }
+  if (signal && signal.aborted) throw abortError();
+  return new DecryptResult(done, track.sampleCount);
+}
+
 /** 取该轨的 base_iv 候选（16 位 hex = 计数器高 64 位）。 */
 function trackBaseIvCandidates(track) {
   const out = [];
@@ -889,10 +938,12 @@ function entryFixedHeader(type) {
  *
  * @returns {boolean} true 表示 out 已写好且通过自校验（盒链完整、加密信令除净）
  */
-function stripEncryption(inPath, outPath) {
+/** [Meow patch] 协作式异步减壳：大文件拷贝分块让出事件循环，支持 AbortSignal；ABORT_ERR 不吞。 */
+async function stripEncryption(inPath, outPath, opts) {
   try {
-    return strip0(inPath, outPath);
-  } catch (ignore) {
+    return await strip0(inPath, outPath, opts);
+  } catch (e) {
+    if (e && e.code === 'ABORT_ERR') throw e;
     // 任何意外都视为「布局不符」，交由调用方处理
     return false;
   }
@@ -1116,7 +1167,7 @@ function normalizeByteVc2(file) {
   }
 }
 
-function strip0(inPath, outPath) {
+async function strip0(inPath, outPath, opts) {
   const fileLen = fs.statSync(inPath).size;
   if (fileLen < 16) return false;
 
@@ -1225,7 +1276,7 @@ function strip0(inPath, outPath) {
         copied = r[1];
       }
       fs.writeSync(outFd, head, copied, headLen - copied);
-      copyFdRange(fd, mdatPayload, outFd, fileLen - mdatPayload);
+      await copyFdRangeCoop(fd, mdatPayload, outFd, fileLen - mdatPayload, opts);
     } finally {
       fs.closeSync(outFd);
     }
@@ -1447,6 +1498,33 @@ function copyFdRange(srcFd, srcOff, dstFd, length) {
   }
 }
 
+/** [Meow patch] copyFdRange 的协作版：256KB 块 + 每 ~6ms 让出 + AbortSignal 检查。 */
+async function copyFdRangeCoop(srcFd, srcOff, dstFd, length, opts) {
+  const signal = opts && opts.signal;
+  const buf = Buffer.alloc(256 * 1024);
+  let left = length;
+  let pos = srcOff;
+  let lastYield = Date.now();
+  while (left > 0) {
+    if (signal && signal.aborted) throw abortError();
+    const want = Math.min(buf.length, left);
+    const n = fs.readSync(srcFd, buf, 0, want, pos);
+    if (n <= 0) throw new Error('源文件在读流中提前结束');
+    let written = 0;
+    while (written < n) {
+      written += fs.writeSync(dstFd, buf, written, n - written);
+    }
+    left -= n;
+    pos += n;
+    const now = Date.now();
+    if (now - lastYield >= 6) {
+      await new Promise((resolve) => setImmediate(resolve));
+      lastYield = Date.now();
+    }
+  }
+  if (signal && signal.aborted) throw abortError();
+}
+
 /** Buffer 内置大端读法。 */
 function u32b(b, p) {
   return b.readUInt32BE(p);
@@ -1470,7 +1548,7 @@ module.exports = {
   analyzeEncryptedTracks,
   findMoov,
   ivToCounter, ctrCounter, counterFor,
-  decryptTrack, trackBaseIvCandidates, avccSelfOk, pickProbeIndices, verifyVideoIv,
+  decryptTrack, decryptTrackCoop, trackBaseIvCandidates, avccSelfOk, pickProbeIndices, verifyVideoIv,
   stripEncryption,
   normalizeByteVc2,
   ByteView, RafStore, FileHeadReader,

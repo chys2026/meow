@@ -9,6 +9,7 @@
  */
 const http = require('http');
 const https = require('https');
+const fs = require('fs');
 const { URL } = require('url');
 
 /** 响应结果。 */
@@ -38,6 +39,112 @@ class Resp {
 function send(req) {
   const follow = req.followRedirect !== false;
   return sendOnce(req, follow ? 5 : 0);
+}
+
+function abortError() {
+  const e = new Error('已取消');
+  e.code = 'ABORT_ERR';
+  return e;
+}
+
+/**
+ * 流式下载到文件（[Meow patch] 用于整集视频，避免 send() 把整个 mp4 缓存在堆里）。
+ * 支持重定向、超时、AbortSignal；失败/取消时清理目标文件。resolve { status, bytes, headers }。
+ */
+function downloadToFile(req, dest) {
+  const follow = req.followRedirect !== false;
+  return fileOnce(req, follow ? 5 : 0, dest);
+}
+
+function fileOnce(req, redirectsLeft, dest) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(req.url);
+    } catch (e) {
+      reject(new Error('非法 URL: ' + req.url));
+      return;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      reject(new Error('仅支持 http/https，当前协议不支持：' + req.url));
+      return;
+    }
+    const signal = req.signal;
+    if (signal && signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    const mod = u.protocol === 'https:' ? https : http;
+    const headers = Object.assign({}, req.headers || {});
+    let settled = false;
+    let r = null;
+    let resRef = null;
+    let ws = null;
+    const cleanup = () => {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) {
+        try { if (ws) ws.destroy(); } catch (ignore) { /* 忽略 */ }
+        try { fs.unlinkSync(dest); } catch (ignore) { /* 忽略 */ }
+        reject(err);
+      } else {
+        resolve(value);
+      }
+    };
+    const onAbort = () => {
+      const e = abortError();
+      try { if (r) r.destroy(e); } catch (ignore) { /* 忽略 */ }
+      try { if (resRef) resRef.destroy(e); } catch (ignore) { /* 忽略 */ }
+      finish(e);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    r = mod.request(u, {
+      method: 'GET',
+      headers,
+      timeout: req.timeoutMs || 30000,
+    }, (res) => {
+      resRef = res;
+      const status = res.statusCode || 0;
+      const loc = res.headers.location;
+      if (redirectsLeft > 0 && status >= 300 && status < 400 && loc) {
+        res.resume();
+        let nextUrl;
+        try {
+          nextUrl = new URL(loc, u).toString();
+        } catch (e) {
+          finish(e);
+          return;
+        }
+        settled = true;
+        cleanup();
+        fileOnce({ ...req, method: 'GET', url: nextUrl }, redirectsLeft - 1, dest).then(resolve, reject);
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        res.resume();
+        finish(new Error('下载失败 HTTP ' + status));
+        return;
+      }
+      let bytes = 0;
+      res.on('data', (c) => { bytes += c.length; });
+      res.on('error', (e) => finish(e));
+      ws = fs.createWriteStream(dest);
+      ws.on('error', (e) => {
+        try { res.destroy(); } catch (ignore) { /* 忽略 */ }
+        finish(e);
+      });
+      ws.on('finish', () => finish(null, { status, bytes, headers: res.headers }));
+      res.pipe(ws);
+    });
+    r.on('timeout', () => r.destroy(new Error('请求超时')));
+    r.on('error', (e) => finish(e));
+    r.end();
+  });
 }
 
 function sendOnce(req, redirectsLeft) {
@@ -128,4 +235,4 @@ function splitCsv(v) {
   return out;
 }
 
-module.exports = { Resp, send, urldecode, parseQuery, splitCsv };
+module.exports = { Resp, send, downloadToFile, urldecode, parseQuery, splitCsv };

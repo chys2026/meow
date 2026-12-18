@@ -105,6 +105,8 @@ public class ApiServer {
      * drpy 插件，TV/iOS 走端内 node 模块（同一份 server/drpy 载荷）。
      */
     private static final Map<String, String> BUILTIN_CMS = new HashMap<>();
+    /** 内置源走本机 Node 门面（签名+分页聚合），单独给更长读超时，不拖慢普通采集站。 */
+    private static final int BUILTIN_CMS_READ_MS = 15_000;
     static {
         BUILTIN_CMS.put("红果", "/hongguo/cms");
         SITES.put("Douban", "豆瓣");
@@ -4194,7 +4196,8 @@ public class ApiServer {
                 return new JSONObject().put("code", -1).put("msg", msg).toString();
             }
             if (directApi != null && directApi.startsWith("http") && !isScriptApi(directApi)) {
-                String out = sources.CmsSource.invoke(directApi, action, body);
+                String out = sources.CmsSource.invoke(directApi, action, body,
+                        builtinCms ? BUILTIN_CMS_READ_MS : 0);
                 if (out == null) out = emptyFallback(action, "");
                 long cost = System.currentTimeMillis() - t0;
                 boolean ok = !isErrorPayload(out);
@@ -7302,6 +7305,9 @@ public class ApiServer {
             String host = u.getHost();
             if (scheme == null || host == null) return false;
             if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+            // 只放行内置红果门面路径，避免回环 Node 运行时的其他端点（drpy 代理等）被借道 SSRF
+            String ownPath = u.normalize().getPath();
+            if (ownPath == null || !ownPath.startsWith("/hongguo/")) return false;
             int port = u.getPort();
             if (port < 0) port = "https".equalsIgnoreCase(scheme) ? 443 : 80;
             String[] cands = new String[]{
@@ -7385,6 +7391,13 @@ public class ApiServer {
 
     private static boolean isBuiltinCmsSite(String key) {
         return key != null && BUILTIN_CMS.containsKey(key);
+    }
+
+    /** 站点稳定排序权重：豆瓣 0，内置源 1，其余 2（见 sitesJson）。 */
+    private static int siteOrderRank(String key, String name) {
+        if ("Douban".equalsIgnoreCase(key) || "豆瓣".equals(name)) return 0;
+        if (isBuiltinCmsSite(key)) return 1;
+        return 2;
     }
 
     /**
@@ -22858,7 +22871,12 @@ public class ApiServer {
     private static String sitesJson(boolean includePending) throws Exception {
         JSONArray arr = new JSONArray();
         JSONObject packs = configTables().optJSONObject("_packs");
-        for (Map.Entry<String, String> e : SITES.entrySet()) {
+        // 显式稳定排序：豆瓣第一 → 内置源（红果）紧跟第二 → 其余按配置原序（稳定排序保留原相对顺序）。
+        // 这样无论用户导入多少源、源顺序如何变化，/api/sites 始终是 豆瓣→红果→其他。
+        java.util.List<Map.Entry<String, String>> ordered = new java.util.ArrayList<>(SITES.entrySet());
+        ordered.sort((a, b) -> Integer.compare(siteOrderRank(a.getKey(), a.getValue()),
+                siteOrderRank(b.getKey(), b.getValue())));
+        for (Map.Entry<String, String> e : ordered) {
             // 空壳里默认表有 44 个名字，但没有 jar 的站不能当“可用源”下发；
             // 有配置时，基线里没进配置的默认站也不再下发（见 siteVisible）
             if (!siteVisible(e.getKey())) continue;

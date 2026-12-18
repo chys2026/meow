@@ -63,27 +63,47 @@ async function videoTrack(vid, quality, opts) {
 
 // ==================== 下载 ====================
 
-/** 带临时文件的下载（失败自动清理），返回写入的字节数。 */
-async function download(url, dest) {
+/** [Meow patch] 取消错误，统一 code='ABORT_ERR' 供门面识别。 */
+function abortErr() {
+  const e = new Error('已取消');
+  e.code = 'ABORT_ERR';
+  return e;
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) throw abortErr();
+}
+
+/** 带临时文件的下载（失败自动清理），返回写入的字节数。流式落盘，不把整集缓存在堆里。 */
+async function download(url, dest, opts) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const tmp = dest + '.part';
-  const res = await Http.send({
-    url,
-    method: 'GET',
-    timeoutMs: 120000,
-    headers: { 'user-agent': 'Mozilla/5.0' },
-  });
-  if (res.status >= 400) {
-    throw new Error('下载失败 HTTP ' + res.status);
-  }
+  const signal = opts && opts.signal;
+  throwIfAborted(signal);
+  let res;
   try {
-    fs.writeFileSync(tmp, res.body);
+    res = await Http.downloadToFile({
+      url,
+      method: 'GET',
+      timeoutMs: 120000,
+      headers: { 'user-agent': 'Mozilla/5.0' },
+      signal,
+    }, tmp);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (ignore) { /* 忽略 */ }
+    if (signal && signal.aborted) throw abortErr();
     throw e;
   }
+  if (signal && signal.aborted) {
+    try { fs.unlinkSync(tmp); } catch (ignore) { /* 忽略 */ }
+    throw abortErr();
+  }
+  if (res.status >= 400) {
+    try { fs.unlinkSync(tmp); } catch (ignore) { /* 忽略 */ }
+    throw new Error('下载失败 HTTP ' + res.status);
+  }
   fs.renameSync(tmp, dest);
-  return res.body.length;
+  return res.bytes;
 }
 
 // ==================== 离线解密 ====================
@@ -110,7 +130,9 @@ class DecryptOut {
  *
  * @returns {Promise<DecryptOut>}
  */
-async function offlineDecrypt(spadeAB64, ctPath, outPath) {
+async function offlineDecrypt(spadeAB64, ctPath, outPath, opts) {
+  const signal = opts && opts.signal;
+  throwIfAborted(signal);
   const sp = Spade.spadeToKey(spadeAB64, 0);
   const key = sp.key;
   if (!Spade.isValidKey(key)) {
@@ -147,10 +169,13 @@ async function offlineDecrypt(spadeAB64, ctPath, outPath) {
   // ---- 2. 复制密文到 outPath（同路径时跳过：调用方已直接落在 outPath）----
   // fs.copyFileSync 由内核完成复制，无需手写 64KB 循环。
   if (ctPath !== outPath) fs.copyFileSync(ctPath, outPath);
+  // 让出一次事件循环，避免复制大文件后立即进入解密阻塞请求处理
+  await new Promise((resolve) => setImmediate(resolve));
+  throwIfAborted(signal);
 
   // ---- 3. 逐样本原地解密 ----
   let decrypted = 0;
-  // 样本缓冲取 256KB：足够覆盖绝大多数样本，又不会让并发时堆占用膨胀
+  // 样本缓冲取 256KB：足够覆盖大多数样本，又不会让并发时堆占用膨胀
   const out = fs.openSync(outPath, 'r+');
   try {
     const store = new Mp4.RafStore(out, 256 * 1024);
@@ -164,6 +189,7 @@ async function offlineDecrypt(spadeAB64, ctPath, outPath) {
     }
 
     for (const t of analysis.tracks) {
+      throwIfAborted(signal);
       // 每条轨用各自的逐样本 IV；缺失时才回退到该轨的 base_iv
       let iv;
       if (t === video) {
@@ -172,15 +198,20 @@ async function offlineDecrypt(spadeAB64, ctPath, outPath) {
         const tc = Mp4.trackBaseIvCandidates(t);
         iv = tc.length === 0 ? vIv : tc[0];
       }
-      decrypted += Mp4.decryptTrack(store, t, key, iv).decrypted;
+      const r = await Mp4.decryptTrackCoop(store, t, key, iv, { signal });
+      decrypted += r.decrypted;
     }
   } finally {
     fs.closeSync(out);
   }
+  throwIfAborted(signal);
+  // 让出一次事件循环，再做减壳/收尾
+  await new Promise((resolve) => setImmediate(resolve));
+  throwIfAborted(signal);
 
   // 生成可播放成品：纯 JS 减壳。减壳失败时保留已解密的原始容器（raw），
   // 调用方按 raw 返回（内容仍是明文，只是还带着 CENC 信令）。
-  const playable = toPlayable(outPath);
+  const playable = await toPlayable(outPath, opts);
 
   return new DecryptOut(playable, key, decrypted, outSize);
 }
@@ -207,7 +238,8 @@ function deleteQuietly(f) {
  * @returns {string|null} 成品路径；减壳不适用时返回 null，
  *   由调用方保留已解密的 raw 文件。
  */
-function toPlayable(rawPath) {
+async function toPlayable(rawPath, opts) {
+  const signal = opts && opts.signal;
   const name = path.basename(rawPath);
   const dir = path.dirname(rawPath);
   // 对齐 Node 的 path.parse().name：先剥掉最后一段扩展名，再剥 .raw 段。
@@ -221,7 +253,13 @@ function toPlayable(rawPath) {
   const out = path.join(dir, stem + '.play.mp4');
 
   try {
-    if (Mp4.stripEncryption(rawPath, out)) {
+    throwIfAborted(signal);
+    if (await Mp4.stripEncryption(rawPath, out, opts)) {
+      // 取消可能在拷贝刚结束、准备校验时到达：保留 raw 也视为未完成
+      if (signal && signal.aborted) {
+        deleteQuietly(out);
+        throw abortErr();
+      }
       deleteQuietly(rawPath);
       // BVC2 片源：码流本身是标准 VVC，只是标签私有。顺手改写容器标签，
       // 让 ffmpeg / VLC 4 / mpv 这些标准解析器也能打开（详见 mp4.js）。
@@ -234,9 +272,18 @@ function toPlayable(rawPath) {
       }
       return out;
     }
+    if (signal && signal.aborted) {
+      deleteQuietly(out);
+      throw abortErr();
+    }
     Log.warn('减壳不适用（布局超出支持范围）：' + name
       + '，本集保留 .raw.mp4 —— 内容已解密，但 CENC 信令未除，可能无法直接播放');
   } catch (e) {
+    // 取消必须上抛，不能被当成「减壳失败」回退 raw（半成品会被误当缓存命中）
+    if (e && e.code === 'ABORT_ERR') {
+      deleteQuietly(out);
+      throw e;
+    }
     Log.warn('减壳异常（' + name + '）：' + errMsg(e));
   }
   // 失败时可能已写出半成品（selfcheck 不过关的那份），必须清掉，
@@ -445,6 +492,8 @@ async function prewarm(vid, quality) {
 
 /** 确保某集已解密并落盘缓存，返回可播放 mp4 路径。 */
 async function ensureDecrypted(vid, quality, opts) {
+  const signal = opts && opts.signal;
+  throwIfAborted(signal);
   fs.mkdirSync(cacheDir(), { recursive: true });
   const p = cachePaths(vid, quality);
   const allowBvc2 = !!(opts && opts.allowBvc2);
@@ -468,7 +517,7 @@ async function ensureDecrypted(vid, quality, opts) {
   if (hit !== null) {
     // 只有残留的 raw（缺 play 成品）才需要补做一次减壳
     if (hit !== p.raw) return hit;
-    const r = toPlayable(p.raw);
+    const r = await toPlayable(p.raw, opts);
     if (r !== null) return r;
   }
 
@@ -480,28 +529,45 @@ async function ensureDecrypted(vid, quality, opts) {
   if (exist !== undefined) return exist; // 同集并发只解一次
 
   const task = (async () => {
+    throwIfAborted(signal);
     const again = usableCache();
     if (again !== null && again !== p.raw) return again;
 
-    const t = await videoTrack(vid, quality, opts);
-    if (t === null || t === undefined || t.url === null
-        || t.url === undefined || t.url === '') {
-      throw new Error('无直链 / video_model');
-    }
-    if (!t.encrypt) {
-      await download(t.url, p.out);
+    let startedWrite = false;
+    try {
+      const t = await videoTrack(vid, quality, opts);
+      throwIfAborted(signal);
+      if (t === null || t === undefined || t.url === null
+          || t.url === undefined || t.url === '') {
+        throw new Error('无直链 / video_model');
+      }
+      if (!t.encrypt) {
+        await download(t.url, p.out, opts);
+        startedWrite = true;
+        pruneCache();
+        return p.out;
+      }
+      // 密文直接落在 raw 路径：offlineDecrypt 原地解密后原地减壳，
+      // 省去旧实现里 .enc -> raw 的那次整文件拷贝（13MB/集的纯浪费）。
+      await download(t.url, p.raw, opts);
+      startedWrite = true;
+      const r = await offlineDecrypt(t.spadeA, p.raw, p.raw, opts);
+      throwIfAborted(signal);
+      // 减壳成功时返回 .play.mp4，失败时回退 raw
+      const res = (r.path !== null && r.path !== undefined) ? r.path : p.raw;
+      // 落盘完成后再清理：此时 play/raw 已是成品，不会误删半成品
       pruneCache();
-      return p.out;
+      return res;
+    } catch (e) {
+      // 取消/失败：清掉本次产生的半成品，避免下次 cachedPath 命中坏文件
+      if (startedWrite || (e && e.code === 'ABORT_ERR')) {
+        deleteQuietly(p.raw);
+        deleteQuietly(p.play);
+        deleteQuietly(p.out);
+        try { fs.unlinkSync(p.raw + '.part'); } catch (ignore) { /* 忽略 */ }
+      }
+      throw e;
     }
-    // 密文直接落在 raw 路径：offlineDecrypt 原地解密后原地减壳，
-    // 省去旧实现里 .enc -> raw 的那次整文件拷贝（13MB/集的纯浪费）。
-    await download(t.url, p.raw);
-    const r = await offlineDecrypt(t.spadeA, p.raw, p.raw);
-    // 减壳成功时返回 .play.mp4，失败时回退 raw
-    const res = (r.path !== null && r.path !== undefined) ? r.path : p.raw;
-    // 落盘完成后再清理：此时 play/raw 已是成品，不会误删半成品
-    pruneCache();
-    return res;
   })();
   INFLIGHT.set(outKey, task);
   try {

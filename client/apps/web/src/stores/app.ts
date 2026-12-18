@@ -110,6 +110,13 @@ export const useAppStore = defineStore('app', {
         if (a.key === 'Douban' && b.key !== 'Douban') return -1
         if (b.key === 'Douban' && a.key !== 'Douban') return 1
         /*
+         * 内置源（红果）固定紧跟豆瓣排第二（用户 2026-12-18 口径）：
+         * 不参与包排序/健康沉底，导入再多源也保证下拉里 豆瓣→红果→其他。
+         */
+        const aBuiltin = a.api?.startsWith('builtin:') || a.key === '红果'
+        const bBuiltin = b.api?.startsWith('builtin:') || b.key === '红果'
+        if (aBuiltin !== bBuiltin) return aBuiltin ? -1 : 1
+        /*
          * 多包：基础包（无 packOrder）在前，追加包按追加顺序（1、2…）；
          * 同包内再按健康/ext/名称排。
          */

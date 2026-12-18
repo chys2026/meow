@@ -43,11 +43,12 @@ public final class CmsSource {
                     + "Chrome/120.0.0.0 Safari/537.36";
     private static final int CONNECT_MS = 3_000;
     /**
-     * 读超时 6s → 8s（2026-12-18）：内置红果源的苹果 CMS 门面在 Node 里做
-     * 签名请求 + 分页聚合，实测搜索/榜单 2~5s（TV 弱机更慢），6s 会偶发把
-     * 正常返回掐成空列表；对死站最多多等 2s（失败有 60s 短缓存）。
+     * 默认读超时 6s。内置红果源走本机 Node 门面（签名请求 + 分页聚合），
+     * 由 ApiServer 按调用传更长的读超时（ThreadLocal override，如 15s），
+     * 不再把全局超时抬高拖慢普通采集站失败等待。
      */
-    private static final int READ_MS = 8_000;
+    private static final int READ_MS = 6_000;
+    private static final ThreadLocal<Integer> READ_MS_OVERRIDE = new ThreadLocal<>();
     /** 首页/能力探测缓存：同一个站 10 分钟内不重复探 */
     private static final long TTL_MS = 10 * 60 * 1000L;
     /** 失败缓存：只挡"同一个站连点几次"，不长期掩盖源站恢复 */
@@ -108,6 +109,20 @@ public final class CmsSource {
      *         由 {@code call()} 走空结构兜底，不能变成 500
      */
     public static String invoke(String apiBase, String action, String body) {
+        return invoke(apiBase, action, body, 0);
+    }
+
+    /** 重载：readMs &gt; 0 时仅本次调用使用该读超时（内置红果源用）。 */
+    public static String invoke(String apiBase, String action, String body, int readMs) {
+        if (readMs > 0) READ_MS_OVERRIDE.set(readMs);
+        try {
+            return invokeInner(apiBase, action, body);
+        } finally {
+            READ_MS_OVERRIDE.remove();
+        }
+    }
+
+    private static String invokeInner(String apiBase, String action, String body) {
         if (apiBase == null || apiBase.isEmpty()) return null;
         String base = normalize(apiBase);
         JSONObject b = new JSONObject();
@@ -466,7 +481,8 @@ public final class CmsSource {
             URL u = new URL(base + "/?" + query);
             c = (HttpURLConnection) core.Outbound.open(u);
             c.setConnectTimeout(CONNECT_MS);
-            c.setReadTimeout(READ_MS);
+            Integer readOverride = READ_MS_OVERRIDE.get();
+            c.setReadTimeout(readOverride != null && readOverride > 0 ? readOverride : READ_MS);
             c.setRequestProperty("User-Agent", UA);
             c.setRequestProperty("Accept", "application/json,text/plain,*/*");
             int code = c.getResponseCode();
