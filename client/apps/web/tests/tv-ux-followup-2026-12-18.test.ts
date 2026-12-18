@@ -16,6 +16,7 @@ const PLAYER = readFileSync(
   join(ROOT, 'client/apps/web/src/components/player/VideoPlayer.vue'),
   'utf8',
 )
+const SERVER = readFileSync(join(ROOT, 'server/host/src/shared/ApiServer.java'), 'utf8')
 
 describe('TV 搜索输入恢复原生输入法', () => {
   it('SearchView 走 nativeBridge 原生输入，不再挂内置键盘', () => {
@@ -40,14 +41,33 @@ describe('TV media 失败只提示不自动切原生', () => {
     expect(seg).toContain('重新播放')
     expect(seg).toContain('dismissOnPlay: true')
     expect(seg).toContain('rememberNative: false')
+    expect(seg).toContain('withPlaybackRecovery: true')
   })
 
-  it('提示条不再加「重试网页」按钮，只留「用原生播放」且不记住原生选择', () => {
+  it('提示条直接提供「刷新」「重新播放」「用原生播放」，不依赖自动隐藏的控制栏', () => {
     expect(PLAY).not.toContain('重试网页')
     expect(PLAY).not.toContain('retryWebPlayerFromHint')
     expect(PLAY).toContain('silentHintDismissOnPlay')
+    expect(PLAY).toContain('silentHintRecovery')
+    expect(PLAY).toContain('refreshFromHint')
+    expect(PLAY).toContain('replayFromHint')
+    expect(PLAY).toContain('player.value?.softenError?.()')
+    expect(PLAY).toContain('withPlaybackRecovery: true')
+    expect(PLAY).toContain('player.value?.refresh?.()')
+    expect(PLAY).toContain('player.value?.restart?.()')
     const j = PLAY.indexOf('function useNativeFromHint')
     expect(PLAY.slice(j, j + 700)).toContain('if (remember) setPref')
+  })
+
+  it('TV 解码失败隐藏播放器整屏错误遮罩但保留错误态', () => {
+    expect(PLAYER).toContain('errorOverlaySuppressed')
+    expect(PLAYER).toContain('errorMsg && !errorOverlaySuppressed')
+    expect(PLAYER).toContain('function softenError()')
+    expect(PLAYER).toContain('if (errorMsg.value) errorOverlaySuppressed.value = true')
+    expect(PLAYER).toContain('errorMsg.value = \'\'\n  errorOverlaySuppressed.value = false')
+    expect(PLAYER).toContain('softenError,')
+    expect(PLAYER).toContain('refresh,')
+    expect(PLAYER).toContain('title="重新播放"')
   })
 
   it('控制栏刷新/重新播放都能从错误态恢复：刷新重建并续播，重播错误态重建并从头', () => {
@@ -71,6 +91,21 @@ describe('TV media 失败只提示不自动切原生', () => {
     const i = PLAYER.indexOf("const Hls = await loadHls()")
     expect(i).toBeGreaterThan(-1)
     expect(PLAYER.slice(i, i + 320)).toContain('setupToken !== sourceSetupToken')
+  })
+})
+
+describe('搜索并发对齐 Fongmi + 轮次隔离', () => {
+  it('32 位不再硬编码串行，仍保留 debug.meow.serial 回退', () => {
+    expect(SERVER).not.toContain('is32BitAndroid() && !boolProp("debug.meow.noserial")')
+    expect(SERVER).toContain('if (boolProp("debug.meow.serial"))')
+    expect(SERVER).toContain('32 位并发模式')
+  })
+
+  it('旧轮收尾不能 drain 新轮队列，新一轮开始时取消旧轮外层 Future', () => {
+    expect(SERVER).toContain('roundFutures')
+    expect(SERVER).toContain('SEARCH_EPOCH.get() == myEpoch')
+    expect(SERVER).toContain('cancelSearchFutures(CURRENT_SEARCH_FUTURES)')
+    expect(SERVER).toContain('CURRENT_SEARCH_FUTURES = roundFutures')
   })
 })
 

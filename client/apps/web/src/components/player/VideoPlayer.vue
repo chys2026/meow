@@ -967,6 +967,11 @@ let backHintTimer: number | undefined
  */
 const fullscreen = ref(typeof document !== 'undefined' && !!document.fullscreenElement)
 const errorMsg = ref('')
+/**
+ * TV 网页解码偶发失败：保留 errorMsg（刷新/重播仍按错误态重建），但隐藏全屏
+ * 错误层，由父组件在进度条上方给提示，不遮住播放现场、也不误导成线路失效。
+ */
+const errorOverlaySuppressed = ref(false)
 const rate = ref(getPrefs().rate || 1)
 /** 首次载入中（用于避免一进来就显示"已暂停"的浮层） */
 const loadingSrc = ref(true)
@@ -1325,8 +1330,25 @@ function reloadSrc(fromStart = false) {
  */
 function retryNow() {
   errorMsg.value = ''
-  lastFailure.value = null
+lastFailure.value = null
+  errorOverlaySuppressed.value = false
   recoverAttempts = 0
+  reloadSrc()
+}
+
+/**
+ * 隐藏全屏错误层但保留错误态。
+ *
+ * <p>TV 上网页解码偶发失败时，由父组件改成进度条上方的非遮挡提示
+ * （提供「刷新 / 重新播放 / 用原生播放」）。errorMsg 保留，因此随后点
+ * 「重新播放」仍会按错误态从 0 重建管线，不会只 seek 到 0 卡死。
+ */
+function softenError() {
+  if (errorMsg.value) errorOverlaySuppressed.value = true
+}
+
+/** 控制栏/提示条「刷新」：重建同一地址并续播到当前进度 */
+function refresh() {
   reloadSrc()
 }
 
@@ -3163,7 +3185,8 @@ function setupSource(url: string) {
   // 的自愈判据基于旧时间点，引擎要么白开一次、要么一直冻着
   dmFrozenForBuffer = false
   errorMsg.value = ''
-  lastFailure.value = null
+lastFailure.value = null
+  errorOverlaySuppressed.value = false
   buffering.value = true
   // 起播耗时采集：从换源到第一帧真正可播
   loadStartedAt.value = performance.now()
@@ -3815,7 +3838,8 @@ function stopPlayback() {
   destroyHls()
   stopMedia()
   errorMsg.value = ''
-  lastFailure.value = null
+lastFailure.value = null
+  errorOverlaySuppressed.value = false
 }
 
 function stopMedia() {
@@ -10723,6 +10747,10 @@ defineExpose({
   isPaused,
   getDuration,
   unmute,
+  /** 隐藏全屏错误层但保留错误态（TV 解码失败改走进度条上方提示） */
+  softenError,
+  /** 刷新：重建同一地址并续播（提示条/控制栏复用） */
+  refresh,
   /** 清掉当前错误覆盖层并原地重载同一地址（解码偶发失败的「重试」） */
   retryNow,
   /** 停掉并清空当前源（片库决定不走直连时用，避免旧片在后台继续播） */
@@ -10780,7 +10808,7 @@ defineExpose({
 
     <!-- 播放失败：给出可操作出口，而不是只显示一行红字 -->
     <div
-      v-if="errorMsg"
+      v-if="errorMsg && !errorOverlaySuppressed"
       class="absolute inset-0 z-30 grid place-items-center bg-black/80 px-6 text-center"
     >
       <div class="max-w-md">
@@ -11985,7 +12013,8 @@ defineExpose({
              用户报），所以小屏触屏隐藏、收进「更多」——菜单里这两项一直都在。 -->
         <button
           class="touch-hide hit-44 grid h-9 w-9 shrink-0 place-items-center rounded-full transition hover:bg-white/10"
-          title="重播"
+          title="重新播放"
+          aria-label="重新播放"
           @click="restart()"
         >
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -11996,6 +12025,7 @@ defineExpose({
         <button
           class="touch-hide hit-44 grid h-9 w-9 shrink-0 place-items-center rounded-full transition hover:bg-white/10"
           title="刷新"
+          aria-label="刷新"
           @click="reloadSrc()"
         >
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -12242,7 +12272,7 @@ defineExpose({
           <path d="M3 12a9 9 0 1 0 3-6.7" />
           <path d="M3 4v5h5" />
         </svg>
-        重播
+        重新播放
       </button>
       <button class="menu-item menu-replay" @click="reloadSrc()">
         <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

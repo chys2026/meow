@@ -107,6 +107,8 @@ const silentHintTranscode = ref(false)
 const silentHintRememberNative = ref(true)
 /** 播放恢复成功后自动撤掉提示（网页解码失败提示用） */
 const silentHintDismissOnPlay = ref(false)
+/** 网页解码失败提示：带「刷新」「重新播放」按钮（复用播放器同一套逻辑） */
+const silentHintRecovery = ref(false)
 let silentHintTimer: number | undefined
 /** WebView 解码能力表（分配决策的输入；按端差异收敛在这里） */
 const WEBVIEW_VIDEO_CODECS_TV = ['h264', 'hevc']
@@ -3031,7 +3033,7 @@ function showSilentHint(
   text: string,
   withNative = false,
   withTranscode = false,
-  opts: { rememberNative?: boolean; dismissOnPlay?: boolean } = {},
+  opts: { rememberNative?: boolean; dismissOnPlay?: boolean; withPlaybackRecovery?: boolean } = {},
 ) {
   silentHint.value = text
   silentHintNative.value = withNative && hasNativePlayer()
@@ -3039,8 +3041,9 @@ function showSilentHint(
     withTranscode && isLibraryPlay.value && !!libraryLib.value && !!libraryFile.value
   silentHintRememberNative.value = opts.rememberNative !== false
   silentHintDismissOnPlay.value = !!opts.dismissOnPlay
+  silentHintRecovery.value = !!opts.withPlaybackRecovery
   clearTimeout(silentHintTimer)
-  if (!silentHintNative.value && !silentHintTranscode.value) {
+  if (!silentHintNative.value && !silentHintTranscode.value && !silentHintRecovery.value) {
     silentHintTimer = window.setTimeout(() => (silentHint.value = ''), 8000)
   } else {
     // 带按钮的提示：TV 上直接把焦点送过去，遥控器不用先找
@@ -3055,6 +3058,17 @@ function dismissSilentHint() {
   silentHintTranscode.value = false
   silentHintRememberNative.value = true
   silentHintDismissOnPlay.value = false
+  silentHintRecovery.value = false
+}
+
+/** 解码失败提示条「刷新」：调用播放器刷新（重建同一地址并续播） */
+function refreshFromHint() {
+  player.value?.refresh?.()
+}
+
+/** 解码失败提示条「重新播放」：调用播放器重播（错误态从头重建） */
+function replayFromHint() {
+  player.value?.restart?.()
 }
 
 /** 提示条上的「原生播放」：先把无声直连停掉，避免两边同时响 */
@@ -3066,6 +3080,7 @@ function useNativeFromHint() {
   silentHintTranscode.value = false
   silentHintRememberNative.value = true
   silentHintDismissOnPlay.value = false
+  silentHintRecovery.value = false
   // 记住选择：下集不再重复问（设备能力不会变）。解码偶发失败不记住，免覆盖音轨策略
   if (remember) setPref('silentAction', 'native')
   if (isLibraryPlay.value) libraryNoDirect.value = true
@@ -3086,6 +3101,7 @@ function useTranscodeFromHint() {
   silentHintTranscode.value = false
   silentHintRememberNative.value = true
   silentHintDismissOnPlay.value = false
+  silentHintRecovery.value = false
   // ★ 不能用 transcodeTried 当守卫（2026-11-23 实测踩过）：提示条由
   //   onNoAudio 的 native-hint 分支弹出，那个分支已经把 transcodeTried
   //   置真（防重复分配），于是按钮点了直接 return —— 表现就是"点了没反应"。
@@ -3222,6 +3238,7 @@ function onPlayStarted() {
     silentHintTranscode.value = false
     silentHintRememberNative.value = true
     silentHintDismissOnPlay.value = false
+    silentHintRecovery.value = false
   }
 }
 
@@ -3394,9 +3411,14 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
     playError.value = msg
     hopError.value = ''
     addSpan('player.tv_media_hint', true, 0, 'NATIVE_HINT_ONLY')
-    showSilentHint('网页解码失败，可点下方「刷新」或「重新播放」；仍不行再切原生播放', true, false, {
+    // 隐藏播放器自带的整屏「播放失败/该线路可能已失效」遮罩：保留现场，
+    // 只在进度条上方提示，并把刷新/重新播放/原生三个出口直接放到提示条上
+    // （控制栏 5 秒后会自动隐藏，不能只靠文字让用户去底栏找图标）。
+    player.value?.softenError?.()
+    showSilentHint('网页解码失败：可「刷新」续播或「重新播放」从头；仍不行再切原生播放', true, false, {
       rememberNative: false,
       dismissOnPlay: true,
+      withPlaybackRecovery: true,
     })
     return
   }
@@ -5384,6 +5406,7 @@ watch(
     silentHintTranscode.value = false
     silentHintRememberNative.value = true
     silentHintDismissOnPlay.value = false
+    silentHintRecovery.value = false
     clearTimeout(silentHintTimer)
     // 转码机会也按集重置：上一集转过/无声检测触发过，下一集是另一个文件，
     // 音轨编码可能完全不同（AAC 直连有声、AC3 无声），不能沿用旧结论
@@ -6034,6 +6057,22 @@ onBeforeUnmount(() => {
       class="absolute bottom-28 left-1/2 z-40 flex max-w-[94%] -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-xl border border-white/10 bg-black/88 px-4 py-2.5 text-sm text-ink shadow-2xl backdrop-blur-xl"
     >
       <span class="min-w-0 text-ink-2">{{ silentHint }}</span>
+      <button
+        v-if="silentHintRecovery"
+        class="shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium whitespace-nowrap text-on-accent transition hover:bg-accent-dim"
+        data-tv-first
+        @click="refreshFromHint"
+      >
+        刷新
+      </button>
+      <button
+        v-if="silentHintRecovery"
+        class="shrink-0 rounded-md bg-accent/15 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-accent transition hover:bg-accent/25"
+        data-tv-first
+        @click="replayFromHint"
+      >
+        重新播放
+      </button>
       <button
         v-if="silentHintNative"
         class="shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium whitespace-nowrap text-on-accent transition hover:bg-accent-dim"

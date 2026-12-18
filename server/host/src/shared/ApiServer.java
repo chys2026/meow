@@ -3752,6 +3752,27 @@ public class ApiServer {
      */
     private static final java.util.concurrent.atomic.AtomicInteger SEARCH_EPOCH =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    /** 保护"新一轮作废旧轮 + 清队列"的原子性，避免旧轮收尾把新一轮任务 drain 掉。 */
+    private static final Object SEARCH_ROUND_LOCK = new Object();
+    /** 最近一轮提交到共享池的外层 Future，新一轮开始时优先取消它们以尽快释放池线程/闸门。 */
+    private static volatile java.util.List<java.util.concurrent.Future<String>> CURRENT_SEARCH_FUTURES =
+            java.util.Collections.emptyList();
+
+    private static void cancelSearchFutures(java.util.List<java.util.concurrent.Future<String>> list) {
+        if (list == null) return;
+        java.util.List<java.util.concurrent.Future<String>> snap;
+        synchronized (list) {
+            snap = new ArrayList<>(list);
+        }
+        for (java.util.concurrent.Future<String> f : snap) {
+            if (f != null && !f.isDone()) {
+                try {
+                    f.cancel(true);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
 
     /** 按站点分段的创建锁；只包住"建实例"这一段。 */
     private static final Map<String, Object> INSTANCE_LOCKS = new ConcurrentHashMap<>();
@@ -9502,14 +9523,21 @@ public class ApiServer {
          * 64 位/PC 完全不受影响；搜索预算会让串行在 8~10 秒内返回部分结果。
          */
         /*
-         * `debug.meow.noserial=1` 可临时取消 32 位强制串行（真机 A/B 用）。
-         * 背景：Fongmi 在同一台机上并发搜多站、几秒出结果且不崩；我们是串行、
-         * 10~18 秒。要判断"串行是不是必需的"，只能同一台机现场对比。
+         * 32 位 Android 不再一刀切写死串行（2026-12-18 复核）。
+         *
+         * 历史结论来自极米 Z6X Pro / Android 9 的单机现象（:spider 进程连空闲
+         * 时都会在 GC 后崩），但同机 Fongmi 用 20 线程搜索同配置并不崩，说明
+         * "32 位 ART 不能并发"并不成立；硬压成 1 的代价是 97 个源串行、首屏
+         * 和完整结果都要慢一个数量级。这里恢复为上面的设备上限（32 位
+         * lowMemDevice 仍被 memBound 压到最多 6 并发，用户设置更低则按用户的），
+         * 保留 debug.meow.serial=1 作为异常设备的回退开关。
          */
-        if ((is32BitAndroid() && !boolProp("debug.meow.noserial"))
-                || boolProp("debug.meow.serial")) {
+        if (boolProp("debug.meow.serial")) {
             effThreads = 1;
-            core.LogBuffer.info("search", "32 位串行模式：本轮并发=1");
+            core.LogBuffer.info("search", "debug.meow.serial=1：本轮并发=1");
+        } else if (is32BitAndroid()) {
+            core.LogBuffer.info("search", "32 位并发模式：本轮并发=" + effThreads
+                    + (lowMemDevice ? "（受设备内存上限约束）" : ""));
         }
         searchConcurrencyHook = effThreads;
         searchConcurrencyCapped = lowMemDevice && userSet && threads > effThreads;
@@ -9532,26 +9560,32 @@ public class ApiServer {
          */
         java.util.concurrent.ExecutorService searchPool = sharedSearchPool(effThreads);
         /*
-         * ★ 新一轮开始：先把旧轮的残留任务从队列里扔掉。
-         *
-         * 为什么必须在这里做，而不是只在旧轮收尾时做：
-         * 旧轮的收尾可能**还没执行到**（它可能正卡在 poll 等某个慢源），
-         * 此时队列里压着它提交的几十上百个任务。新轮若直接 submit，
-         * 新任务只能排在它们后面 —— 12 个线程先跑完旧的慢源，
-         * 新一轮在自己的预算内一个都轮不到（这就是 OECT"第 2 次搜索 0 条"）。
-         *
-         * 这里 drain 的是**旧轮遗留**（新轮自己的任务还没提交），
-         * 所以清空队列是安全的：那些任务属于已被 SEARCH_EPOCH 作废的轮次。
+         * 本轮 Future 列表：收尾时只取消本轮自己的任务，绝不碰别的轮次。
+         * 旧的"收尾直接 drain 共享队列"会误删下一轮刚 submit 的任务
+         * （实测连续两次搜索，第二次只剩 1/95 个源返回、结果 0 条）。
          */
-        try {
-            if (searchPool instanceof java.util.concurrent.ThreadPoolExecutor) {
-                java.util.List<Runnable> stale = new ArrayList<>();
-                ((java.util.concurrent.ThreadPoolExecutor) searchPool).getQueue().drainTo(stale);
-                if (!stale.isEmpty()) {
-                    core.LogBuffer.info("search", "新一轮清掉旧轮遗留 " + stale.size() + " 个排队任务");
+        final java.util.List<java.util.concurrent.Future<String>> roundFutures =
+                java.util.Collections.synchronizedList(new ArrayList<>());
+        final int myEpoch;
+        /*
+         * 新一轮开始：先在锁内递增 epoch、取消上一轮还在等 inner.get 的外层
+         * worker，再清掉上一轮还排在共享队列里的任务。新轮任务此时还没提交，
+         * 所以清队列不会伤到自己；旧轮收尾看到 epoch 变了也不会再 drain。
+         */
+        synchronized (SEARCH_ROUND_LOCK) {
+            myEpoch = SEARCH_EPOCH.incrementAndGet();
+            cancelSearchFutures(CURRENT_SEARCH_FUTURES);
+            CURRENT_SEARCH_FUTURES = roundFutures;
+            try {
+                if (searchPool instanceof java.util.concurrent.ThreadPoolExecutor) {
+                    java.util.List<Runnable> stale = new ArrayList<>();
+                    ((java.util.concurrent.ThreadPoolExecutor) searchPool).getQueue().drainTo(stale);
+                    if (!stale.isEmpty()) {
+                        core.LogBuffer.info("search", "新一轮清掉旧轮遗留 " + stale.size() + " 个排队任务");
+                    }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         java.util.concurrent.CompletionService<String> done =
                 new java.util.concurrent.ExecutorCompletionService<>(searchPool);
@@ -9581,12 +9615,8 @@ public class ApiServer {
         final java.util.concurrent.Semaphore gate =
                 new java.util.concurrent.Semaphore(effThreads, true);
         /*
-         * ★ 本轮代号。聚合循环每轮都检查它，被新一轮取代就立刻退出。
-         *
-         * 对齐上游：旧轮结果一律作废，避免"连点两次搜索，两个轮次的结果
-         * 交错写进同一个 merged 表"。
+         * 本轮代号已在上面锁内递增（myEpoch）。
          */
-        final int myEpoch = SEARCH_EPOCH.incrementAndGet();
         /*
          * ★ 并发上限要按"设备堆大小"再压一层，不能只信前端传的 threads。
          *
@@ -9864,6 +9894,7 @@ public class ApiServer {
             }
             futures.put(s, f);
             futureToSite.put(f, s);
+            roundFutures.add(f);
         }
 
         // 按片名合并
@@ -10081,27 +10112,26 @@ public class ApiServer {
         }
 
         /*
-         * ★ 收尾：丢弃本轮还没开始的任务，但**不关闭池**。
+         * ★ 收尾：只处理本轮自己的任务，不关闭共享池。
          *
-         * 共享池要留给下一轮复用，所以不能 shutdownNow。只把队列里
-         * "本轮排队但没轮到"的任务摘掉即可：
-         *   - 这些任务没开始跑，摘掉零副作用
-         *   - 不摘的话它们会在池里继续跑，占用下一轮的线程预算
-         *   - 正在跑的那几个（≤ effThreads）无法中断（OkHttp 不响应 interrupt），
-         *     让它们自然结束：预检已经把 227 个必然超时的脚本源排除了，
-         *     剩下的真慢源最多几个，对下一轮的影响可忽略
-         *
-         * 摘队列用 drainTo 而不是 clear：Future 已被 submit 返回，
-         * 调用方（聚合循环）已经退出，这些 Future 不会再被读取。
+         * 只有本轮仍是最新一轮时，才清共享队列里本轮还没开始的任务；
+         * 被新一轮取代时绝不能 drain —— 此时共享队列里排的已经是新一轮
+         * 刚提交的任务，旧轮一清就把它们全删了（实测第二次搜索 0 条）。
+         * 随后取消本轮仍未完成的外层任务，让被取代/停止轮占用 inner.get
+         * 的池线程和闸门尽快释放给下一轮。
          */
         try {
-            java.util.List<Runnable> dropped = new ArrayList<>();
-            if (searchPool instanceof java.util.concurrent.ThreadPoolExecutor) {
-                ((java.util.concurrent.ThreadPoolExecutor) searchPool).getQueue().drainTo(dropped);
+            synchronized (SEARCH_ROUND_LOCK) {
+                if (SEARCH_EPOCH.get() == myEpoch
+                        && searchPool instanceof java.util.concurrent.ThreadPoolExecutor) {
+                    java.util.List<Runnable> dropped = new ArrayList<>();
+                    ((java.util.concurrent.ThreadPoolExecutor) searchPool).getQueue().drainTo(dropped);
+                    if (!dropped.isEmpty()) {
+                        core.LogBuffer.info("search", "收尾丢弃 " + dropped.size() + " 个本轮未开始的源任务");
+                    }
+                }
             }
-            if (!dropped.isEmpty()) {
-                core.LogBuffer.info("search", "收尾丢弃 " + dropped.size() + " 个未开始的源任务");
-            }
+            cancelSearchFutures(roundFutures);
         } catch (Throwable ignored) {
         }
 
