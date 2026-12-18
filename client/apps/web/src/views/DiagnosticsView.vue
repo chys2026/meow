@@ -86,8 +86,18 @@ async function copyEnv(): Promise<void> {
   }, 3000)
 }
 
-type Tab = 'trace' | 'metrics' | 'doctor' | 'net' | 'bundle'
-const tab = ref<Tab>('trace')
+const TABS = ['env', 'trace', 'metrics', 'doctor', 'net', 'bundle'] as const
+type Tab = (typeof TABS)[number]
+const TAB_LABELS: Record<Tab, string> = {
+  env: '本机环境',
+  trace: '链路',
+  metrics: '指标',
+  doctor: '体检',
+  net: '网络',
+  bundle: '诊断包',
+}
+/** 进入诊断中心默认落在「本机环境」，其余页签按需加载 */
+const tab = ref<Tab>('env')
 
 const loading = ref(true)
 const error = ref('')
@@ -746,14 +756,17 @@ async function loadNet(): Promise<void> {
 onMounted(() => {
   void loadEnv()
   // 播放失败页的「去诊断中心解禁」会带 ?tab=doctor 直达体检页签
-  if (String(route.query.tab || '') === 'doctor') {
+  const q = String(route.query.tab || '')
+  if (q === 'doctor') {
     tab.value = 'doctor'
     void runDoctor()
     void loadGuard()
     return
   }
+  if (q && (TABS as readonly string[]).includes(q)) tab.value = q as Tab
   void loadTraces()
-  void loadMetrics()
+  if (tab.value === 'metrics') void loadMetrics()
+  else if (tab.value === 'net') void loadNet()
 })
 
 /* ------------------------------------------------------------------ 结论与一键排查 */
@@ -889,8 +902,32 @@ async function copyDoctor(): Promise<void> {
       </div>
     </div>
 
-    <!-- 本机环境：放在诊断中心首屏，用户直接截这一块或点「复制环境信息」发给开发者 / bot -->
-    <div class="mb-3 rounded-lg border border-line bg-card p-3" data-env-panel>
+    <!-- 一键排查的结论：先给一句话，再让用户决定要不要看细节 -->
+    <div
+      v-if="summary"
+      class="mb-3 rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2"
+    >
+      <span class="font-medium text-ink">排查结果：</span>{{ summary }}
+    </div>
+
+    <div class="mb-3 flex flex-wrap items-center gap-1.5">
+      <button
+        v-for="t in TABS"
+        :key="t"
+        class="rounded-md px-2.5 py-1 text-[11px] transition"
+        :class="tab === t ? 'bg-accent text-on-accent' : 'bg-card text-ink-3 hover:bg-card-hover'"
+        @click="tab = t; refresh()"
+      >
+        {{ TAB_LABELS[t] }}
+      </button>
+    </div>
+
+    <p v-if="error" class="mb-3 rounded-md bg-warn/15 px-3 py-2 text-[11px] text-warn">
+      {{ error }}（本端仍可查看其他页签）
+    </p>
+
+    <!-- 本机环境（页签最左、默认页）：可截屏或复制发给开发者 / bot -->
+    <div v-if="tab === 'env'" class="rounded-lg border border-line bg-card p-3" data-env-panel>
       <div class="mb-2 flex flex-wrap items-center gap-2">
         <span class="text-[12px] font-medium text-ink">本机环境</span>
         <span
@@ -917,7 +954,7 @@ async function copyDoctor(): Promise<void> {
           <span v-if="envMsg" class="text-[11px] text-ok">{{ envMsg }}</span>
         </div>
       </div>
-      <div class="grid gap-2 md:grid-cols-3">
+      <div class="grid gap-2 md:grid-cols-2">
         <div
           v-for="g in envGroupsView"
           :key="g.title"
@@ -936,47 +973,13 @@ async function copyDoctor(): Promise<void> {
       </div>
     </div>
 
-    <!-- 一键排查的结论：先给一句话，再让用户决定要不要看细节 -->
-    <div
-      v-if="summary"
-      class="mb-3 rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2"
-    >
-      <span class="font-medium text-ink">排查结果：</span>{{ summary }}
-    </div>
-
-    <div class="mb-3 flex flex-wrap items-center gap-1.5">
-      <button
-        v-for="t in (['trace', 'metrics', 'doctor', 'net', 'bundle'] as const)"
-        :key="t"
-        class="rounded-md px-2.5 py-1 text-[11px] transition"
-        :class="tab === t ? 'bg-accent text-on-accent' : 'bg-card text-ink-3 hover:bg-card-hover'"
-        @click="tab = t; refresh()"
-      >
-        {{
-          t === 'trace'
-            ? '链路'
-            : t === 'metrics'
-              ? '指标'
-              : t === 'doctor'
-                ? '体检'
-                : t === 'net'
-                  ? '网络'
-                  : '诊断包'
-        }}
-      </button>
-    </div>
-
-    <p v-if="error" class="mb-3 rounded-md bg-warn/15 px-3 py-2 text-[11px] text-warn">
-      {{ error }}（本端链路仍可查看）
-    </p>
-
     <!-- 链路 -->
     <!--
       ★ data-tv-col：lg 下是「左列表 + 右详情」两栏，左列表还是独立滚动容器。
       TV 上下键按"同一滚动区"隔离后，列表走到头会走跨区兜底落进右栏详情
       （设置页同款问题）；左右键才是换栏。宽屏电视 1138px ≥ lg，这里会命中。
     -->
-    <div v-if="tab === 'trace'" class="grid gap-3 lg:grid-cols-[22rem_1fr]">
+    <div v-else-if="tab === 'trace'" class="grid gap-3 lg:grid-cols-[22rem_1fr]">
       <div class="col-span-full rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
         <span class="font-medium text-ink">结论：</span>{{ traceConclusion }}
       </div>

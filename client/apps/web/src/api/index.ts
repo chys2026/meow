@@ -645,6 +645,29 @@ export interface BackendEnvInfo {
   deploy?: string
 }
 
+export interface RuntimeStatusInfo {
+  url?: string
+  ok?: boolean
+  py?: string
+  breaker?: string
+  fails?: number
+  /** 老后端可能缺字段；错误响应也可能带 error */
+  error?: string
+  [key: string]: unknown
+}
+
+/**
+ * 脚本运行时状态（`/api/runtime/status`）。
+ *
+ * <p>`probe=true` 时后端会做一次 800ms 活体探测（有缓存），诊断页用探测结果，
+ * 避免只读 `/api/health` 里“上次没探测过”的 unknown 与插件列表打架。
+ */
+export async function getRuntimeStatus(probe = false): Promise<RuntimeStatusInfo> {
+  return request<RuntimeStatusInfo>(`/api/runtime/status${probe ? '?probe=1' : ''}`, {
+    timeout: 3_000,
+  })
+}
+
 export async function getHealth(): Promise<{
   ok?: boolean
   version?: string

@@ -5,7 +5,14 @@
  * 避免不同位置各拼一份、字段口径漂移。
  */
 
-import { bootInfo, getHealth, type BootInfo, type PluginInfo } from '@/api'
+import {
+  bootInfo,
+  getHealth,
+  getRuntimeStatus,
+  type BootInfo,
+  type PluginInfo,
+  type RuntimeStatusInfo,
+} from '@/api'
 import {
   collectClientEnv,
   formLabel,
@@ -57,6 +64,8 @@ export interface BackendEnvView {
   dataDir: string
   capabilities: string[]
   runtime: string
+  /** 运行时明细行（与插件状态分开，界面/文本共用） */
+  runtimeRows?: EnvRow[]
   /** PC：本机插件状态（即使当前在用外部后端也展示，便于解释“为什么没生效”） */
   localNote: string
 }
@@ -211,24 +220,41 @@ function deployText(
   return BACKEND_MISSING
 }
 
-function runtimeText(h: {
-  jsRuntimeBreaker?: string
-  jsRuntimePy?: string
-  jsRuntimeFails?: number
-  pyRuntimeState?: string
-  pyRuntimeAddr?: string
-} | null): string {
-  if (!h) return '未连接，无法读取'
-  const parts: string[] = []
-  if (h.jsRuntimeBreaker) {
-    parts.push(`JS 熔断：${h.jsRuntimeBreaker === 'open' ? 'open（已熔断）' : 'closed（未熔断）'}`)
+function breakerText(raw: string): string {
+  if (raw === 'open') return 'open（已熔断）'
+  if (raw === 'closed') return 'closed（未熔断）'
+  return raw
+}
+
+function runtimeRowsFor(
+  h: Awaited<ReturnType<typeof getHealth>> | null,
+  rt: RuntimeStatusInfo | null,
+  connected: boolean,
+): EnvRow[] {
+  if (!connected) return [{ label: '状态', value: '未连接，无法读取' }]
+  const rows: EnvRow[] = []
+  if (rt) {
+    const url = sanitizeEndpoint(String(rt.url || '').trim())
+    const okText = rt.ok === true ? '可用' : rt.ok === false ? '不可用' : '状态未知'
+    rows.push({ label: 'JS 运行时', value: `${okText}${url ? ` · ${url}` : ''}` })
+    if (rt.breaker) rows.push({ label: 'JS 熔断', value: breakerText(String(rt.breaker)) })
+    if (typeof rt.fails === 'number') rows.push({ label: 'JS 连续失败', value: String(rt.fails) })
+    if (rt.py) rows.push({ label: 'PY 能力', value: pyCapText(String(rt.py)) })
+  } else if (h) {
+    if (h.jsRuntimeBreaker) rows.push({ label: 'JS 熔断', value: breakerText(String(h.jsRuntimeBreaker)) })
+    if (h.jsRuntimePy) rows.push({ label: 'PY 能力', value: pyCapText(String(h.jsRuntimePy)) })
+    if (typeof h.jsRuntimeFails === 'number') {
+      rows.push({ label: 'JS 连续失败', value: String(h.jsRuntimeFails) })
+    }
   }
-  if (h.jsRuntimePy) parts.push(`PY 能力：${pyCapText(h.jsRuntimePy)}`)
-  if (typeof h.jsRuntimeFails === 'number') parts.push(`JS 连续失败：${h.jsRuntimeFails}`)
-  if (h.pyRuntimeState) parts.push(`Python 引擎：${pyStateText(h.pyRuntimeState)}`)
-  else if (h.pyRuntimeAddr) parts.push('Python 引擎：已配置地址')
-  if (!parts.length) return '后端未上报运行时状态'
-  return parts.join(' · ')
+  if (h?.pyRuntimeState) {
+    rows.push({ label: 'Python 引擎', value: pyStateText(String(h.pyRuntimeState)) })
+  } else if (h?.pyRuntimeAddr) {
+    const addr = sanitizeEndpoint(String(h.pyRuntimeAddr))
+    rows.push({ label: 'Python 引擎', value: `已配置地址${addr ? ` · ${addr}` : ''}` })
+  }
+  if (!rows.length) return [{ label: '状态', value: '后端未上报运行时状态' }]
+  return rows
 }
 
 function sourceText(h: Awaited<ReturnType<typeof getHealth>> | null): string {
@@ -286,6 +312,8 @@ export interface SnapshotInput {
   boot?: BootInfo | null
   health?: Awaited<ReturnType<typeof getHealth>> | null
   healthFailed?: boolean
+  /** 测试注入；未传时若后端已连接会调用 /api/runtime/status?probe=1 做活体探测 */
+  runtimeStatus?: RuntimeStatusInfo | null
   skipFetch?: boolean
 }
 
@@ -348,6 +376,16 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
     }
   }
 
+  // 运行时活体探测：/api/health 里的 PY 能力只是“上次探测结果”，没探测过就是 unknown，
+  // 会跟下面插件列表（Python 运行时 / drpy 运行中）看起来矛盾。诊断页主动探一次，
+  // 失败则退回 health 字段，不阻塞页面。
+  const runtimeStatus: RuntimeStatusInfo | null =
+    input.runtimeStatus !== undefined
+      ? input.runtimeStatus
+      : connected && !input.skipFetch && input.health === undefined
+        ? await getRuntimeStatus(true).catch(() => null)
+        : null
+
   const plugins = pluginViews(boot?.plugins)
   const hasLocalPlugins = client.shell === 'tauri'
   const h = health
@@ -386,7 +424,9 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
   const backendNow = typeof h?.now === 'number' ? h.now : null
   const clockSkewSec =
     connected && backendNow != null ? Math.round((backendNow - Date.now()) / 1000) : null
-  let backendVersion = connected ? String(h?.version || BACKEND_MISSING) : '—'
+  const rawVersion = String(h?.version || '').trim()
+  const hasBackendVersion = !!rawVersion && rawVersion.toLowerCase() !== 'unknown'
+  let backendVersion = connected ? (hasBackendVersion ? rawVersion : BACKEND_MISSING) : '—'
   if (
     connected &&
     backendVersion === BACKEND_MISSING &&
@@ -394,9 +434,14 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
     client.shellVersion &&
     !client.shellVersion.startsWith('未知')
   ) {
-    // TV 本机网关与 TV 壳同一 APK、同版本发布；health 未单独上报时不能写成 unknown
+    // TV 本机网关与 TV 壳同一 APK、同版本发布；health 未单独上报（空或字面量 unknown）时不能写成 unknown
     backendVersion = `${client.shellVersion}（随壳）`
   }
+
+  const runtimeRows = runtimeRowsFor(h, runtimeStatus, connected)
+  const runtimeSummary = runtimeRows
+    .map((r) => (runtimeRows.length === 1 && r.label === '状态' ? r.value : `${r.label}：${r.value}`))
+    .join(' · ')
 
   const backend: BackendEnvView = {
     provider: profile.provider,
@@ -425,7 +470,8 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
     clockSkewSec,
     dataDir: connected ? String(h?.dataDir || '').trim() : '',
     capabilities: Array.isArray(h?.capabilities) ? h.capabilities.map(String) : [],
-    runtime: connected ? runtimeText(h) : '未连接，无法读取',
+    runtime: runtimeSummary,
+    runtimeRows,
     localNote: hasLocalPlugins ? localPluginNote(boot?.plugins) : '',
   }
 
@@ -500,26 +546,30 @@ export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
     backendRows.push({ label: '本机插件', value: b.localNote })
   }
 
-  const runtimeRows: EnvRow[] = [{ label: '运行时', value: b.runtime }]
+  const runtimeRows: EnvRow[] = b.runtimeRows?.length
+    ? b.runtimeRows
+    : [{ label: '状态', value: b.runtime }]
+  const pluginRows: EnvRow[] = []
   if (s.pluginsApplicable) {
     if (s.plugins.length) {
       for (const p of s.plugins) {
-        runtimeRows.push({
+        pluginRows.push({
           label: p.name,
           value: `${p.version || '版本未知'} · ${p.status}`,
         })
       }
     } else {
-      runtimeRows.push({ label: '插件', value: '无已安装插件' })
+      pluginRows.push({ label: '状态', value: '无已安装插件' })
     }
   } else {
-    runtimeRows.push({ label: '插件', value: '当前端不使用本机插件（由壳 / 后端托管）' })
+    pluginRows.push({ label: '说明', value: '当前端不使用本机插件（由壳 / 后端托管）' })
   }
 
   return [
     { title: '客户端', rows: clientRows },
     { title: '当前后端', rows: backendRows },
-    { title: '运行时与插件', rows: runtimeRows },
+    { title: '运行时', rows: runtimeRows },
+    { title: '插件', rows: pluginRows },
   ]
 }
 
@@ -557,15 +607,16 @@ export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
   lines.push(`JVM/资源: ${b.java}`)
   lines.push(`时钟偏差: ${clockSkewText(b.clockSkewSec, b.connected)}`)
   if (b.dataDir) lines.push(`数据目录: ${b.dataDir}`)
-  lines.push(`运行时: ${b.runtime}`)
+  const rtRows = b.runtimeRows?.length ? b.runtimeRows : [{ label: '状态', value: b.runtime }]
+  lines.push('运行时:')
+  for (const r of rtRows) lines.push(`  ${r.label}: ${r.value}`)
   if (b.localNote && b.provider !== 'desktop-plugin') lines.push(`本机插件: ${b.localNote}`)
   if (s.pluginsApplicable) {
     if (s.plugins.length) {
-      lines.push(
-        `插件: ${s.plugins
-          .map((p) => `${p.name} ${p.version || '版本未知'} [${p.status}]`)
-          .join(' · ')}`,
-      )
+      lines.push('插件:')
+      for (const p of s.plugins) {
+        lines.push(`  ${p.name} ${p.version || '版本未知'} [${p.status}]`)
+      }
     } else {
       lines.push('插件: 无已安装插件')
     }

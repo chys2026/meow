@@ -251,9 +251,14 @@ describe('本机环境快照与文本', () => {
     expect(map['时钟偏差']).toContain('本机慢')
     expect(map['数据目录']).toBe('/data/meow')
 
-    const runtime = groups.find((g) => g.title === '运行时与插件')!
-    expect(runtime.rows[0].value).toContain('JS 熔断：closed（未熔断）')
-    expect(runtime.rows[0].value).toContain('Python 引擎：运行中')
+    const runtime = groups.find((g) => g.title === '运行时')!
+    const runtimeMap = Object.fromEntries(runtime.rows.map((r) => [r.label, r.value]))
+    expect(runtimeMap['JS 熔断']).toBe('closed（未熔断）')
+    expect(runtimeMap['PY 能力']).toBe('不支持')
+    expect(runtimeMap['Python 引擎']).toBe('运行中')
+    expect(groups.find((g) => g.title === '运行时与插件')).toBeUndefined()
+    const pluginGroup = groups.find((g) => g.title === '插件')!
+    expect(pluginGroup.rows[0].value).toContain('当前端不使用本机插件')
 
     const text = formatDiagnosticEnvText(snap)
     expect(text).toContain('## 猫窝运行环境')
@@ -357,14 +362,67 @@ describe('本机环境快照与文本', () => {
     expect(text).toContain('JS 运行时 0.9.0 [已停用]')
     expect(text).toContain('本机插件: 影视后端：运行中 1.5.14')
   })
+
+  it('TV 本机网关版本为字面量 unknown 时按壳版本兜底', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'tv'
+    document.documentElement.dataset.form = 'tv-large'
+    ;(window as any).meowTv = { appVersion: () => '1.5.14' }
+    const snap = await buildDiagnosticSnapshot({
+      profile: { provider: 'tv-local', base: 'http://127.0.0.1:9978', mode: '' },
+      boot: null,
+      health: { ok: true, version: 'unknown' },
+      skipFetch: true,
+    })
+    const backend = envGroups(snap).find((g) => g.title === '当前后端')!
+    expect(backend.rows.find((r) => r.label === '版本/部署')?.value).toBe('1.5.14（随壳） · 端内进程')
+  })
+
+  it('运行时活体探测优先于 health 的 unknown，并与插件分组显示', async () => {
+    resetEnv()
+    const snap = await buildDiagnosticSnapshot({
+      profile: { provider: 'remote', base: 'http://127.0.0.1:9979', mode: '' },
+      boot: null,
+      health: {
+        ok: true,
+        version: '1.5.14',
+        jsRuntimeBreaker: 'closed',
+        jsRuntimePy: 'unknown',
+        jsRuntimeFails: 0,
+        pyRuntimeState: 'running',
+        pyRuntimeAddr: 'http://127.0.0.1:19331',
+      },
+      runtimeStatus: {
+        url: 'http://127.0.0.1:9330/?token=secret',
+        ok: true,
+        py: 'yes',
+        breaker: 'closed',
+        fails: 0,
+      },
+      skipFetch: true,
+    })
+    const groups = envGroups(snap)
+    const runtime = groups.find((g) => g.title === '运行时')!
+    const map = Object.fromEntries(runtime.rows.map((r) => [r.label, r.value]))
+    expect(map['JS 运行时']).toContain('可用')
+    expect(map['JS 运行时']).toContain('http://127.0.0.1:9330')
+    expect(map['JS 运行时']).not.toContain('token=')
+    expect(map['PY 能力']).toBe('支持')
+    expect(map['Python 引擎']).toBe('运行中')
+    const text = formatDiagnosticEnvText(snap)
+    expect(text).toContain('运行时:\n  JS 运行时: 可用')
+    expect(text).toContain('插件: 当前端不使用本机插件')
+  })
 })
 
 describe('诊断中心落点与单一数据源', () => {
   const diag = readFileSync(join(ROOT, 'src/views/DiagnosticsView.vue'), 'utf8')
   const settings = readFileSync(join(ROOT, 'src/views/SettingsView.vue'), 'utf8')
 
-  it('本机环境卡片放在诊断中心首屏，而不是设置页', () => {
+  it('本机环境是诊断中心最左默认页签，而不是设置页', () => {
     expect(diag).toContain('data-env-panel')
+    expect(diag).toContain("const TABS = ['env', 'trace', 'metrics', 'doctor', 'net', 'bundle'] as const")
+    expect(diag).toContain("const tab = ref<Tab>('env')")
     expect(diag).toContain('复制环境信息')
     expect(diag).toContain('buildDiagnosticSnapshot')
     expect(diag).toContain('formatDiagnosticEnvText')
