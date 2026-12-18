@@ -35,10 +35,23 @@ case "$ARCH" in
 esac
 
 echo "[1/4] web 产物"
+TAURI_CONFIG=""
+cleanup_tauri_config() {
+    if [ -n "${TAURI_CONFIG:-}" ]; then rm -f "$TAURI_CONFIG"; fi
+}
+trap cleanup_tauri_config EXIT
 if [ "${MEOW_SKIP_WEB_BUILD:-0}" = "1" ]; then
     # CI 里复用 web job 的 artifact（与 _pc_shell.yml 的开关同名同语义）
     echo "  跳过（MEOW_SKIP_WEB_BUILD=1，复用已有 dist）"
     [ -s "$REPO/client/apps/web/dist/index.html" ] || { echo "缺少 web/dist，不能跳过" >&2; exit 1; }
+    # Tauri 的 beforeBuildCommand 不认 MEOW_SKIP_WEB_BUILD，会再跑一次
+    # `pnpm --filter @meow/web build`：两个架构并行时会同时清空同一个 dist
+    # （ENOTEMPTY .../dist/wallpapers），也会让 dmg 打包的前端不再是外部 web job
+    # 的 artifact。和 Windows 的 build-gnu.ps1 同款做法：用临时 --config 把
+    # beforeBuildCommand 覆盖成 no-op（空串行为不稳）；每个进程用唯一临时文件，
+    # 避免 arm64/x64 并行时互相覆盖配置。
+    TAURI_CONFIG="$(mktemp "${TMPDIR:-/tmp}/meow-tauri-ci.XXXXXX")"
+    printf '%s\n' '{"build":{"beforeBuildCommand":"echo skip-web-build: reuse dist from artifact"}}' > "$TAURI_CONFIG"
 else
     (cd "$REPO/client" && pnpm --filter @meow/web build)
 fi
@@ -61,7 +74,11 @@ if [ "$DMG_MODE" = "hdiutil" ]; then
 else
     BUNDLES="app,dmg"
 fi
-(cd "$ROOT" && pnpm tauri build --target "$TARGET" --bundles "$BUNDLES")
+if [ -n "$TAURI_CONFIG" ]; then
+    (cd "$ROOT" && pnpm tauri build --target "$TARGET" --bundles "$BUNDLES" --config "$TAURI_CONFIG")
+else
+    (cd "$ROOT" && pnpm tauri build --target "$TARGET" --bundles "$BUNDLES")
+fi
 
 echo "[4/4] 重命名与断言"
 VER=$(python3 - "$ROOT/src-tauri/tauri.conf.json" <<'PY'

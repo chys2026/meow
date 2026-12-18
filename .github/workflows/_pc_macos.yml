@@ -384,6 +384,20 @@ jobs:
         working-directory: client
         run: pnpm --filter @meow/web build
 
+      # 与 _pc_shell.yml 同语义：dmg 必须只读复用上面这份 dist。build-macos.sh 在
+      # MEOW_SKIP_WEB_BUILD=1 时会把 Tauri beforeBuildCommand 覆盖成 no-op；这里
+      # 记录 index.html 的 mtime+size，构建后必须原样（被重建就说明覆盖没生效）。
+      - name: 记录前端 dist 指纹
+        id: distm
+        if: ${{ !inputs.plugins_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          F=client/apps/web/dist/index.html
+          [ -s "$F" ] || { echo "::error::缺少前端 dist：$F"; exit 1; }
+          echo "stamp=$(stat -f '%m:%z' "$F")" >> "$GITHUB_OUTPUT"
+          echo "dist stamp: $(stat -f '%m:%z' "$F")"
+
       - name: 安装 Rust（两个交叉目标）
         if: ${{ !inputs.plugins_only }}
         uses: dtolnay/rust-toolchain@stable
@@ -425,6 +439,8 @@ jobs:
       # ★ 两架构**并行**构建 dmg（2026-12-03 新增）：
       #   tauri 的输出目录按 target 三元组隔离（target/<triple>/release/），
       #   两套 rust 编译互不干扰；共用一份前端 dist。
+      #   build-macos.sh 在 MEOW_SKIP_WEB_BUILD=1 时给 tauri 传 --config 把
+      #   beforeBuildCommand 覆盖成 no-op，两个架构只读 dist，不再互相清空。
       #   日志各自落文件，失败时把两份都打出来，避免互相冲掉。
       - name: 构建 dmg（arm64 + x64 并行）
         if: ${{ !inputs.plugins_only }}
@@ -454,6 +470,20 @@ jobs:
             exit 1
           fi
           echo "两架构 dmg 构建完成"
+
+      - name: 断言前端未被重建
+        if: ${{ !inputs.plugins_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          F=client/apps/web/dist/index.html
+          BEFORE='${{ steps.distm.outputs.stamp }}'
+          AFTER=$(stat -f '%m:%z' "$F")
+          if [ "$BEFORE" != "$AFTER" ]; then
+            echo "::error::dist 被重建了（before=$BEFORE after=$AFTER）—— MEOW_SKIP_WEB_BUILD / beforeBuildCommand 覆盖没生效"
+            exit 1
+          fi
+          echo "OK：dist 未变，macOS dmg 打包用的是 web job 的产物"
 
       - name: 保存 Rust 缓存（仅 main）
         if: ${{ !inputs.plugins_only && github.ref == 'refs/heads/main' && steps.maccache.outputs.cache-hit != 'true' }}
