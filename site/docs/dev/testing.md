@@ -10,7 +10,7 @@
 cd client/apps/web && npx vitest run
 ```
 
-`client/apps/web/tests/` 下有 100+ 个测试文件，覆盖的都是**数值判据和纯函数**，不碰 DOM：
+`client/apps/web/tests/` 下有 240+ 个测试文件，覆盖的都是**数值判据和纯函数**，不碰 DOM：
 
 | 测试对象 | 为什么值得测 |
 |---|---|

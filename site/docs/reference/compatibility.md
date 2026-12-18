@@ -56,6 +56,7 @@ class jar），要么把 `spider` 直接指向 class jar。
 | iOS 客户端（未签名 IPA） | **1.2.22** | 端内 JVM；需 Apple ID 自签安装 |
 | 倒计时电源动作（关机 / 休眠 / 退出） | **1.2.22** | 电视关机需 root，无 root 自动改为退出 |
 | 多仓保存与一键切换 | **1.2.22** | 仓库列表存在后端 `config.depot.json` |
+| 内置红果短剧源 | **1.6.0** | 需 Node 运行时（TV 装 Node 模块；PC 先装 Node 再装 drpy；Docker 用 drpy 容器），缺运行时提示而不隐藏站点 |
 
 更早的能力没有逐版本记录，以实际界面为准。这张表只列能追溯到 CHANGELOG
 或代码里明确门槛的项。

@@ -70,6 +70,7 @@ const devSidebar = [
     text: '源与扩展',
     items: [
       { text: '配置系统', link: '/dev/config-system' },
+      { text: '源运行时矩阵与红果', link: '/dev/source-runtimes' },
       { text: '插件系统', link: '/dev/plugin-system' },
       { text: '插件生态统一规范', link: '/dev/plugin-ecosystem' },
     ],
@@ -88,6 +89,7 @@ const devSidebar = [
     text: '运维',
     items: [
       { text: '数据与状态', link: '/dev/data-state' },
+      { text: '网络出口（代理 / 安全 DNS）', link: '/dev/network-egress' },
       { text: 'Docker 部署', link: '/dev/docker' },
       { text: '公网部署与访问控制', link: '/dev/public-deployment' },
       { text: 'fnOS 网关身份接入', link: '/dev/fnos-gateway-auth' },
@@ -129,6 +131,14 @@ const guideSidebar = [
       { text: '点播与直播', link: '/guide/vod-live' },
       { text: '片库与缓存', link: '/guide/library' },
       { text: 'AI 助手', link: '/guide/ai' },
+    ],
+  },
+  {
+    text: '配置',
+    items: [
+      { text: '连接与网络', link: '/guide/network' },
+      { text: '插件与运行时', link: '/guide/plugins' },
+      { text: '缓存与存储', link: '/guide/storage' },
     ],
   },
   {

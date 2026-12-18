@@ -320,6 +320,11 @@ export const RATE_RESTORE_BUFFER_SEC = 20    // 缓冲到 20 s 才恢复倍速
   代理地址解析，必然 404。前端没有"按 host 决定是否代理"的逻辑，是否真代理由后端决定。
 - 跨源 `<track>` 不能直接吃代理地址（会要求 `<video crossorigin>`），字幕须转成 VTT 后用
   `blob:` URL 喂给播放器。
+- Guard / spider 的 `proxy://do=...` / `proxy:?` 伪地址（如 BiliGuard）：后端 `expandPlayUrl()` 展开成
+  `http://127.0.0.1:<port>/proxy?...`（`isPlayableUrl()` 不丢该类地址）；前端 `PlayView.selfProxySrc()` 换成当前后端可达地址后直连，
+  **不再包 `/api/proxy/stream`**（回环会被 SSRF 拦）。`play.format` 含 `dash` 或地址带 `type=mpd` 时
+  `VideoPlayer` 走 `dash.js`；后端把 B 站 DASH MPD 的 `BaseURL` 改写到 `/api/proxy/stream?url=…` 注入请求头，
+  避免分片直连被 403。
 
 ## 八、改这块之前
 

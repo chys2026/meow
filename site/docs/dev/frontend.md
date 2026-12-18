@@ -1,6 +1,6 @@
 # Web / PC 前端手册
 
-> 范围：`client/apps/web/src`，120 个 `.vue`/`.ts`、约 5.9 万行（另有 110+ 个测试文件在
+> 范围：`client/apps/web/src`，161 个 `.vue`/`.ts`、约 9.0 万行（另有 249 个测试文件在
 > `client/apps/web/tests`）。
 > 本文只写**当前状态与改动约束**：为什么这样做、动了会坏在哪、阈值是多少。
 > 端点与字段见 [API 契约](./api-contract.md)，播放/转码策略见 [播放与转码](./playback.md)，
@@ -52,8 +52,9 @@ src/
 │                 playerEvents、liveMerge、searchAffinity、searchRank、changelog、
 │                 networkRetry、types
 ├── ai/           意图解析、编排、工具、摘要、诊断、桥接、斜杠命令
-├── components/   32 个 .vue：common 22、layout 5（AppHeader / DesktopTopChrome /
-│                 MobileTabBar / ResizeHandles / WindowControls）、library 2、player 2、ai 1
+├── components/   37 个 .vue：common 26、layout 5（AppHeader / DesktopTopChrome /
+│                 MobileTabBar / ResizeHandles / WindowControls）、library 2、player 2、
+│                 ai 1、dev 1
 ├── composables/  useCardCols（按卡宽算列数）、useReturnRestore（返回恢复滚动/焦点）、
 │                 useWindowDrag（无边框窗口拖动/双击最大化）、useConfirm、useOverlayHost、
 │                 useReducedMotion
@@ -61,7 +62,7 @@ src/
 ├── views/        16 个路由视图
 ├── styles/       tokens.css（主题与断点的唯一运行时真源）
 ├── utils/        下集预取、弹幕候选标题清洗、历史分组、互斥播放、二维码
-└── tests/        测试与 src/ 平级：client/apps/web/tests，110+ 个文件
+└── tests/        测试与 src/ 平级：client/apps/web/tests，249 个文件
 ```
 
 **先认这几个大文件**（行数会漂，改前用 `wc -l` 复核）：

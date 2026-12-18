@@ -29,7 +29,7 @@
 
 > **一个内核（JVM 宿主）+ 一份配置（CatVod 语义）+ 一套状态（后端持久化）+ 三个渲染出口（TV/PC/Web）。**
 
-内核只有一份实现：`shared/ApiServer.java`（约 1.3 万行）+ `routes/` 8 个、`core/` 24 个、
+内核只有一份实现：`shared/ApiServer.java`（约 2.3 万行）+ `routes/` 9 个、`core/` 32 个、
 `sources/` 4 个模块。TV 壳把同一份 `shared/` 编译进去，两端分叉压在 `platform/` 六个类里。
 
 ### 0.2 四条判断
@@ -78,7 +78,7 @@ Fongmi（客户端内 DexClassLoader）与 zyfun（客户端内解释适配器�
 ┌─────────┴─────────────────┴─────────────────┴──────────────────────┐
 │  L2 内核层（唯一真相来源）                                            │
 │  ApiServer：站点表 + 分派 + 归一化 + 代理/弹幕/离线缓存               │
-│  routes/ 8 模块 · sources/ 4 模块 · core/ 24 模块                    │
+│  routes/ 9 模块 · sources/ 4 模块 · core/ 32 模块                    │
 └───────────────────────────┬───────────────────────────────────────┘
 ┌───────────────────────────┴───────────────────────────────────────┐
 │  L1 执行层（按 api 形态分派，顺序敏感）                                │
@@ -112,29 +112,30 @@ CMS 直连、脚本运行时还是 jar；具体类加载走 `platform.Bridge.loa
 ```
 server/host/src/
 ├── shared/                      ← TV 也编译这一份
-│   ├── ApiServer.java           入口 + 路由表 + 分派 + 归一化（约 1.3 万行）
+│   ├── ApiServer.java           入口 + 路由表 + 分派 + 归一化（约 2.3 万行）
 │   ├── platform/                6 个类：HttpServer / HttpExchange / Headers /
 │   │                            ServerProvider / Bridge / IosNative（两端差异的唯一注入点）
-│   ├── core/                    24 个：DataPaths / ConfigText / Doh / UrlSafety /
-│   │                            Jars / Dex2Jvm / DexJvmFix / Library / LibraryRoots /
+│   ├── core/                    32 个：DataPaths / ConfigText / Doh / SafeDns / Outbound /
+│   │                            OutNoise / EgressObserver / EgressStats / UrlSafety /
+│   │                            Jars / Dex2Jvm / DexJvmFix / DexStub / GuardBreaker /
+│   │                            GuardHostLocal / GuardLocal / Library / LibraryRoots /
 │   │                            PosterStore / Scrape / Transcode / VideoCache / Cast /
 │   │                            CastLan / CastReceiver / LogBuffer / SiteCtx /
-│   │                            EgressObserver / EgressStats / Trace / TraceStore /
-│   │                            MetricStore / MemoryExchange
-│   ├── routes/                  8 个：Api / StateRoutes / LibraryRoutes / CacheRoutes /
-│   │                            HealthRoutes / LogRoutes / LlmRelay / TraceRoutes
-│   └── sources/                 4 个：CmsSource / DoubanSource / NativeSource(s)
+│   │                            Trace / TraceStore / SearchTrace / MetricStore / MemoryExchange
+│   ├── routes/                  9 个：Api / StateRoutes / LibraryRoutes / CacheRoutes /
+│   │                            HealthRoutes / LogRoutes / LlmRelay / PanRoutes / TraceRoutes
+│   └── sources/                 4 个：CmsSource / DoubanSource / NativeSource / NativeSources
 ├── jvm/                         JvmHttpServer（包装 com.sun.net.httpserver）
-├── android/                     81 个 android.* stub（给 jar 内代码编译用）
+├── android/                     82 个 android.* stub（给 jar 内代码编译用）
 ├── com/github/catvod/           bean / crawler / net 等编译桩
 ├── Main.java / Test.java / SpiderHost.java
 ```
 
 | 组件 | 位置 | 规模（实测） |
 |---|---|---|
-| **Web 前端** | `client/apps/web/` | 120 个 `.vue`/`.ts`，16 条路由（含投屏接收页 `/ext-play`、诊断中心 `/diagnostics`） |
+| **Web 前端** | `client/apps/web/` | 161 个 `.vue`/`.ts`，16 条路由（含投屏接收页 `/ext-play`、诊断中心 `/diagnostics`） |
 | **PC 壳** | `client/apps/desktop/` | Tauri 2，`productName`「猫窝」 |
-| **TV 壳** | `client/apps/tv/` | 81 个 java 文件，`minSdk 26`，Media3 ExoPlayer 1.4.1 |
+| **TV 壳** | `client/apps/tv/` | 82 个 Java 文件，`minSdk 26`，Media3 ExoPlayer 1.4.1 |
 
 ### 1.3 启动序列
 

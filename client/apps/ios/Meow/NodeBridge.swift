@@ -151,7 +151,7 @@ enum NodeBridge {
             setenv("HGXRT_SOURCES", hgxSources.path, 1)
             setenv("HGXRT_STATE", hgxState.path, 1)
             /*
-             * 红果短剧门面（`/hongguo/*`）：device_id/keystore 与列表缓存落
+             * 红果短剧门面：device_id/keystore 与列表缓存落
              * Documents/gateway/hongguo，升级载荷不丢设备身份（上游有频控）。
              */
             let hongguoData = docs.appendingPathComponent("gateway/hongguo")

@@ -199,6 +199,7 @@ bridge 与 orchestrate 工具集一致，漏改一边就红。
    ↓
 第一段：确定性归因（无 LLM，< 100ms）
    采集 __playerDebug + __meowDiag + /api/logs + 当前路由
+   （含统一错误契约的 errorCode / stage / httpStatus 与最近一次 PlayFailure）
    规则库匹配 → {cause, evidence[], suggestion}
    ↓
 第二段（可选）：LLM 解释 / 追问
@@ -242,9 +243,10 @@ bridge 与 orchestrate 工具集一致，漏改一边就红。
 优先级 `blocking`（播不了）> `degraded`（能播但体验差）> `info`；
 一次命中多条全部列出，主因判断交给 LLM 或固定优先级。
 
-**证据链的现状**：`collectSources` 读 `window.__playerDebug`（播放器状态与
-`lastError`）与 `window.__meowDiag`（前端请求记录），加 `/api/logs`。早年"致命 hls
-错误不回写、分片请求冲掉请求缓冲、日志只记 method+path"三个缺口**已修复**
+**证据链的现状**：`collectSources` 读 `window.__playerDebug`（播放器状态、
+`lastError`、`hls.lastFailure` 的 `code/stage/httpStatus`）与 `window.__meowDiag`（前端请求记录），
+加 `/api/logs`；播放失败事件另有 `play_fail`（`diag/player-events.jsonl`，进诊断包）。
+早年"致命 hls 错误不回写、分片请求冲掉请求缓冲、日志只记 method+path"三个缺口**已修复**
 （致命错误照写、代理路径已进日志过滤、流失败有 warn 记录），诊断规则现在能稳定
 取到"分片 403/404"类证据。诊断用的缓冲与面向人的日志**过滤规则天然冲突**
 （前者只留失败、后者要全量排除高频路径），所以不共用同一个判断函数。
@@ -262,7 +264,7 @@ bridge 与 orchestrate 工具集一致，漏改一边就红。
 ```
 
 枚举只有这几档：`confidence` high/medium/low（多规则同命中降一档）、
-`severity` blocking/degraded/info、`evidence[].kind` hls/player/network/backend/style。
+`severity` blocking/degraded/info、`evidence[].kind` hls/player/network/backend/style/search。
 **没命中任何规则时返回 `cause: null`**——不要编一个 `UNKNOWN`：`cause: null` 让
 上层能区分"没诊断出问题"（视频本来能播）和"诊断出未知问题"。`ok: false` 只用于
 诊断本身失败（读不到 `__playerDebug` 等），此时带 `error`。
