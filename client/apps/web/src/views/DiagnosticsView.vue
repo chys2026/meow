@@ -460,7 +460,10 @@ async function downloadBundle(): Promise<void> {
 }
 
 function refresh(): void {
-  void loadEnv()
+  if (tab.value === 'env') {
+    void loadEnv()
+    return
+  }
   if (tab.value === 'trace') void loadTraces()
   else if (tab.value === 'metrics') void loadMetrics()
   else if (tab.value === 'doctor') {
@@ -754,7 +757,6 @@ async function loadNet(): Promise<void> {
 }
 
 onMounted(() => {
-  void loadEnv()
   // 播放失败页的「去诊断中心解禁」会带 ?tab=doctor 直达体检页签
   const q = String(route.query.tab || '')
   if (q === 'doctor') {
@@ -764,6 +766,7 @@ onMounted(() => {
     return
   }
   if (q && (TABS as readonly string[]).includes(q)) tab.value = q as Tab
+  if (tab.value === 'env') void loadEnv()
   void loadTraces()
   if (tab.value === 'metrics') void loadMetrics()
   else if (tab.value === 'net') void loadNet()
