@@ -346,17 +346,19 @@ def chat(
                         failed_candidates > 0, last_error,
                     )
                     return message
-                if accept_reasoning and (message.get("reasoning_content") or "").strip():
-                    # 质检/分类这类短 JSON 任务可以从 reasoning_content 里提取结果，
-                    # 不因推理模型正文为空而整条判失败。
-                    message["_provider"] = dep["provider"]
-                    message["_model"] = dep["model"]
-                    _notify_call(
-                        task_name, dep["provider"], dep["model"], True,
-                        int((time.monotonic() - started) * 1000),
-                        failed_candidates > 0, "reasoning_content",
-                    )
-                    return message
+                if accept_reasoning:
+                    rc = (message.get("reasoning_content") or "").strip()
+                    # 只有推理内容里已经出现完整 JSON 对象才直接接受；否则多半是
+                    # 思考被 max_tokens 截断，继续翻倍 max_tokens 重试拿正式正文。
+                    if "{" in rc and "}" in rc:
+                        message["_provider"] = dep["provider"]
+                        message["_model"] = dep["model"]
+                        _notify_call(
+                            task_name, dep["provider"], dep["model"], True,
+                            int((time.monotonic() - started) * 1000),
+                            failed_candidates > 0, "reasoning_content",
+                        )
+                        return message
                 if attempt == 0:
                     log.warning(
                         "模型只返回 reasoning_content（%s），%.1fs 后翻倍 max_tokens 重试",
@@ -771,7 +773,7 @@ def judge_answer(
             {"role": "system", "content": JUDGE_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=600,
+        max_tokens=800,
         settings=settings,
         model=model,
         timeout=25,
