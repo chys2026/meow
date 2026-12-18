@@ -67,8 +67,11 @@ describe('返回体感：页面先渲染旧数据，再静默刷新', () => {
     expect(search).toContain('function restoreSearchSnap(')
     expect(search).toContain('siteFilter.value = hit.siteFilter')
     expect(search).toContain('scope.value = hit.scope')
-    // watch 里先 restore 再静默 run
-    expect(search).toMatch(/const had = restoreSearchSnap\(k\)\s*\n\s*void run\(false, 0, had\)/)
+    // watch 里先 restore 再静默 run/接续任务
+    expect(search).toContain('function restoreSearchSnap(')
+    expect(search).toMatch(
+      /const restored = restoreSearchSnap\(k\)\s*\n\s*void run\(false, 0, restored\.had, restored\.taskId\)/,
+    )
     // 静默模式不清空
     expect(search).toContain('if (!silent) {\n    error.value = \'\'')
   })

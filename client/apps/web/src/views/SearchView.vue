@@ -15,6 +15,15 @@ export interface SearchSnap {
   groups: Array<{ vod_name: string; vod_pic: string; vod_remarks?: string; sources: any[] }>
   listPage: number
   listPageCount: number
+  /** 聚合任务仍在跑时的 taskId：返回搜索页直接接上快照，不重新起任务抢占 */
+  taskId?: string
+  /** 上次保存时任务是否已经收尾 */
+  final?: boolean
+  savedAt?: number
+  returned?: number
+  total?: number
+  noiseFiltered?: number
+  noiseDowngraded?: number
 }
 const SNAP_MAX = 8
 const snapCache = new Map<string, SearchSnap>()
@@ -51,6 +60,11 @@ import {
   reportClientLog,
   startSearch,
 } from '@/api'
+import {
+  dropSearchSession,
+  finishSearchSession,
+  rememberSearchSession,
+} from '@/api/searchSession'
 import { beginTrace, endTrace } from '@/trace'
 import { logEvent } from '@/api/logs'
 import { rankGroups } from '@/api/searchRank'
@@ -218,25 +232,34 @@ function snapKey(w: string): string {
   return `search|${store.current || ''}|${w}`
 }
 
-function restoreSearchSnap(w: string): boolean {
+function restoreSearchSnap(w: string): { had: boolean; taskId: string } {
   const k = w.trim()
-  if (!k) return false
+  if (!k) return { had: false, taskId: '' }
   const hit = snapGet(snapKey(k))
-  if (!hit) return false
+  if (!hit) return { had: false, taskId: '' }
   scope.value = hit.scope
   siteFilter.value = hit.siteFilter
-  list.value = hit.list
-  groups.value = hit.groups
+  list.value = hit.list || []
+  groups.value = hit.groups || []
   listPage.value = hit.listPage || 1
   listPageCount.value = hit.listPageCount || 1
-  searchFinal.value = true
-  return !!(hit.list.length || hit.groups.length)
+  searchProgress.value = { returned: hit.returned || 0, total: hit.total || 0 }
+  noiseFiltered.value = hit.noiseFiltered || 0
+  noiseDowngraded.value = hit.noiseDowngraded || 0
+  const taskId = hit.taskId || ''
+  // 还有 taskId 说明上次离开时后端任务仍在跑：先展示已有结果，再直接接上同一任务
+  searchFinal.value = !taskId && hit.final !== false
+  return { had: !!(hit.list.length || hit.groups.length), taskId }
 }
 
 function saveSearchSnap(): void {
   const k = wd.value.trim()
   if (!k) return
-  if (!list.value.length && !groups.value.length) return
+  // 还没出结果但任务已在跑也要存：返回时能接上同一个任务，不再 startSearch 抢占
+  if (!list.value.length && !groups.value.length && !searchTaskId.value) {
+    snapCache.delete(snapKey(k))
+    return
+  }
   snapSet(snapKey(k), {
     scope: scope.value,
     siteFilter: siteFilter.value,
@@ -244,6 +267,13 @@ function saveSearchSnap(): void {
     groups: groups.value,
     listPage: listPage.value,
     listPageCount: listPageCount.value,
+    taskId: searchTaskId.value || '',
+    final: searchFinal.value,
+    savedAt: Date.now(),
+    returned: searchProgress.value.returned,
+    total: searchProgress.value.total,
+    noiseFiltered: noiseFiltered.value,
+    noiseDowngraded: noiseDowngraded.value,
   })
 }
 
@@ -407,7 +437,7 @@ const { cols: listCols } = useCardCols({ width: contentWidth })
  * @param retry 内部用：本页第一次搜索已经自动重试过几次（见 catch 里的退避）
  * @param silent 静默刷新：不清空已有结果、不丢源筛选（返回搜索页时用）
  */
-async function run(force = false, retry = 0, silent = false) {
+async function run(force = false, retry = 0, silent = false, resumeTaskId = '') {
   const k = wd.value.trim()
   if (!k) return
   addSearchHistory(k)
@@ -416,7 +446,7 @@ async function run(force = false, retry = 0, silent = false) {
   loading.value = !silent || !hadData
   searchFinal.value = false
   searchStopped.value = false
-  searchTaskId.value = ''
+  searchTaskId.value = resumeTaskId || ''
   if (!silent) {
     error.value = ''
     list.value = []
@@ -429,6 +459,7 @@ async function run(force = false, retry = 0, silent = false) {
   const runId = ++runSeq
   try {
     if (scope.value === 'current' && store.current) {
+      searchTaskId.value = ''
       // 单源搜索也建树：失败时至少能看到"请求发了、后端回了什么码"
       beginTrace('search', 'search')
       const r = await fetchSearch(store.current, k, 1)
@@ -461,14 +492,46 @@ async function run(force = false, retry = 0, silent = false) {
        */
       // 聚合搜索的链路：后端会把每个源的 search.site span 追加到这条树上
       beginTrace('search', 'search')
-      const task = await startSearch(k, getPrefs().searchThreads, force)
-      if (runId !== runSeq) return
-      searchTaskId.value = task.taskId
-      let snapshot = await fetchSearchSnapshot(task.taskId)
-      // 首屏：先把手上的结果渲染出来，加载态保持到第一次拿到内容或任务结束
+      let activeTaskId = resumeTaskId && !force ? resumeTaskId : ''
+      let resumed = false
+      let firstSnap: any = null
+      if (activeTaskId) {
+        /*
+         * 返回搜索页：先接上离开时仍在跑的任务。
+         * 不能再 startSearch —— 后端每轮新任务都会作废旧轮，用户刚搜到一半
+         * 的结果会被清掉重跑，慢源又得重新等。
+         */
+        try {
+          firstSnap = await fetchSearchSnapshot(activeTaskId)
+          if (runId !== runSeq) return
+          resumed = true
+        } catch {
+          // 任务已被后端 prune / 后端重启过：退回普通搜索
+          activeTaskId = ''
+          firstSnap = null
+        }
+      }
+      if (!activeTaskId) {
+        const task = await startSearch(k, getPrefs().searchThreads, force)
+        if (runId !== runSeq) return
+        activeTaskId = task.taskId
+        rememberSearchSession(activeTaskId, k)
+        firstSnap = await fetchSearchSnapshot(activeTaskId)
+        if (runId !== runSeq) return
+      } else {
+        rememberSearchSession(activeTaskId, k)
+      }
+      const myTaskId = activeTaskId
+      searchTaskId.value = myTaskId
+      let snapshot = firstSnap
+      /*
+       * 静默刷新且已有旧结果、但不是接续任务（例如上次已完成、任务已被 prune）：
+       * 新任务跑完前保持旧列表不动，避免被中间的小快照覆盖成更少的条数。
+       */
+      const keepOldUntilDone = silent && hadData && !resumed
       let lastError = ''
       let pollFailures = 0
-      let renderedCount = -1
+      let renderedCount = groups.value.length
       const searchStartedAt = Date.now()
       let stallLogged = false
       while (true) {
@@ -495,8 +558,10 @@ async function run(force = false, retry = 0, silent = false) {
          * 遥控焦点都会被无意义的重渲染打断（不是后端出新结果，是轮询重复）。
          */
         if (groupsNow.length && (groupsNow.length !== renderedCount || snapshot.done)) {
-          groups.value = groupsNow
-          renderedCount = groupsNow.length
+          if (!keepOldUntilDone) {
+            groups.value = groupsNow
+            renderedCount = groupsNow.length
+          }
           loading.value = false
           maybeRevealResults()
         }
@@ -509,19 +574,24 @@ async function run(force = false, retry = 0, silent = false) {
            * 只在 done 这一次重排：渐进过程保持"新条目追加在末尾"，
            * 否则卡片会在用户眼前反复跳（TV 上还会把焦点带跑）。
            */
-          groups.value = rankGroups(groupsNow, k, await siteAffinity())
+          if (groupsNow.length || !keepOldUntilDone) {
+            groups.value = rankGroups(groupsNow, k, await siteAffinity())
+          }
           lastError = snapshot.error || ''
           searchTaskId.value = ''
+          finishSearchSession(myTaskId)
           endTrace(!lastError, lastError ? 'SEARCH_FAIL' : undefined)
           break
         }
+        // 离页前保留部分结果 + taskId：返回时不用重新起任务
+        saveSearchSnap()
         const pollElapsed = Date.now() - searchStartedAt
         await sleep(!groupsNow.length && pollElapsed < 1200
           ? SEARCH_POLL_BOOT_MS
           : searchPollDelay(pollElapsed))
         if (runId !== runSeq) return
         try {
-          snapshot = await fetchSearchSnapshot(task.taskId)
+          snapshot = await fetchSearchSnapshot(myTaskId)
           pollFailures = 0
         } catch (e: any) {
           /*
@@ -531,6 +601,7 @@ async function run(force = false, retry = 0, silent = false) {
           pollFailures++
           if (pollFailures >= 5) {
             lastError = e?.message || String(e)
+            dropSearchSession(myTaskId)
             logEvent('error', 'search', `搜索轮询连续失败 5 次：${lastError.slice(0, 160)}`)
             endTrace(false, 'SEARCH_POLL_FAIL')
             break
@@ -578,7 +649,7 @@ async function run(force = false, retry = 0, silent = false) {
       loading.value = false
       searchFinal.value = true
       searchTaskId.value = ''
-      // 结果留一份给"返回搜索页"（下一次挂载先渲染，再静默刷新）
+      // 结果留一份给"返回搜索页"（下一次挂载先渲染，再静默刷新/接续任务）
       saveSearchSnap()
       // 重试时外层这一次的 finally 会因 runId 变化被跳过，由最后一次收尾
       firstRun = false
@@ -605,6 +676,7 @@ function stopSearch() {
   runSeq++
   loading.value = false
   searchFinal.value = true
+  dropSearchSession(id)
   saveSearchSnap()
   if (id) void cancelSearch(id)
   try {
@@ -837,11 +909,13 @@ watch(
     const k = wd.value.trim()
     if (!k) return
     /*
-     * 返回搜索页（同一个词）时先渲染上次结果，再静默刷新：
-     * 不清空、不出骨架、不丢源筛选。新词没有缓存，走正常清空路径。
+     * 返回搜索页（同一个词）时先渲染上次结果：
+     *  - 离开时任务还在跑 → 接上同一个 taskId，不 startSearch 抢占旧任务；
+     *  - 上次已收尾/no taskId → 先展示旧结果，再静默刷新（失败不清空）；
+     * 新词没有缓存，走正常清空路径。
      */
-    const had = restoreSearchSnap(k)
-    void run(false, 0, had)
+    const restored = restoreSearchSnap(k)
+    void run(false, 0, restored.had, restored.taskId)
   },
   { immediate: true },
 )
@@ -866,23 +940,25 @@ function handleTvBackHere(): boolean {
 onMounted(() => {
   void loadHot()
   /*
-   * 进页面自动聚焦搜索框（2026-11-04 用户要求）。
-   * 等一帧：input 是 v-model 绑定的，首帧才有稳定几何；
-   * TV 上还要显式画 tv-nav 的焦点环（focus() 只移动 DOM 焦点）。
+   * 进空闲搜索页自动聚焦搜索框（2026-11-04 用户要求）。
+   * 从详情/播放返回时 wd 有值，此时不能抢焦点弹输入法 ——
+   * 交给 useReturnRestore 恢复原来的结果卡片焦点。
    */
-  void nextTick(() => {
-    const el = inputEl.value
-    if (!el) return
-    try {
-      el.focus({ preventScroll: true })
-    } catch {
-      /* 老内核不支持 focus 选项 */
-    }
-    if (document.documentElement.dataset.tv === '1') {
-      const w = window as unknown as { __meowTvFocus?: (t: Element, pin?: boolean) => boolean }
-      if (typeof w.__meowTvFocus === 'function') w.__meowTvFocus(el, true)
-    }
-  })
+  if (!wd.value.trim()) {
+    void nextTick(() => {
+      const el = inputEl.value
+      if (!el) return
+      try {
+        el.focus({ preventScroll: true })
+      } catch {
+        /* 老内核不支持 focus 选项 */
+      }
+      if (document.documentElement.dataset.tv === '1') {
+        const w = window as unknown as { __meowTvFocus?: (t: Element, pin?: boolean) => boolean }
+        if (typeof w.__meowTvFocus === 'function') w.__meowTvFocus(el, true)
+      }
+    })
+  }
   ;(window as unknown as { __meowTvPageBack?: () => boolean }).__meowTvPageBack =
     handleTvBackHere
   // App 的 watch(route.path) 早于本组件 onMounted，必须回头通知它重算接管者
@@ -890,14 +966,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  /*
-   * 作废本页所有在途轮询。
-   *
-   * 搜索是「启动任务 → 每 500ms 拉快照」，循环只检查 `runId !== runSeq`；
-   * 原来卸载时不动 runSeq，于是离开搜索页后仍会每 500ms 打一次后端，
-   * 直到长尾任务结束（实测 30 秒后还在拉，单次 61KB）。runSeq/hotSeq
-   * 自增后，循环下一轮就会 return，结果数组也能随组件释放。
-   */
+  // 离开前把当前部分结果和 taskId 留进会话缓存，返回时直接接上/恢复
+  saveSearchSnap()
+  // 作废本页在途轮询（后端任务继续跑，由共享会话供详情/返回复用）
   runSeq++
   hotSeq++
   const w = window as unknown as { __meowTvPageBack?: () => boolean }
@@ -1278,6 +1349,7 @@ onBeforeUnmount(() => {
             v-for="(h, i) in shownHits"
             :key="h.key"
             class="group rounded-lg text-left"
+            :data-hit="`${h.site}|${h.vod_id}`"
             :title="`${h.vod_name} · ${h.site_name}`"
             @click="openHit(h)"
           >
@@ -1314,6 +1386,7 @@ onBeforeUnmount(() => {
             v-for="h in shownHits"
             :key="h.key"
             class="flex w-full items-center gap-4 rounded-lg border border-line bg-surface p-3 text-left transition hover:border-accent/30 hover:bg-elevated"
+            :data-hit="`${h.site}|${h.vod_id}`"
             @click="openHit(h)"
           >
             <div class="h-20 w-14 shrink-0 overflow-hidden rounded bg-elevated">

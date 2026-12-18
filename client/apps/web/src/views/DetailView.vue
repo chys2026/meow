@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  cancelSearch,
   fetchDetail,
   fetchDoubanCredits,
   fetchPlay,
@@ -11,6 +12,7 @@ import {
   proxyImage,
   startSearch,
 } from '@/api'
+import { getReusableSearchSession } from '@/api/searchSession'
 import { startBatchCache } from '@/api/library'
 import type { Candidate, SearchGroup, VodItem } from '@/api/types'
 import { isFavorite, toggleFavorite } from '@/stores/favorites'
@@ -493,9 +495,22 @@ async function loadCredits() {
     /* 拉不到就保持文本形态，不影响详情页 */
   }
 }
+/** 从搜索页点进来的详情，返回时直接退回原搜索页（不新建一层搜索路由） */
+function cameFromSearch(): boolean {
+  try {
+    const back = (window.history.state as { back?: string } | null)?.back || ''
+    return back === '/search' || back.startsWith('/search?') || back.startsWith('/search/')
+  } catch {
+    return false
+  }
+}
 function searchOtherSources() {
   const t = searchTitle.value
   if (!t) return
+  if (cameFromSearch()) {
+    router.back()
+    return
+  }
   void router.push({ name: 'search', query: { wd: t } })
 }
 
@@ -516,6 +531,9 @@ const otherState = ref<'idle' | 'loading' | 'done'>('idle')
 /** 聚合仍在后台补充其他源（列表已先显示时给一句「仍在查找」） */
 const otherScanning = ref(false)
 let otherSeq = 0
+/** 详情页自己起的聚合任务（卸载时要取消；复用的搜索页任务不能取消） */
+let otherTaskId = ''
+let otherOwnsTask = false
 
 function normTitle(s: string): string {
   return (s || '').replace(/[\s·:：,，.。\-—_()（）\[\]【】]/g, '').toLowerCase()
@@ -546,12 +564,27 @@ function dedupeBySite(list: Candidate[]): Candidate[] {
   return out.sort((a, b) => Number(!!b.remarks) - Number(!!a.remarks))
 }
 
+function applyOtherSnap(snap: any, wd: string): boolean {
+  const groups = (snap.groups || []) as SearchGroup[]
+  const hit = pickGroup(groups, wd)
+  if (hit && hit.sources?.length) {
+    const have = new Set(otherSources.value.map((c) => c.site))
+    const add = dedupeBySite(hit.sources).filter((c) => !have.has(c.site))
+    if (add.length) otherSources.value = [...otherSources.value, ...add]
+    // 先有就先显示；后台继续补，otherScanning 控制「仍在查找」提示
+    if (otherSources.value.length) otherState.value = 'done'
+  }
+  return !!snap.done
+}
+
 async function loadOtherSources() {
   const wd = searchTitle.value
   if (!wd || otherState.value !== 'idle') return
   otherState.value = 'loading'
   otherScanning.value = true
   const seq = ++otherSeq
+  otherTaskId = ''
+  otherOwnsTask = false
   /*
    * 2026-12-06：改成**边搜边补**。
    *
@@ -564,35 +597,74 @@ async function loadOtherSources() {
    * 400ms 一次的成本可以忽略。snap.done 会提前退出。
    */
   const deadline = Date.now() + 20_000
+  let taskDone = false
   try {
-    const task = await startSearch(wd, getPrefs().searchThreads)
-    if (seq !== otherSeq) return
-    while (Date.now() < deadline) {
-      const snap = await fetchSearchSnapshot(task.taskId)
-      if (seq !== otherSeq) return
-      const groups = (snap as { groups?: SearchGroup[] }).groups || []
-      const hit = pickGroup(groups, wd)
-      if (hit && hit.sources?.length) {
-        const have = new Set(otherSources.value.map((c) => c.site))
-        const add = dedupeBySite(hit.sources).filter((c) => !have.has(c.site))
-        if (add.length) otherSources.value = [...otherSources.value, ...add]
-        // 先有就先显示；后台继续补，otherScanning 控制「仍在查找」提示
-        if (otherSources.value.length) otherState.value = 'done'
+    let taskId = ''
+    let snap: any = null
+    /*
+     * 从搜索页点进来时，搜索页的聚合任务可能还在跑或刚收尾：
+     * 直接接上同一个 taskId 的快照，不再 startSearch 抢走/作废旧任务。
+     */
+    const reusable = getReusableSearchSession()
+    if (reusable) {
+      try {
+        const first = await fetchSearchSnapshot(reusable.taskId)
+        if (seq !== otherSeq) return
+        const groups = (first as { groups?: SearchGroup[] }).groups || []
+        const hit = pickGroup(groups, wd)
+        if (hit && hit.sources?.length) {
+          taskId = reusable.taskId
+          snap = first
+        }
+      } catch {
+        /* 会话已过期（后端 prune/重启）：退回自己起搜索 */
       }
-      if ((snap as { done?: boolean }).done) break
+    }
+    if (!taskId) {
+      const task = await startSearch(wd, getPrefs().searchThreads)
+      if (seq !== otherSeq) return
+      taskId = task.taskId
+      otherTaskId = taskId
+      otherOwnsTask = true
+      snap = await fetchSearchSnapshot(taskId)
+      if (seq !== otherSeq) return
+    } else {
+      otherTaskId = taskId
+      otherOwnsTask = false
+    }
+    while (Date.now() < deadline) {
+      if (seq !== otherSeq) return
+      if (!snap) {
+        snap = await fetchSearchSnapshot(taskId)
+        if (seq !== otherSeq) return
+      }
+      if (applyOtherSnap(snap, wd)) {
+        taskDone = true
+        break
+      }
       /*
        * 有结果后把轮询降频（400ms → 800ms）：列表已经在屏上了，没必要
        * 每秒 2.5 次读快照；20s 窗口里请求数从约 50 降到约 30。
        * 快照是读后端内存（本地 HTTP，不重新打源站），低端设备也几乎无感。
        */
       await new Promise((r) => setTimeout(r, otherState.value === 'done' ? 800 : 400))
+      if (seq !== otherSeq) return
+      try {
+        snap = await fetchSearchSnapshot(taskId)
+      } catch {
+        break
+      }
     }
   } catch {
     /* 搜索失败就退回「去搜索」按钮，不影响详情本身 */
   } finally {
     if (seq === otherSeq) {
+      // 详情自己起、但到截止时间还没跑完的任务：卸载/收尾时取消，不再后台空转
+      if (otherOwnsTask && otherTaskId && !taskDone) void cancelSearch(otherTaskId)
       otherState.value = 'done'
       otherScanning.value = false
+      otherOwnsTask = false
+      otherTaskId = ''
     }
   }
 }
@@ -874,6 +946,14 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onDescResize)
+  // 停止「其他源」轮询；只有详情自己起的任务才取消，复用的搜索页任务留给返回后继续
+  const taskId = otherTaskId
+  const owns = otherOwnsTask
+  otherSeq++
+  otherScanning.value = false
+  otherTaskId = ''
+  otherOwnsTask = false
+  if (owns && taskId) void cancelSearch(taskId)
 })
 </script>
 
