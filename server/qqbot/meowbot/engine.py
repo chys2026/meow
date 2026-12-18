@@ -891,6 +891,7 @@ class Engine:
         stale_steps = 0
         require_first_tool = (
             (not contexts) and (not images) and (not force_code) and (not hint)
+            and (not _TIME_QUERY_RE.search(session_q))
         )
 
         for step in range(max_steps):

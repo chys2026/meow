@@ -153,9 +153,9 @@ def run_semantic_reviews(status, limit: int = 3) -> dict:
     for row in rows:
         evidence = ""
         try:
-            chunks = engine.store.search(row.get("question") or "", top_k=3)
+            chunks = engine.store.search(row.get("question") or "", top_k=5)
             evidence = "\n\n".join(
-                f"【{c.doc_title or c.title}｜{c.source}】\n{str(c.body or '')[:900]}"
+                f"【{c.doc_title or c.title}｜{c.source}】\n{str(c.body or '')[:650]}"
                 for c in chunks
             )
         except Exception:
