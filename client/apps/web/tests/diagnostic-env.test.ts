@@ -106,6 +106,29 @@ describe('本机环境采集：原生信息与降级口径', () => {
     expect(env.runtime).toBe('OpenJDK 9 Zero')
   })
 
+  it('fnOS 托管页：识别 fpk，展示应用版本与 Java/Node/Python 依赖', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'fpk'
+    document.documentElement.dataset.form = 'desktop'
+    const env = await collectClientEnv(undefined, {
+      installedVersion: '1.5.14',
+      info: {
+        app: 'meow',
+        version: '1.5.14',
+        deps: {
+          java: { ok: true, version: '21.0.2' },
+          node: { ok: false, version: null },
+          python: { ok: true, version: '3.12.4' },
+        },
+      },
+    })
+    expect(env.shell).toBe('fpk')
+    expect(env.shellVersion).toBe('1.5.14')
+    expect(env.runtime).toBe('fnOS 依赖：Java 21.0.2 · Node 缺失 · Python 3.12.4')
+    // 芯片架构/内核仍属浏览器所在机器，不能被 NAS 依赖顶替
+    expect(env.kernel).toBe('未知（浏览器不提供）')
+  })
+
   it('Web 浏览器：UA-CH 补系统/架构/位数，内核明确写未知', async () => {
     resetEnv()
     Object.defineProperty(navigator, 'userAgentData', {
@@ -190,6 +213,32 @@ describe('本机环境快照与文本', () => {
     expect(text).not.toContain('u:p@')
   })
 
+  it('后端部署形态优先读 env.deploy：k3s/containerd 不误报宿主机', async () => {
+    resetEnv()
+    const snap = await buildDiagnosticSnapshot({
+      profile: { provider: 'same-origin', base: '', mode: '' },
+      boot: null,
+      health: {
+        ok: true,
+        version: '1.5.14',
+        docker: false,
+        env: { os: 'Linux', osRelease: 'Debian 12', deploy: 'kubernetes' },
+      } as any,
+      skipFetch: true,
+    })
+    const backend = envGroups(snap).find((g) => g.title === '当前后端')!
+    expect(backend.rows.find((r) => r.label === '版本/部署')?.value).toBe('1.5.14 · Kubernetes 容器')
+
+    const embedded = await buildDiagnosticSnapshot({
+      profile: { provider: 'ios-embedded', base: 'http://127.0.0.1:9978', mode: '' },
+      boot: null,
+      health: { ok: true, version: '1.5.14', docker: false } as any,
+      skipFetch: true,
+    })
+    const eb = envGroups(embedded).find((g) => g.title === '当前后端')!
+    expect(eb.rows.find((r) => r.label === '版本/部署')?.value).toBe('1.5.14 · 端内进程')
+  })
+
   it('PC 外部后端时额外展示本机插件状态；模拟身份明确标记', () => {
     const snap: DiagnosticSnapshot = {
       generatedAt: 1_700_000_000_000,
@@ -261,5 +310,11 @@ describe('诊断中心落点与单一数据源', () => {
   it('iOS 复制诊断复用同一份环境快照', () => {
     expect(settings).toContain('buildDiagnosticSnapshot')
     expect(settings).toContain('formatDiagnosticEnvText(envSnap)')
+  })
+
+  it('诊断快照会等 fnOS 身份探测落定，避免冷启动误报成普通 Web', () => {
+    const util = readFileSync(join(ROOT, 'src/utils/diagnosticEnv.ts'), 'utf8')
+    expect(util).toContain('await probeCapability()')
+    expect(util).toContain('fpkInstalled.value?.version')
   })
 })

@@ -641,6 +641,8 @@ export interface BackendEnvInfo {
   java?: string
   javaVendor?: string
   vm?: string
+  /** 后端部署形态：docker / kubernetes / container / host / embedded（旧后端缺省） */
+  deploy?: string
 }
 
 export async function getHealth(): Promise<{

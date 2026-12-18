@@ -2896,6 +2896,7 @@ public class ApiServer {
             if (!vendor.isEmpty()) e.put("javaVendor", vendor);
             String vm = sysProp("java.vm.name");
             if (!vm.isEmpty()) e.put("vm", vm);
+            e.put("deploy", android ? "embedded" : detectDeployKind());
         } catch (Throwable ignored) {
             /* 字段不全不影响 health 主体 */
         }
@@ -2933,6 +2934,45 @@ public class ApiServer {
         } catch (Throwable ignored) {
         }
         return "";
+    }
+
+    /**
+     * 后端部署形态：docker / kubernetes / container / host。
+     *
+     * <p>只看 {@code /.dockerenv} 会把 k3s/containerd 容器误报成「宿主机」，
+     * 这里同时看 Kubernetes 注入的环境变量、podman 标记和 1 号进程 cgroup。
+     */
+    private static String detectDeployKind() {
+        try {
+            if (new java.io.File("/.dockerenv").exists()) return "docker";
+            String k8s = System.getenv("KUBERNETES_SERVICE_HOST");
+            if (k8s != null && !k8s.trim().isEmpty()) return "kubernetes";
+            if (new java.io.File("/run/.containerenv").exists()) return "container";
+            String cg = readSmallTextFile("/proc/1/cgroup").toLowerCase();
+            if (cg.contains("kubepods")) return "kubernetes";
+            if (cg.contains("docker")) return "docker";
+            if (cg.contains("containerd") || cg.contains("podman") || cg.contains("libpod")) {
+                return "container";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "host";
+    }
+
+    private static String readSmallTextFile(String path) {
+        java.io.File f = new java.io.File(path);
+        if (!f.isFile() || f.length() > 64 * 1024) return "";
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null && sb.length() < 4096) {
+                sb.append(line).append('\n');
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private static String healthJson() {

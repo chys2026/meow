@@ -11,8 +11,11 @@ import {
   formLabel,
   shellLabel,
   type ClientEnv,
+  type FpkClientInfo,
 } from '@/compat/diagnosticEnv'
+import { devShellOverride } from '@/compat/devShell'
 import { currentShell } from '@/compat/shell'
+import { fpkInfo, fpkInstalled, probeCapability } from '@/stores/appUpdate'
 import { currentBackendProfile, type BackendProfile, type BackendProvider } from './backendProfile'
 
 export interface PluginEnvView {
@@ -176,6 +179,26 @@ function pyStateText(raw: string): string {
   }
 }
 
+/**
+ * 部署形态：优先用后端上报的 `env.deploy`（能区分 k3s/containerd 与宿主机），
+ * 旧后端只有 `docker` 布尔时再退回。
+ */
+function deployText(
+  h: { docker?: boolean; env?: { deploy?: string } } | null,
+  provider: BackendProvider,
+): string {
+  if (provider === 'ios-embedded' || provider === 'tv-local') return '端内进程'
+  const kind = String(h?.env?.deploy || '').trim().toLowerCase()
+  if (kind === 'docker') return 'Docker 容器'
+  if (kind === 'kubernetes') return 'Kubernetes 容器'
+  if (kind === 'container') return '容器（非 Docker）'
+  if (kind === 'embedded') return '端内进程'
+  if (kind === 'host') return '宿主机 / 非容器'
+  if (h?.docker === true) return 'Docker 容器'
+  if (h?.docker === false) return '宿主机 / 非容器'
+  return BACKEND_MISSING
+}
+
 function runtimeText(h: {
   jsRuntimeBreaker?: string
   jsRuntimePy?: string
@@ -228,6 +251,19 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
         ? null
         : await bootInfo().catch(() => null)
 
+  // fnOS 托管页身份是异步探测出来的；诊断页冷启动直接进来时先等探测落定，
+  // 否则会把 fpk 误报成普通 Web。测试注入 skipFetch 时不发请求。
+  if (!input.skipFetch && !devShellOverride() && currentShell() === 'web') {
+    await probeCapability().catch(() => 'none')
+  }
+  const fpk: FpkClientInfo | undefined =
+    !input.skipFetch && currentShell() === 'fpk'
+      ? {
+          info: fpkInfo.value || undefined,
+          installedVersion: fpkInstalled.value?.version || '',
+        }
+      : undefined
+
   const client = await collectClientEnv(
     boot
       ? {
@@ -241,6 +277,7 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
           build: boot.build,
         }
       : undefined,
+    fpk,
   )
 
   let health: Awaited<ReturnType<typeof getHealth>> | null = null
@@ -273,12 +310,7 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
   if (heap != null) memoryParts.push(`堆上限 ${heap}MB`)
   if (uptime != null) memoryParts.push(`已运行 ${fmtUptime(uptime)}`)
 
-  const deploy =
-    h?.docker === true
-      ? 'Docker 容器'
-      : h?.docker === false
-        ? '宿主机 / 非 Docker'
-        : BACKEND_MISSING
+  const deploy = deployText(h, profile.provider)
 
   const backend: BackendEnvView = {
     provider: profile.provider,

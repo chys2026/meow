@@ -25,6 +25,27 @@ export interface DesktopClientInfo {
   build?: string
 }
 
+export interface FpkDepLike {
+  ok?: boolean
+  version?: string | null
+}
+
+export interface FpkDepsLike {
+  java?: FpkDepLike
+  node?: FpkDepLike
+  python?: FpkDepLike
+}
+
+export interface FpkClientInfo {
+  info?: {
+    app?: string
+    role?: string
+    version?: string
+    deps?: FpkDepsLike
+  }
+  installedVersion?: string
+}
+
 export interface ClientEnv {
   /** 界面/运行实际采用的壳（开发模拟时等于 simulatedTo） */
   shell: Shell
@@ -243,12 +264,32 @@ function webVersionSafe(): string {
   }
 }
 
+function fpkDepsText(deps?: FpkDepsLike): string {
+  if (!deps) return ''
+  const parts: string[] = []
+  for (const [name, d] of [
+    ['Java', deps.java],
+    ['Node', deps.node],
+    ['Python', deps.python],
+  ] as const) {
+    if (!d) continue
+    const ver = String(d.version || '').trim()
+    if (d.ok) parts.push(`${name} ${ver || '可用'}`)
+    else parts.push(`${name} 缺失`)
+  }
+  return parts.join(' · ')
+}
+
 /**
  * 采集当前设备环境（异步是因为 UA-CH 高熵值只能异步取）。
  *
  * @param desktop PC 壳 boot_info 返回的系统信息；旧壳没有时传空即可。
+ * @param fpk fnOS 壳探到的应用版本与依赖（fpk 页面本身是浏览器环境）。
  */
-export async function collectClientEnv(desktop?: DesktopClientInfo): Promise<ClientEnv> {
+export async function collectClientEnv(
+  desktop?: DesktopClientInfo,
+  fpk?: FpkClientInfo,
+): Promise<ClientEnv> {
   const override = devShellOverride()
   const realShell = override ? 'web' : detectRealShell()
   const shell = displayShell(realShell, override)
@@ -420,6 +461,14 @@ export async function collectClientEnv(desktop?: DesktopClientInfo): Promise<Cli
     shellVersion = MISSING_NATIVE
     shellBuild = MISSING_NATIVE
     runtime = MISSING_WEB
+    if (shell === 'fpk') {
+      // fnOS 托管页：页面引擎/设备系统仍属浏览器所在机器；应用版本与 Java/Node/Python
+      // 依赖由 meowd 壳提供，不能和 Web 包版本混在一起。
+      const ver = String(fpk?.installedVersion || fpk?.info?.version || '').trim()
+      if (ver) shellVersion = ver
+      const deps = fpkDepsText(fpk?.info?.deps)
+      if (deps) runtime = `fnOS 依赖：${deps}`
+    }
   }
 
   return {
