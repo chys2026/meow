@@ -343,6 +343,13 @@ class GovernanceExtendedTest(unittest.TestCase):
         self.assertIn("[已脱敏]", content)
         self.assertTrue(store.delete_shared_memory(sid))
 
+    def test_skip_semantic_judge_for_non_doc_questions(self):
+        self.assertTrue(operations.skip_semantic_judge("现在几点了"))
+        self.assertTrue(operations.skip_semantic_judge("现在几点了？"))
+        self.assertTrue(operations.skip_semantic_judge("你是谁"))
+        self.assertFalse(operations.skip_semantic_judge("怎么安装应用"))
+        self.assertFalse(operations.skip_semantic_judge("上次发版什么时间"))
+
     def test_analytics_judge_and_faq_draft_extended(self):
         metrics = analytics.MetricsStore(self.root / "a.sqlite3")
         self.addCleanup(metrics.close)

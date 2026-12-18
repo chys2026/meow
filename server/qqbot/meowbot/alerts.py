@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from pathlib import Path
 
 from . import operations
 
@@ -20,10 +22,32 @@ class AlertService:
         self.config = config
         self.settings = settings
         self.status = status
-        self._last_sent: dict[str, float] = {}
+        state_dir = getattr(config, "state_dir", None)
+        self._state_path = (Path(state_dir) / "alerts_state.json") if state_dir else None
+        self._last_sent: dict[str, float] = self._load_sent()
         self._down_since: float | None = None
         self._last_error = ""
         self._active: set[str] = set()
+
+    def _load_sent(self) -> dict[str, float]:
+        if self._state_path is None or not self._state_path.exists():
+            return {}
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            return {str(k): float(v) for k, v in dict(data).items()}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_sent(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._state_path.write_text(
+                json.dumps(self._last_sent, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
     def _groups(self) -> list[str]:
         raw = str(self.settings.value("alert_groups") or "")
@@ -94,6 +118,7 @@ class AlertService:
         if now - self._last_sent.get(kind, 0) < 3600:
             return
         self._last_sent[kind] = now
+        self._save_sent()
         for group in groups:
             try:
                 await send(group, text)

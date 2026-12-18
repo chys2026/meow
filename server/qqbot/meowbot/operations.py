@@ -15,6 +15,19 @@ from .analytics import build_dashboard
 
 log = logging.getLogger("meowbot.operations")
 
+# 这些是纯时间/身份/闲聊类问题，不依赖文档事实，交给语义裁判只会被模型内部
+# 过期日期或“资料未覆盖”误伤，直接跳过语义裁判。
+_NON_DOC_QUESTION_RE = re.compile(
+    r"^\s*(?:请问)?(?:现在几点|现在时间|当前时间|当前日期|今天几号|今天几月|"
+    r"今天几[日号]|今天星期几|今天周几|现在星期几|现在周几|北京时间|"
+    r"你是谁|你是什么模型|你是哪个模型|你叫什么|群里几个人|当前群里几个人|"
+    r"现在群里几个人|最近谁发过言|今天好热|好热啊|在吗|你好|谢谢)"
+)
+
+
+def skip_semantic_judge(question: str) -> bool:
+    return bool(_NON_DOC_QUESTION_RE.match(str(question or "")))
+
 
 def run_maintenance(memory=None, metrics=None, misses=None, feedback=None) -> dict:
     """轻量维护：清理过期记忆/话题、合并重复记忆、从缺口聚类补 FAQ 草稿。"""
@@ -151,9 +164,17 @@ def run_semantic_reviews(status, limit: int = 3) -> dict:
     except Exception:
         return result
     for row in rows:
+        question = row.get("question") or ""
+        if skip_semantic_judge(question):
+            metrics.record_judge(
+                row["id"], True, [], "非文档型问答，免语义裁判", status="done"
+            )
+            result["reviewed"] += 1
+            result["ok"] += 1
+            continue
         evidence = ""
         try:
-            chunks = engine.store.search(row.get("question") or "", top_k=5)
+            chunks = engine.store.search(question, top_k=5)
             evidence = "\n\n".join(
                 f"【{c.doc_title or c.title}｜{c.source}】\n{str(c.body or '')[:650]}"
                 for c in chunks
