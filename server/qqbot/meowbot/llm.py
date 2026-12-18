@@ -786,7 +786,7 @@ def judge_answer(
             {"role": "system", "content": JUDGE_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=800,
+        max_tokens=1400,
         settings=settings,
         model=model,
         timeout=25,
