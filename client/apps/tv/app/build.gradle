@@ -73,8 +73,8 @@ android {
         // 普通包保持 34。
         targetSdk guardAbi ? 28 : 34
         // 与主版本对齐（AGENTS §4.1 的六处版本号之外，TV 是第七处）
-        versionCode 1514
-        versionName '1.5.14'
+        versionCode 1600
+        versionName '1.6.0'
         // 默认指向宿主机上的 Web 容器；电视上第一次跑请用 intent extra 覆盖：
         //   adb shell am start -n com.meow.tv/.MainActivity --es url http://192.168.1.2:30010
         buildConfigField 'String', 'DEFAULT_URL', '"http://10.0.2.2:30010"'
