@@ -248,6 +248,50 @@ class ModelFirstTest(unittest.TestCase):
         self.assertIn("https://upchr.github.io/meow/guide/quick-start.html", answer.text)
         self.assertIn("guide/quick-start", answer.text)
 
+    def test_faq_guard_soft_passes_researched_manual_related_answer(self):
+        def fake_chat(config, messages, **kwargs):
+            if not any(m.get("tool_calls") for m in messages):
+                return {
+                    "content": "",
+                    "tool_calls": [self._call("search_docs", '{"query":"TCL 电视 Node"}', "c1")],
+                }
+            return {
+                "content": (
+                    "TCL 电视的猫窝客户端运行在 Android 上，Node 是独立 APK/原生组件，不能直接内置进 APP；"
+                    "系统限制导致普通安装包无法加载它。可以先在电脑或 NAS 跑后端，电视端只做播放。\n"
+                    "依据：guide/quick-start.md"
+                )
+            }
+
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat), \
+             patch.object(
+                 self.engine.toolbox,
+                 "run",
+                 return_value=ToolResult("TCL 电视节点说明", sources=[("guide/quick-start.md", "快速开始")]),
+             ):
+            answer = self.engine.answer("g", "u", "怎么安装应用")
+        self.assertEqual(answer.meta.get("status"), "agent")
+        self.assertEqual(answer.meta.get("faq_guard"), "soft_pass")
+        self.assertIn("TCL 电视", answer.text)
+        self.assertNotIn("按你的设备选一条路装", answer.text)
+
+    def test_context_reference_prefetches_recent_group_messages(self):
+        captured = {}
+
+        def fake_chat(config, messages, **kwargs):
+            captured["all"] = "\n".join(str(m.get("content") or "") for m in messages)
+            return {"content": "看到上面肥猫源站不能读取配置地址了，先检查源配置和网络。\n依据：guide/quick-start.md"}
+
+        self.engine.toolbox.context_provider = lambda *a, **k: {
+            "text": "群友A：肥猫源站不能读取配置地址\n管理员：我来看看",
+            "images": [],
+            "image_notes": [],
+        }
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat):
+            answer = self.engine.answer("g", "u", "看一下上面问题")
+        self.assertEqual(answer.meta.get("auto_group_context"), 1)
+        self.assertIn("肥猫源站不能读取配置地址", captured["all"])
+
     def test_quick_answer_without_links_not_replaced_when_steps_present(self):
         paraphrase = (
             "按你的设备选一条路装就行，不用重复装多个客户端。\n\n"

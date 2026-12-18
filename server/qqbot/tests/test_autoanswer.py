@@ -394,6 +394,24 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         filtered = [x for x in self.decisions.recent(10) if x["action"] == "filtered"]
         self.assertTrue(any(x["reason"] == "semantic_non_question" for x in filtered))
 
+    async def test_semantic_gate_filters_personal_chitchat(self):
+        auto = self.make()
+        result = {"answer": True, "confidence": 0.8, "reason": "问电视软件", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "你电视下载APP吗？"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.sent, [])
+        filtered = [x for x in self.decisions.recent(10) if x["action"] == "filtered"]
+        self.assertTrue(any(x["reason"] == "semantic_personal_chitchat" for x in filtered))
+
+    async def test_semantic_gate_keeps_personal_question_about_product(self):
+        auto = self.make()
+        result = {"answer": True, "confidence": 0.8, "reason": "问源", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "你用的什么源啊？"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(self.sent), 1)
+
     async def test_semantic_gate_passes_context_to_model(self):
         auto = self.make()
         calls = []

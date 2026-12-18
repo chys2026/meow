@@ -858,6 +858,13 @@ class AutoAnswerer:
                     "note": note,
                     "model": model,
                 }
+            if self._personal_chitchat(candidate):
+                return {
+                    "answer": False,
+                    "reason": "semantic_personal_chitchat",
+                    "note": note or "向群友发问的日常闲聊，未涉及猫窝求助",
+                    "model": model,
+                }
             return {
                 "answer": True,
                 "reason": "semantic_question",
@@ -871,6 +878,25 @@ class AutoAnswerer:
             "note": "模型不可用，规则兜底",
             "model": "",
         }
+
+    @staticmethod
+    def _personal_chitchat(candidate: Candidate) -> bool:
+        """拦住“你电视下载APP吗？”这类向群友发问、不含猫窝求助的日常闲聊。"""
+        if candidate.admin or candidate.attachments:
+            return False
+        text = (candidate.content or "").strip()
+        if not re.match(r"^(你|您|你们)", text):
+            return False
+        if not re.search(r"[吗么呢][？?]?$", text):
+            return False
+        strong = re.search(
+            r"(猫窝|meow|源|播放|导入|报错|插件|片库|转码|后端|弹幕|客户端|安装包|"
+            r"apk|ios|安卓|电视端|tv端|pc端|web端|更新|版本|配置|接口|收藏|备份|"
+            r"恢复|遥控|片单|聚合|直播|影视|剧集|解码|硬解|代理|投屏|字幕)",
+            text,
+            re.I,
+        )
+        return strong is None
 
     # -- 执行 ---------------------------------------------------------------
 

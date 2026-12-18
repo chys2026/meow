@@ -63,6 +63,27 @@ class LlmRetryTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 3.0])
 
+    def test_accept_reasoning_returns_reasoning_only(self):
+        ok = {"choices": [{"message": {
+            "content": "",
+            "reasoning_content": '先分析一下。\n{"ok": true, "issues": [], "reason": "回答可靠"}',
+        }}]}
+        with patch("meowbot.llm.urllib.request.urlopen", return_value=_Resp(ok)), patch(
+            "meowbot.llm.time.sleep"
+        ) as sleep:
+            msg = llm.chat(self.config, self.messages, retry=False, accept_reasoning=True)
+        self.assertIn("回答可靠", msg["reasoning_content"])
+        self.assertFalse(sleep.called)
+
+    def test_judge_parses_json_from_reasoning_content(self):
+        msg = {
+            "content": "",
+            "reasoning_content": '分析：资料一致。\n```json\n{"ok": true, "issues": [], "reason": "步骤一致"}\n```',
+        }
+        with patch("meowbot.llm.chat", return_value=msg):
+            result = llm.judge_answer(self.config, "问题", "回答", "资料")
+        self.assertEqual(result, {"ok": True, "issues": [], "reason": "步骤一致"})
+
     def test_401_not_retried(self):
         calls = []
 

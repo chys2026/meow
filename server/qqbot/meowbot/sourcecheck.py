@@ -41,7 +41,7 @@ log = logging.getLogger("meowbot.sourcecheck")
 MAX_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_REDIRECTS = 3
 USER_AGENT = "meowbot-source-check/1"
-URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]]+", re.I)
+URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
 SOURCE_WORDS = (
     "源", "api.json", "config", "兼容", "支持", "能不能用", "能用吗", "导入",
     "spider", "jar", "dex", "站",
@@ -251,7 +251,9 @@ class SafeFetcher:
             ips = self._resolve(host, port)
             ip = ips[0]
             p = urllib.parse.urlsplit(current)
-            path = urllib.parse.urlunsplit(("", "", p.path or "/", p.query, ""))
+            path = urllib.parse.quote(p.path or "/", safe="/%:@!$&'()*+,;=-._~")
+            if p.query:
+                path += "?" + urllib.parse.quote(p.query, safe="=&%:@!$'()*+,;/?-._~")
             headers = {
                 "Host": self._host_header(host, port, scheme),
                 "User-Agent": USER_AGENT,

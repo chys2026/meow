@@ -87,11 +87,23 @@ class SourceCheckTest(unittest.TestCase):
     def test_detect_source_request(self):
         self.assertEqual(sourcecheck.detect_source_request("https://a.test/api.json 这个源能否兼容").url,
                          "https://a.test/api.json")
+        adj = sourcecheck.detect_source_request(
+            "https://9280.kstore.vip/newwex.json这个源  初中课堂，高中课堂，能解析显示，点进去播放黑屏，源是正常的"
+        )
+        self.assertEqual(adj.url, "https://9280.kstore.vip/newwex.json")
         self.assertEqual(sourcecheck.detect_source_request("这个源能不能用").url, "")
         self.assertIsNone(sourcecheck.detect_source_request("https://a.test/video 好看吗"))
         self.assertIsNone(sourcecheck.detect_source_request("导入源包"))
         self.assertFalse(sourcecheck.looks_deep("转码很卡怎么办"))
         self.assertTrue(sourcecheck.looks_deep("缺少 spider 类"))
+
+    def test_fetch_chinese_path_is_percent_encoded(self):
+        _Handler.routes["/%E4%B8%AD%E6%96%87.json"] = (b'{"sites":[]}', "application/json")
+        result = sourcecheck.SafeFetcher(timeout=5, allow_private=True).fetch(
+            self.base + "/中文.json"
+        )
+        self.assertEqual(result.content_type, "application/json")
+        self.assertIn(b"sites", result.data)
 
     def test_config_and_dex_verdict(self):
         url = self.config()

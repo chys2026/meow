@@ -264,6 +264,7 @@ def chat(
     timeout: int | None = None,
     retry: bool = True,
     task: str | None = None,
+    accept_reasoning: bool = False,
 ) -> dict | None:
     """原始 chat 调用：按降级链逐个尝试，保留 tool_calls 供 agent 循环使用。
 
@@ -345,6 +346,17 @@ def chat(
                         failed_candidates > 0, last_error,
                     )
                     return message
+                if accept_reasoning and (message.get("reasoning_content") or "").strip():
+                    # 质检/分类这类短 JSON 任务可以从 reasoning_content 里提取结果，
+                    # 不因推理模型正文为空而整条判失败。
+                    message["_provider"] = dep["provider"]
+                    message["_model"] = dep["model"]
+                    _notify_call(
+                        task_name, dep["provider"], dep["model"], True,
+                        int((time.monotonic() - started) * 1000),
+                        failed_candidates > 0, "reasoning_content",
+                    )
+                    return message
                 if attempt == 0:
                     log.warning(
                         "模型只返回 reasoning_content（%s），%.1fs 后翻倍 max_tokens 重试",
@@ -418,13 +430,14 @@ AUTO_GATE_PROMPT = """你在判断一条群聊消息是否值得 MeowBot 主动�
 不要按固定关键词或标点判断；要像群友一样结合最近聊天理解真实意图。
 answer=true 的情况：
 - 用户在问猫窝/MeowTV/源/插件/播放/安装/配置/网络/片库等产品问题；
-- 用户在陈述故障、异常、缺失、对比结果（“只有备用2能读取”“更新后源没了”“电脑端不行”）；
-- 用户在补充上下文、追问他人的故障，或明显期待群里给出排查建议；
-- 即使没有问号、口语化、有错别字、只说半句，只要结合上下文是在求助产品问题。
+- 用户在陈述自己的猫窝使用故障、异常、缺失、对比结果（“只有备用2能读取”“更新后源没了”“电脑端不行”）；
+- 用户在补充上下文、追问他人的猫窝故障，或明显期待群里给出排查建议；
+- 即使没有问号、口语化、有错别字、只说半句，只要结合上下文是在求助猫窝产品问题。
 answer=false 的情况：
 - 纯寒暄、感谢、附和、玩笑、表情、无意义刷屏；
 - 明确已经解决/只是分享经验，没有新的求助或待处理问题；
-- 讨论与 Meow/猫窝完全无关的话题、交易、闲聊；
+- 讨论与 Meow/猫窝完全无关的话题、交易、日常闲聊；
+- 向某个群友发问的个人情况/设备/软件闲聊，没有描述自己的猫窝问题或求助（例如“你电视下载APP吗？”“你用哪个软件？”“你用的什么盒子？”）——即使出现电视/APP/下载等词也判 false；
 - 对某个群友的指令/喊话（不是向群里求助）。
 不确定时看最近聊天里是否正在处理 Meow 相关问题；仍无法判断则偏保守 answer=false。
 只输出一行 JSON，不要 Markdown、不要解释：
@@ -758,23 +771,25 @@ def judge_answer(
             {"role": "system", "content": JUDGE_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=220,
+        max_tokens=600,
         settings=settings,
         model=model,
         timeout=25,
         retry=False,
         task="judge",
+        accept_reasoning=True,
     )
-    raw = ((msg or {}).get("content") or "").strip()
-    if raw.startswith("```"):
-        raw = raw.strip("`").strip()
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-    except ValueError:
-        return None
+    raw = ((msg or {}).get("content") or (msg or {}).get("reasoning_content") or "").strip()
+    data = None
+    decoder = json.JSONDecoder()
+    for hit in re.finditer(r"\{", raw):
+        try:
+            obj, _ = decoder.raw_decode(raw[hit.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "ok" in obj:
+            data = obj
+            break
     if not isinstance(data, dict) or "ok" not in data:
         return None
     issues = data.get("issues") or []
