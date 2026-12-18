@@ -652,6 +652,11 @@ export async function getHealth(): Promise<{
   now?: number
   uptime?: number
   heapMaxMB?: number
+  heapUsedMB?: number
+  threads?: number
+  dataDir?: string
+  authRequired?: boolean
+  authSource?: string
   capabilities?: string[]
   jsRuntimeBreaker?: string
   jsRuntimePy?: string
@@ -661,6 +666,7 @@ export async function getHealth(): Promise<{
   sites?: number
   configuredSites?: number
   implementedSites?: number
+  nativeSources?: number
   ext?: number
   jarFailedCount?: number
   disabledCount?: number

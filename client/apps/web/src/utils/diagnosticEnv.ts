@@ -32,6 +32,8 @@ export interface BackendEnvView {
   providerLabel: string
   /** 脱敏后的生效地址（不含 query / 用户信息）；同源为空串 */
   base: string
+  /** 页面自身来源（同源部署时后端地址就是它），去掉 query/hash */
+  pageOrigin: string
   connected: boolean
   healthOk: boolean | null
   version: string
@@ -42,7 +44,17 @@ export interface BackendEnvView {
   bits: string
   java: string
   heapMaxMB: number | null
+  heapUsedMB: number | null
+  threads: number | null
   uptimeSec: number | null
+  /** 源/站点/jar 装载摘要 */
+  sources: string
+  /** 鉴权是否开启 + 配置来源（env / policy） */
+  auth: string
+  /** 后端时钟 - 客户端时钟（秒）；正数表示客户端慢 */
+  clockSkewSec: number | null
+  /** 后端数据目录（后端未提供时为空） */
+  dataDir: string
   capabilities: string[]
   runtime: string
   /** PC：本机插件状态（即使当前在用外部后端也展示，便于解释“为什么没生效”） */
@@ -219,6 +231,47 @@ function runtimeText(h: {
   return parts.join(' · ')
 }
 
+function sourceText(h: Awaited<ReturnType<typeof getHealth>> | null): string {
+  if (!h) return '未连接，无法读取'
+  const parts: string[] = []
+  const sites = typeof h.sites === 'number' ? h.sites : null
+  const configured = typeof h.configuredSites === 'number' ? h.configuredSites : null
+  if (sites != null) parts.push(`站点 ${sites}`)
+  if (configured != null && configured !== sites) parts.push(`配置 ${configured}`)
+  if (typeof h.ext === 'number') parts.push(`扩展 ${h.ext}`)
+  const nativeSources = typeof h.nativeSources === 'number' ? h.nativeSources : 0
+  if (nativeSources > 0) parts.push(`原生源 ${nativeSources}`)
+  const disabled = typeof h.disabledCount === 'number' ? h.disabledCount : 0
+  if (disabled > 0) parts.push(`禁用 ${disabled}`)
+  if (h.spiderJar === true) parts.push('jar 正常')
+  else if (h.spiderJar === false) parts.push('无内置 jar')
+  const jarFailed = typeof h.jarFailedCount === 'number' ? h.jarFailedCount : 0
+  if (jarFailed > 0) parts.push(`jar 失败 ${jarFailed}`)
+  if (h.spiderError) {
+    const err = String(h.spiderError).replace(/\s+/g, ' ').trim().slice(0, 48)
+    if (err) parts.push(`jar 错误：${err}`)
+  }
+  return parts.length ? parts.join(' · ') : BACKEND_MISSING
+}
+
+function authText(h: Awaited<ReturnType<typeof getHealth>> | null): string {
+  if (!h) return '未连接，无法读取'
+  if (!h.authRequired) return '未开启'
+  const src = String(h.authSource || '').trim()
+  if (src === 'env') return '已开启（环境变量）'
+  if (src === 'policy') return '已开启（策略文件）'
+  return '已开启'
+}
+
+function clockSkewText(skewSec: number | null, connected: boolean): string {
+  if (!connected) return '未连接，无法读取'
+  if (skewSec == null || !Number.isFinite(skewSec)) return BACKEND_MISSING
+  const abs = Math.abs(Math.round(skewSec))
+  if (abs <= 5) return '正常（≤5 秒）'
+  const who = skewSec > 0 ? '本机慢' : '本机快'
+  return `${abs >= 60 ? '⚠ ' : ''}${who} ${abs} 秒`
+}
+
 function fmtUptime(sec: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return ''
   if (sec < 60) return `${Math.round(sec)} 秒`
@@ -304,18 +357,37 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
   if (envTyped?.vm) javaParts.push(envTyped.vm)
   if (envTyped?.javaVendor) javaParts.push(envTyped.javaVendor)
   const heap = typeof h?.heapMaxMB === 'number' ? h.heapMaxMB : null
+  const heapUsed = typeof h?.heapUsedMB === 'number' ? h.heapUsedMB : null
+  const threads = typeof h?.threads === 'number' ? h.threads : null
   const uptime = typeof h?.uptime === 'number' ? h.uptime : null
   const memoryParts: string[] = []
   if (javaParts.length) memoryParts.push(javaParts.join(' · '))
-  if (heap != null) memoryParts.push(`堆上限 ${heap}MB`)
+  if (heap != null) {
+    memoryParts.push(heapUsed != null ? `堆上限 ${heap}MB（已用 ${heapUsed}MB）` : `堆上限 ${heap}MB`)
+  } else if (heapUsed != null) {
+    memoryParts.push(`堆已用 ${heapUsed}MB`)
+  }
+  if (threads != null) memoryParts.push(`线程 ${threads}`)
   if (uptime != null) memoryParts.push(`已运行 ${fmtUptime(uptime)}`)
 
   const deploy = deployText(h, profile.provider)
+  let pageOrigin = ''
+  try {
+    if (typeof location !== 'undefined' && location.origin) {
+      pageOrigin = sanitizeEndpoint(location.origin)
+    }
+  } catch {
+    /* 非浏览器环境没有 origin */
+  }
+  const backendNow = typeof h?.now === 'number' ? h.now : null
+  const clockSkewSec =
+    connected && backendNow != null ? Math.round((backendNow - Date.now()) / 1000) : null
 
   const backend: BackendEnvView = {
     provider: profile.provider,
     providerLabel: providerLabel(profile.provider),
     base: sanitizeEndpoint(profile.base),
+    pageOrigin,
     connected,
     healthOk: typeof h?.ok === 'boolean' ? h.ok : null,
     version: connected ? String(h?.version || BACKEND_MISSING) : '—',
@@ -330,7 +402,13 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
     bits: connected ? normalizeBits(envTyped?.bits) || BACKEND_MISSING : '未连接，无法读取',
     java: connected ? memoryParts.join(' · ') || BACKEND_MISSING : '未连接，无法读取',
     heapMaxMB: heap,
+    heapUsedMB: heapUsed,
+    threads,
     uptimeSec: uptime,
+    sources: connected ? sourceText(h) : '未连接，无法读取',
+    auth: connected ? authText(h) : '未连接，无法读取',
+    clockSkewSec,
+    dataDir: connected ? String(h?.dataDir || '').trim() : '',
     capabilities: Array.isArray(h?.capabilities) ? h.capabilities.map(String) : [],
     runtime: connected ? runtimeText(h) : '未连接，无法读取',
     localNote: hasLocalPlugins ? localPluginNote(boot?.plugins) : '',
@@ -367,6 +445,7 @@ export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
     { label: '架构/位数', value: `${c.arch} / ${c.bits}` },
     { label: '页面引擎', value: c.engine },
     { label: 'WebView 内核', value: c.webviewKernel },
+    { label: '视口', value: c.viewport },
     { label: '版本', value: appVer },
   ]
   if (c.runtime && !c.runtime.startsWith('未知')) {
@@ -378,16 +457,27 @@ export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
       ? '已连接 · 后端自检异常'
       : '已连接'
     : '未连接'
+  const addr =
+    b.base ||
+    (b.provider === 'same-origin'
+      ? b.pageOrigin
+        ? `同源（${b.pageOrigin}）`
+        : '同源（当前页面）'
+      : '—')
   const backendRows: EnvRow[] = [
     { label: '类型', value: `${b.providerLabel} · ${state}` },
-    { label: '地址', value: b.base || (b.provider === 'same-origin' ? '同源（当前页面）' : '—') },
+    { label: '地址', value: addr },
     { label: '版本/部署', value: `${b.version} · ${b.deploy}` },
     {
       label: '宿主',
       value: `系统 ${b.os} · 内核 ${b.kernel} · ${b.arch} / ${b.bits}`,
     },
+    { label: '源与站点', value: b.sources },
+    { label: '鉴权', value: b.auth },
     { label: 'JVM/资源', value: b.java },
+    { label: '时钟偏差', value: clockSkewText(b.clockSkewSec, b.connected) },
   ]
+  if (b.dataDir) backendRows.push({ label: '数据目录', value: b.dataDir })
   if (b.localNote && b.provider !== 'desktop-plugin') {
     backendRows.push({ label: '本机插件', value: b.localNote })
   }
@@ -432,6 +522,7 @@ export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
   lines.push(`架构/位数: ${c.arch} / ${c.bits}`)
   lines.push(`页面引擎: ${c.engine}`)
   lines.push(`WebView 内核: ${c.webviewKernel}`)
+  lines.push(`视口: ${c.viewport}`)
   const buildText =
     c.shellBuild && !c.shellBuild.startsWith('未知') ? `（构建 ${c.shellBuild}）` : ''
   lines.push(`应用版本: 壳 ${c.shellVersion}${buildText} / Web ${c.webVersion}`)
@@ -439,10 +530,15 @@ export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
 
   const b = s.backend
   const state = b.connected ? (b.healthOk === false ? '已连接（后端自检异常）' : '已连接') : '未连接'
-  lines.push(`当前后端: ${b.providerLabel} · ${state}${b.base ? ` · ${b.base}` : ''}`)
+  const addr = b.base || (b.provider === 'same-origin' && b.pageOrigin ? b.pageOrigin : '')
+  lines.push(`当前后端: ${b.providerLabel} · ${state}${addr ? ` · ${addr}` : ''}`)
   lines.push(`后端版本: ${b.version} · ${b.deploy}`)
   lines.push(`后端宿主: 系统 ${b.os} · 内核 ${b.kernel} · ${b.arch} / ${b.bits}`)
+  lines.push(`源与站点: ${b.sources}`)
+  lines.push(`鉴权: ${b.auth}`)
   lines.push(`JVM/资源: ${b.java}`)
+  lines.push(`时钟偏差: ${clockSkewText(b.clockSkewSec, b.connected)}`)
+  if (b.dataDir) lines.push(`数据目录: ${b.dataDir}`)
   lines.push(`运行时: ${b.runtime}`)
   if (b.localNote && b.provider !== 'desktop-plugin') lines.push(`本机插件: ${b.localNote}`)
   if (s.pluginsApplicable) {

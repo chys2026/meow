@@ -929,7 +929,7 @@ async function copyDoctor(): Promise<void> {
             :key="r.label + ':' + r.value"
             class="flex gap-2 text-[11px] leading-5"
           >
-            <span class="w-16 shrink-0 text-ink-3">{{ r.label }}</span>
+            <span class="w-20 shrink-0 text-ink-3">{{ r.label }}</span>
             <span class="min-w-0 flex-1 break-words text-ink-2">{{ r.value }}</span>
           </div>
         </div>

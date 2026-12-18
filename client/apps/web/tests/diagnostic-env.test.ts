@@ -206,6 +206,17 @@ describe('本机环境快照与文本', () => {
         docker: true,
         uptime: 90061,
         heapMaxMB: 256,
+        heapUsedMB: 80,
+        threads: 42,
+        dataDir: '/data/meow',
+        authRequired: true,
+        authSource: 'env',
+        now: Date.now() + 120_000,
+        sites: 48,
+        configuredSites: 50,
+        ext: 12,
+        disabledCount: 1,
+        spiderJar: true,
         capabilities: ['trace'],
         jsRuntimeBreaker: 'closed',
         jsRuntimePy: 'no',
@@ -231,7 +242,14 @@ describe('本机环境快照与文本', () => {
     expect(map['版本/部署']).toBe('1.5.14 · Docker 容器')
     expect(map['宿主']).toBe('系统 Debian GNU/Linux 12 · 内核 6.1.0-fnos · x64 / 64 位')
     expect(map['JVM/资源']).toContain('Java 17.0.9')
-    expect(map['JVM/资源']).toContain('堆上限 256MB')
+    expect(map['JVM/资源']).toContain('堆上限 256MB（已用 80MB）')
+    expect(map['JVM/资源']).toContain('线程 42')
+    expect(map['源与站点']).toContain('站点 48')
+    expect(map['源与站点']).toContain('配置 50')
+    expect(map['源与站点']).toContain('jar 正常')
+    expect(map['鉴权']).toBe('已开启（环境变量）')
+    expect(map['时钟偏差']).toContain('本机慢')
+    expect(map['数据目录']).toBe('/data/meow')
 
     const runtime = groups.find((g) => g.title === '运行时与插件')!
     expect(runtime.rows[0].value).toContain('JS 熔断：closed（未熔断）')
@@ -241,6 +259,10 @@ describe('本机环境快照与文本', () => {
     expect(text).toContain('## 猫窝运行环境')
     expect(text).toContain('WebView 内核:')
     expect(text).toContain('后端宿主: 系统 Debian GNU/Linux 12')
+    expect(text).toContain('源与站点: 站点 48')
+    expect(text).toContain('鉴权: 已开启（环境变量）')
+    expect(text).toContain('时钟偏差:')
+    expect(text).toContain('数据目录: /data/meow')
     expect(text).toContain('当前后端: 外部后端（手填地址） · 已连接')
     expect(text).not.toContain('token=')
     expect(text).not.toContain('u:p@')
@@ -287,6 +309,7 @@ describe('本机环境快照与文本', () => {
         bits: '64 位',
         engine: 'Edge 131.0 (Chromium)',
         webviewKernel: 'Chromium 131.0.6778.86',
+        viewport: '1440×900 · DPR 1',
         shellVersion: '1.5.14',
         shellBuild: '未知（旧版壳未提供）',
         webVersion: '1.5.14',
@@ -296,6 +319,7 @@ describe('本机环境快照与文本', () => {
         provider: 'remote',
         providerLabel: '外部后端（手填地址）',
         base: 'http://nas:9979',
+        pageOrigin: 'http://localhost:5173',
         connected: true,
         healthOk: true,
         version: '1.5.14',
@@ -306,7 +330,13 @@ describe('本机环境快照与文本', () => {
         bits: '64 位',
         java: 'Java 17 · 堆上限 256MB',
         heapMaxMB: 256,
+        heapUsedMB: 80,
+        threads: 42,
         uptimeSec: 100,
+        sources: '站点 48 · 扩展 12 · jar 正常',
+        auth: '未开启',
+        clockSkewSec: 0,
+        dataDir: '/data/meow',
         capabilities: [],
         runtime: 'JS 熔断：closed（未熔断） · PY 能力：支持',
         localNote: '影视后端：运行中 1.5.14',

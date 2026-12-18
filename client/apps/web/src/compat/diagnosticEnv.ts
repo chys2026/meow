@@ -62,6 +62,8 @@ export interface ClientEnv {
   engine: string
   /** 渲染内核版本：Chromium x / WebKit x / Gecko（不是浏览器产品版本） */
   webviewKernel: string
+  /** 视口尺寸与像素比（TV/PC 布局排障用） */
+  viewport: string
   shellVersion: string
   shellBuild: string
   webVersion: string
@@ -297,6 +299,15 @@ export async function collectClientEnv(
   const shell = displayShell(realShell, override)
   const form = formOfSafe()
   const webVersion = webVersionSafe()
+  let viewport = ''
+  try {
+    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+      const dpr = Number(window.devicePixelRatio || 1)
+      viewport = `${Math.round(window.innerWidth)}×${Math.round(window.innerHeight)} · DPR ${Number(dpr.toFixed(2))}`
+    }
+  } catch {
+    /* 视口不可用就不展示 */
+  }
 
   let deviceModel = ''
   let osName = ''
@@ -518,6 +529,7 @@ export async function collectClientEnv(
     bits: bits || MISSING_NATIVE,
     engine: engine || MISSING_NATIVE,
     webviewKernel: webviewKernel || MISSING_NATIVE,
+    viewport: viewport || MISSING_WEB,
     shellVersion: shellVersion || MISSING_NATIVE,
     shellBuild: shellBuild || MISSING_NATIVE,
     webVersion: webVersion || MISSING_NATIVE,
