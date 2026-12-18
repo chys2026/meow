@@ -223,6 +223,7 @@ import {
 import { clearSearchHistory, listSearchHistory } from '@/stores/searchHistory'
 import { iosNotify, tvInlineInput } from '@/api/nativeBridge'
 import { qrSvg } from '@/utils/qr'
+import { buildDiagnosticSnapshot, formatDiagnosticEnvText } from '@/utils/diagnosticEnv'
 import FpkUpgradePanel from '@/components/common/FpkUpgradePanel.vue'
 import UpdateCenter from '@/components/common/UpdateCenter.vue'
 import GitAccelPanel from '@/components/common/GitAccelPanel.vue'
@@ -5923,8 +5924,14 @@ async function copyIosDiagnostics() {
   const lines: string[] = []
   lines.push('## 猫窝 iOS 诊断')
   lines.push(`时间: ${new Date().toISOString()}`)
-  lines.push(`构建: ${iosDiag.value.build || '?'}  版本: ${iosDiag.value.version || '?'}`)
-  lines.push(`网关: ${iosDiag.value.apiBase || '(空)'}  运行时: ${iosDiag.value.runtime || '?'}`)
+  // 与诊断中心「本机环境」共用同一快照，避免两处字段/版本口径不一致
+  const envSnap = await buildDiagnosticSnapshot().catch(() => null)
+  if (envSnap) {
+    lines.push(formatDiagnosticEnvText(envSnap))
+  } else {
+    lines.push(`构建: ${iosDiag.value.build || '?'}  版本: ${iosDiag.value.version || '?'}`)
+    lines.push(`网关: ${iosDiag.value.apiBase || '(空)'}  运行时: ${iosDiag.value.runtime || '?'}`)
+  }
   lines.push(`页面: ${location.href}  壳: ${document.documentElement.dataset.shell || '?'}`)
   lines.push(`UA: ${uaText()}`)
   try {

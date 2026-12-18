@@ -1,6 +1,8 @@
 import Foundation
 // 改后端地址要重建 WKUserScript（见 reloadWebWithCurrentBackend）
 import WebKit
+import UIKit
+import Darwin
 
 /// 启动顺序：
 ///  1. 准备沙盒数据目录（首次启动播种空配置）
@@ -303,8 +305,23 @@ final class Bootstrap: ObservableObject {
         var js: [String] = []
         // 壳身份：前端 compat/shell.ts 只认桥对象（不看 UA —— Safari 打开同一页面
         // 仍必须是 web 壳）。桥在 WKUserScript(.atDocumentStart) 注入，早于页面脚本。
+        var device = utsname()
+        var machine = ""
+        var kernel = ""
+        if uname(&device) == 0 {
+            machine = Self.cString(&device.machine)
+            kernel = Self.cString(&device.release)
+        }
+        let bits = MemoryLayout<Int>.size * 8
+        let deviceModel = Self.jsString(UIDevice.current.model)
+        let systemName = Self.jsString(UIDevice.current.systemName)
+        let systemVersion = Self.jsString(UIDevice.current.systemVersion)
         js.append("window.meowIos={platform:'ios',version:'\(Self.appVersion())',"
                   + "build:'\(Self.buildId())',"
+                  + "systemName:'\(systemName)',systemVersion:'\(systemVersion)',"
+                  + "deviceModel:'\(deviceModel)',machine:'\(Self.jsString(machine))',"
+                  + "kernel:'\(Self.jsString(kernel))',arch:'\(Self.hostArch())',bits:\(bits),"
+                  + "engine:'WKWebView (WebKit)',"
                   + "apiBase:'\(Self.jsString(base))',"
                   + "runtime:'OpenJDK 9 Zero（静态链接 · -Xint）'}")
         /*
@@ -440,6 +457,24 @@ final class Bootstrap: ObservableObject {
 
     private static func appVersion() -> String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    /// 把 `utsname` 里的 C 字符元组转成 Swift 字符串（诊断信息用）。
+    private static func cString<T>(_ value: inout T) -> String {
+        withUnsafeBytes(of: &value) { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+
+    private static func hostArch() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return ""
+        #endif
     }
 
     /// 构建标识（CI 注入的 git SHA + 时间）：设置页显示它，用户装完能确认是哪个包。

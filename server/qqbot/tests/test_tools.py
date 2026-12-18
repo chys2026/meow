@@ -194,6 +194,26 @@ class ToolboxTest(unittest.TestCase):
         self.assertIn("09:58 群友1", result.content)
         self.assertEqual(result.images, ["data:image/jpeg;base64,AA=="])
 
+    def test_parse_diagnostics_extracts_client_env_block(self):
+        text = (
+            "## 猫窝运行环境\\n"
+            "端型: TV (Android)\\n"
+            "系统: Android 9 (SDK 28)\\n"
+            "内核: 4.9.233-perf\\n"
+            "架构/位数: arm64 / 64 位\\n"
+            "应用版本: 壳 1.5.14（构建 1514） / Web 1.5.14\\n"
+            "当前后端: 本机插件后端 · 已连接 · http://127.0.0.1:9979\\n"
+            "后端版本: 1.5.14 · Docker 容器\\n"
+            "运行时: JS 熔断：closed（未熔断） · PY 能力：不支持\\n"
+        )
+        result = self.tools.run("parse_diagnostics", '{"text":"' + text.replace('"', '\\"') + '"}', "u1")
+        self.assertIn("本机环境", result.content)
+        self.assertIn("端型=TV (Android)", result.content)
+        self.assertIn("内核=4.9.233-perf", result.content)
+        self.assertIn("TV / Android", result.content)
+        self.assertIn("1.5.14", result.content)
+        self.assertIn("9979", result.content)
+
     def test_parse_diagnostics_classifies_source_import(self):
         result = self.tools.run(
             "parse_diagnostics",

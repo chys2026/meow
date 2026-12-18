@@ -16,6 +16,12 @@ import { listTraces, type TraceRecord } from '@/trace'
 import { meowDoctor, type DoctorCheck } from '@/ai/traceTools'
 import { readClientLogs, readEvents } from '@/api/logs'
 import { iosCopyText, iosSaveUrl } from '@/api/nativeBridge'
+import {
+  buildDiagnosticSnapshot,
+  envGroups,
+  formatDiagnosticEnvText,
+  type DiagnosticSnapshot,
+} from '@/utils/diagnosticEnv'
 
 const router = useRouter()
 const route = useRoute()
@@ -24,9 +30,74 @@ const route = useRoute()
 const bundleMsg = ref('')
 /** 「复制体检结果」的可见反馈（TV 上无剪贴板，必须给字） */
 const copyMsg = ref('')
+/** 本机环境卡片：单一快照供界面 / 复制 / 诊断包共用 */
+const envSnapshot = ref<DiagnosticSnapshot | null>(null)
+const envBusy = ref(false)
+const envMsg = ref('')
+const envGroupsView = computed(() => envGroups(envSnapshot.value))
+const envText = computed(() =>
+  envSnapshot.value ? formatDiagnosticEnvText(envSnapshot.value) : '',
+)
 
-type Tab = 'trace' | 'metrics' | 'doctor' | 'net' | 'bundle'
-const tab = ref<Tab>('trace')
+async function loadEnv(): Promise<void> {
+  if (envBusy.value) return
+  envBusy.value = true
+  envMsg.value = ''
+  try {
+    envSnapshot.value = await buildDiagnosticSnapshot()
+  } catch {
+    /* 采集失败不阻塞诊断页其余内容；卡片保留为等待数据 */
+  } finally {
+    envBusy.value = false
+  }
+}
+
+/** 跨端复制：iOS 原生剪贴板 → navigator.clipboard → execCommand。 */
+async function copyText(text: string): Promise<boolean> {
+  if (!text) return false
+  if (iosCopyText(text)) return true
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    /* 落到 execCommand */
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function copyEnv(): Promise<void> {
+  if (!envSnapshot.value) await loadEnv()
+  const ok = await copyText(envText.value)
+  envMsg.value = ok ? '已复制运行环境' : '复制失败，请截屏或到诊断包导出'
+  setTimeout(() => {
+    if (envMsg.value) envMsg.value = ''
+  }, 3000)
+}
+
+const TABS = ['env', 'trace', 'metrics', 'doctor', 'net', 'bundle'] as const
+type Tab = (typeof TABS)[number]
+const TAB_LABELS: Record<Tab, string> = {
+  env: '本机环境',
+  trace: '链路',
+  metrics: '指标',
+  doctor: '体检',
+  net: '网络',
+  bundle: '诊断包',
+}
+/** 进入诊断中心默认落在「本机环境」，其余页签按需加载 */
+const tab = ref<Tab>('env')
 
 const loading = ref(true)
 const error = ref('')
@@ -333,7 +404,15 @@ function clientSnapshot(): Record<string, unknown> {
   } catch {
     native = null
   }
-  return { generatedAt: Date.now(), route: location.hash, events, native }
+  // 运行环境诊断是客户端与后端环境的联合摘要；snapshot 内地址已脱敏、不含 token。
+  const env = envSnapshot.value
+  return {
+    generatedAt: Date.now(),
+    route: location.hash,
+    events,
+    native,
+    env: env ? { ...env, envText: formatDiagnosticEnvText(env) } : null,
+  }
 }
 
 /**
@@ -346,6 +425,7 @@ function clientSnapshot(): Record<string, unknown> {
 async function downloadBundle(): Promise<void> {
   bundleMsg.value = ''
   try {
+    if (!envSnapshot.value) await loadEnv()
     const token = localStorage.getItem('meow.authToken') || ''
     const headers: Record<string, string> = {}
     if (token) headers['X-Meow-Token'] = token
@@ -380,6 +460,10 @@ async function downloadBundle(): Promise<void> {
 }
 
 function refresh(): void {
+  if (tab.value === 'env') {
+    void loadEnv()
+    return
+  }
   if (tab.value === 'trace') void loadTraces()
   else if (tab.value === 'metrics') void loadMetrics()
   else if (tab.value === 'doctor') {
@@ -674,14 +758,18 @@ async function loadNet(): Promise<void> {
 
 onMounted(() => {
   // 播放失败页的「去诊断中心解禁」会带 ?tab=doctor 直达体检页签
-  if (String(route.query.tab || '') === 'doctor') {
+  const q = String(route.query.tab || '')
+  if (q === 'doctor') {
     tab.value = 'doctor'
     void runDoctor()
     void loadGuard()
     return
   }
+  if (q && (TABS as readonly string[]).includes(q)) tab.value = q as Tab
+  if (tab.value === 'env') void loadEnv()
   void loadTraces()
-  void loadMetrics()
+  if (tab.value === 'metrics') void loadMetrics()
+  else if (tab.value === 'net') void loadNet()
 })
 
 /* ------------------------------------------------------------------ 结论与一键排查 */
@@ -748,7 +836,7 @@ const checkAllBusy = ref(false)
 async function checkAll(): Promise<void> {
   checkAllBusy.value = true
   try {
-    await Promise.all([loadTraces(), loadMetrics(), runDoctor(), loadNet(), loadGuard()])
+    await Promise.all([loadEnv(), loadTraces(), loadMetrics(), runDoctor(), loadNet(), loadGuard()])
     const bads = checks.value.filter((c) => !c.ok)
     const fails = traces.value.filter((t) => !t.ok)
     const noNet = netProbes.value.filter((p) => p.trusted === 'none')
@@ -776,30 +864,10 @@ async function copyDoctor(): Promise<void> {
     copyMsg.value = '先点一次体检'
     return
   }
-  if (iosCopyText(text)) {
-    copyMsg.value = `已复制 ${checks.value.length} 项`
-    return
-  }
-  try {
-    await navigator.clipboard.writeText(text)
-    copyMsg.value = `已复制 ${checks.value.length} 项`
-    return
-  } catch {
-    /* 落到 execCommand */
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    copyMsg.value = ok ? `已复制 ${checks.value.length} 项` : '复制失败，请到「运行日志」页导出'
-  } catch {
-    copyMsg.value = '复制失败，请到「运行日志」页导出'
-  }
+  const ok = await copyText(text)
+  copyMsg.value = ok
+    ? `已复制 ${checks.value.length} 项`
+    : '复制失败，请到「运行日志」页导出'
 }
 </script>
 
@@ -847,29 +915,66 @@ async function copyDoctor(): Promise<void> {
 
     <div class="mb-3 flex flex-wrap items-center gap-1.5">
       <button
-        v-for="t in (['trace', 'metrics', 'doctor', 'net', 'bundle'] as const)"
+        v-for="t in TABS"
         :key="t"
         class="rounded-md px-2.5 py-1 text-[11px] transition"
         :class="tab === t ? 'bg-accent text-on-accent' : 'bg-card text-ink-3 hover:bg-card-hover'"
         @click="tab = t; refresh()"
       >
-        {{
-          t === 'trace'
-            ? '链路'
-            : t === 'metrics'
-              ? '指标'
-              : t === 'doctor'
-                ? '体检'
-                : t === 'net'
-                  ? '网络'
-                  : '诊断包'
-        }}
+        {{ TAB_LABELS[t] }}
       </button>
     </div>
 
     <p v-if="error" class="mb-3 rounded-md bg-warn/15 px-3 py-2 text-[11px] text-warn">
-      {{ error }}（本端链路仍可查看）
+      {{ error }}（本端仍可查看其他页签）
     </p>
+
+    <!-- 本机环境（页签最左、默认页）：可截屏或复制发给开发者 / bot -->
+    <div v-if="tab === 'env'" class="rounded-lg border border-line bg-card p-3" data-env-panel>
+      <div class="mb-2 flex flex-wrap items-center gap-2">
+        <span class="text-[12px] font-medium text-ink">本机环境</span>
+        <span
+          v-if="envSnapshot?.client.simulatedTo"
+          class="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] text-warn"
+        >
+          开发模拟身份，非真实设备
+        </span>
+        <span class="text-[10px] text-ink-3">可截屏或复制发给开发者 / bot</span>
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover disabled:opacity-50"
+            :disabled="envBusy"
+            @click="loadEnv()"
+          >
+            {{ envBusy ? '读取中…' : '刷新环境' }}
+          </button>
+          <button
+            class="rounded-md bg-card px-2.5 py-1 text-[11px] text-ink-3 transition hover:bg-card-hover"
+            @click="copyEnv"
+          >
+            复制环境信息
+          </button>
+          <span v-if="envMsg" class="text-[11px] text-ok">{{ envMsg }}</span>
+        </div>
+      </div>
+      <div class="grid gap-2 md:grid-cols-2">
+        <div
+          v-for="g in envGroupsView"
+          :key="g.title"
+          class="min-w-0 rounded-md border border-line/70 bg-card-hover/20 px-2.5 py-2"
+        >
+          <div class="mb-1 text-[10px] font-medium tracking-wide text-ink-3">{{ g.title }}</div>
+          <div
+            v-for="r in g.rows"
+            :key="r.label + ':' + r.value"
+            class="flex gap-2 text-[11px] leading-5"
+          >
+            <span class="w-24 shrink-0 whitespace-nowrap text-ink-3">{{ r.label }}</span>
+            <span class="min-w-0 flex-1 break-words text-ink-2">{{ r.value }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- 链路 -->
     <!--
@@ -877,7 +982,7 @@ async function copyDoctor(): Promise<void> {
       TV 上下键按"同一滚动区"隔离后，列表走到头会走跨区兜底落进右栏详情
       （设置页同款问题）；左右键才是换栏。宽屏电视 1138px ≥ lg，这里会命中。
     -->
-    <div v-if="tab === 'trace'" class="grid gap-3 lg:grid-cols-[22rem_1fr]">
+    <div v-else-if="tab === 'trace'" class="grid gap-3 lg:grid-cols-[22rem_1fr]">
       <div class="col-span-full rounded-md border border-line bg-card px-3 py-2 text-[11px] text-ink-2">
         <span class="font-medium text-ink">结论：</span>{{ traceConclusion }}
       </div>

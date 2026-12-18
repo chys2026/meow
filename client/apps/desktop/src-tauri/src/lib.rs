@@ -502,6 +502,161 @@ struct BootInfo {
     /// `windows-x64` / `darwin-arm64` / `darwin-x64`。前端 appUpdate 用它挑包，
     /// 插件列表用它过滤"能在本机装的包"。
     platform: String,
+
+    /// 诊断中心「本机环境」：宿主系统信息（旧前端会忽略这些新字段）。
+    os: String,
+    os_version: String,
+    kernel: String,
+    arch: String,
+    bits: u32,
+    build: String,
+}
+
+#[derive(Clone)]
+struct HostEnvInfo {
+    os: String,
+    os_version: String,
+    kernel: String,
+    arch: String,
+    bits: u32,
+}
+
+/// 宿主环境只读一次并缓存：boot_info 在设置页/启动/刷新时会多次调用，
+/// 其中 Windows `ver` / macOS `sw_vers` 有进程启动开销，不能每次都跑。
+fn host_env() -> HostEnvInfo {
+    static INFO: std::sync::OnceLock<HostEnvInfo> = std::sync::OnceLock::new();
+    INFO.get_or_init(detect_host_env).clone()
+}
+
+fn detect_host_env() -> HostEnvInfo {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "x86",
+        "arm" => "armv7",
+        other => other,
+    }
+    .to_string();
+    let bits = usize::BITS;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (mut os, mut version) = ("Windows".to_string(), String::new());
+        if let Ok(out) = std::process::Command::new("cmd")
+            .args(["/C", "ver"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(v) = find_version_token(&text) {
+                // Windows 11 的 NT 版本仍是 10.0，靠 build >= 22000 区分
+                let build = v
+                    .split('.')
+                    .nth(2)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                if build >= 22000 {
+                    os = "Windows 11".to_string();
+                } else if build > 0 {
+                    os = "Windows 10".to_string();
+                }
+                version = v;
+            }
+        }
+        HostEnvInfo {
+            os,
+            os_version: version.clone(),
+            kernel: version,
+            arch,
+            bits,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let os_version = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let kernel = std::process::Command::new("uname")
+            .arg("-r")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        HostEnvInfo {
+            os: "macOS".to_string(),
+            os_version,
+            kernel,
+            arch,
+            bits,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mut os_version = String::new();
+        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+            for line in text.lines() {
+                if let Some(raw) = line.strip_prefix("PRETTY_NAME=") {
+                    let v = raw.trim().trim_matches('"');
+                    if !v.is_empty() {
+                        os_version = v.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        HostEnvInfo {
+            os: "Linux".to_string(),
+            os_version,
+            kernel,
+            arch,
+            bits,
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        HostEnvInfo {
+            os: std::env::consts::OS.to_string(),
+            os_version: String::new(),
+            kernel: String::new(),
+            arch,
+            bits,
+        }
+    }
+}
+
+/// 从 `ver` 输出里取版本号 token（如 `10.0.22631.4169`），兼容中英文系统。
+fn find_version_token(text: &str) -> Option<String> {
+    let mut current = String::new();
+    let mut best = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            current.push(ch);
+        } else {
+            if current.matches('.').count() >= 2 && current.len() > best.len() {
+                best = current.clone();
+            }
+            current.clear();
+        }
+    }
+    if current.matches('.').count() >= 2 && current.len() > best.len() {
+        best = current;
+    }
+    if best.is_empty() {
+        None
+    } else {
+        Some(best)
+    }
 }
 
 #[tauri::command]
@@ -517,6 +672,7 @@ fn boot_info(mgr: tauri::State<'_, Arc<PluginManager>>) -> BootInfo {
     let broken = plugins
         .iter()
         .find(|p| p.required && p.enabled && p.phase == Phase::Failed);
+    let host = host_env();
     BootInfo {
         ok: backend_base.is_some(),
         fatal_reason: broken.and_then(|p| {
@@ -528,6 +684,12 @@ fn boot_info(mgr: tauri::State<'_, Arc<PluginManager>>) -> BootInfo {
         plugins,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: desktop_platform(),
+        os: host.os,
+        os_version: host.os_version,
+        kernel: host.kernel,
+        arch: host.arch,
+        bits: host.bits,
+        build: String::new(),
     }
 }
 
