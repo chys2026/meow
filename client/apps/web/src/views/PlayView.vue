@@ -723,6 +723,19 @@ function pollTranscodeProgress(params: Record<string, string>) {
   }, 5000)
 }
 
+/**
+ * Guard 源（如 BiliGuard）的播放地址可能被后端归一成
+ * `http://127.0.0.1:<port>/proxy?do=bili&...&type=mpd`。
+ * 这是宿主自己的代理端点，不能再包一层 /api/proxy/stream（回环会被 SSRF 拦），
+ * 而是换成当前后端可达的地址；同源页面用 window.location.origin。
+ */
+function selfProxySrc(raw: string): string {
+  if (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/proxy\?/i.test(raw)) return ''
+  const q = raw.slice(raw.indexOf('/proxy?'))
+  const b = apiBase().replace(/\/+$/, '') || window.location.origin
+  return b + q
+}
+
 const playableSrc = computed(() => {
   /*
    * `.strm` 的目标是**外部地址**：必须包代理（源站防盗链、302、CORS 都由
@@ -770,6 +783,10 @@ const playableSrc = computed(() => {
       : Array.isArray(raw)
         ? raw.find((x) => x.startsWith('http')) || ''
         : ''
+  // 自家 /proxy?...（BiliGuard 的 /proxy?do=bili...）：换成后端可达地址，直接交给播放器，
+  // 不能再套 proxyStream（会包成 127.0.0.1 回环并被 SSRF 拦截）。
+  const selfProxy = typeof url === 'string' ? selfProxySrc(url) : ''
+  if (selfProxy) return selfProxy
   // 自家的 /api 路径（转码产物、缓存清单）已经是"本机可播地址"，再套 proxyStream
   // 只会得到一层 url= 编码，播放器解析不到相对分片。
   if (url.startsWith('/api/')) return url
@@ -4944,6 +4961,7 @@ onBeforeUnmount(() => {
       v-else-if="iosNativeLayer || src"
       ref="player"
       :src="iosNativeLayer ? '' : src"
+      :play-format="String(play?.format || '')"
       :total-duration="libraryTotalDuration"
       :ahead-seconds="libraryAhead"
       :ahead-start-seconds="libraryStart"

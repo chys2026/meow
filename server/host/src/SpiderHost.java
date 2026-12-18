@@ -395,6 +395,17 @@ public class SpiderHost {
      * zyfun's T4 adapter expects play().url to be a string and headers to be an
      * object. CatVod spiders often return {"url":["label","http..."],"header":"{...}"}.
      */
+    private static String expandPlayUrl(String s) {
+        if (s == null) return "";
+        if (s.startsWith("proxy://")) {
+            return "http://127.0.0.1:" + port + "/proxy?" + s.substring("proxy://".length());
+        }
+        if (s.startsWith("proxy:?")) {
+            return "http://127.0.0.1:" + port + "/proxy?" + s.substring("proxy:?".length());
+        }
+        return s;
+    }
+
     private static String normalizePlay(String raw) {
         try {
             JSONObject o = new JSONObject(raw);
@@ -405,14 +416,17 @@ public class SpiderHost {
                 String chosen = null;
                 for (int i = 0; i < a.length(); i++) {
                     String s = String.valueOf(a.get(i));
-                    if (s.startsWith("http") || s.startsWith("rtmp") || s.startsWith("magnet")
+                    if (s.startsWith("http") || s.startsWith("https") || s.startsWith("proxy://")
+                            || s.startsWith("proxy:?") || s.startsWith("rtmp") || s.startsWith("magnet")
                             || s.startsWith("ed2k") || s.startsWith("ftp")) {
-                        chosen = s;
+                        chosen = expandPlayUrl(s);
                         break;
                     }
                 }
                 if (chosen == null && a.length() > 0) chosen = String.valueOf(a.get(a.length() - 1));
-                o.put("url", chosen == null ? "" : chosen);
+                o.put("url", chosen == null ? "" : expandPlayUrl(chosen));
+            } else if (u instanceof String) {
+                o.put("url", expandPlayUrl((String) u));
             } else if (u == null) {
                 o.put("url", "");
             }

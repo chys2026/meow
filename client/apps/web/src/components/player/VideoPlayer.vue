@@ -156,6 +156,8 @@ let nativeSize = { w: 0, h: 0 }
 
 const props = withDefaults(defineProps<{
   src: string
+  /** 后端 play 响应里的 format（如 application/dash+xml），用于选择 dash.js */
+  playFormat?: string
   /**
    * 真实总时长（秒）。只在「片库转码还没转完」时传：
    * 此时 HLS 清单只有已转出的分片，`video.duration` 只等于已转出时长
@@ -3050,7 +3052,9 @@ function setupSource(url: string) {
   const nativeHls = hasNativeHls(v)
   const isM3u8 = looksLikeHls(url, nativeHls)
   // B 站等源返回 .mpd（DASH），必须用 dash.js，否则直接播会失败
-  const isMpd = lower.includes('.mpd') || lower.includes('dash+xml')
+  const isMpd = String(props.playFormat || '').toLowerCase().includes('dash')
+    || lower.includes('.mpd') || lower.includes('dash+xml')
+    || /[?&]type=mpd(?:&|$)/.test(lower)
 
   if (isMpd && typeof MediaSource !== 'undefined') {
     import('dashjs')

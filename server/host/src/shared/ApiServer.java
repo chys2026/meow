@@ -7809,6 +7809,30 @@ public class ApiServer {
      * 它们的单位是**毫秒**（CatVodSpider 的 {@code Demo.skips()} 与
      * {@code Response.position()} 都按毫秒校验），换成本地口径会在两处各错一次。
      */
+    /**
+     * 是否是可用于播放的地址。除常规 http(s) 外，部分 Guard 爬虫会返回
+     * {@code proxy://do=bili&aid=...&cid=...&qn=32&type=mpd} 这类伪 URL，
+     * 表示走宿主 jar Proxy 的本地代理端点；不能把它当非法地址丢掉。
+     */
+    private static boolean isPlayableUrl(String s) {
+        if (s == null) return false;
+        return s.startsWith("http://") || s.startsWith("https://")
+                || s.startsWith("proxy://") || s.startsWith("proxy:?");
+    }
+
+    /** 把 spider 的 proxy:// 伪地址展开成本宿主可访问的 /proxy? 真地址。 */
+    private static String expandPlayUrl(String s) {
+        if (s == null) return "";
+        if (s.startsWith("proxy://")) {
+            String rest = s.substring("proxy://".length());
+            return "http://127.0.0.1:" + currentPort() + "/proxy?" + rest;
+        }
+        if (s.startsWith("proxy:?")) {
+            return "http://127.0.0.1:" + currentPort() + "/proxy?" + s.substring("proxy:?".length());
+        }
+        return s;
+    }
+
     private static String normalizePlay(String raw) {
         if (raw == null || raw.isEmpty()) return "{}";
         try {
@@ -7826,7 +7850,8 @@ public class ApiServer {
                         if (v == null) continue;
                         String name = v.optString("n", "");
                         String url = v.optString("v", "");
-                        if (url.isEmpty()) continue;
+                        if (!isPlayableUrl(url)) continue;
+                        url = expandPlayUrl(url);
                         qualities.put(new JSONObject().put("name", name).put("url", url));
                         if (picked < 0 && i == q.optInt("position", 0)) picked = qualities.length() - 1;
                     }
@@ -7836,18 +7861,18 @@ public class ApiServer {
             } else if (u instanceof JSONArray) {
                 JSONArray arr = (JSONArray) u;
                 // 成对写法：偶数位是标签、奇数位是地址。
-                // 判定必须同时要求"奇数位是 http"且"偶数位不是 http"——
+                // 判定必须同时要求"奇数位是播放地址"且"偶数位不是地址"——
                 // 只看奇数位会把纯地址列表 ["http://a","http://b"] 误读成
                 // "标签=http://a, 地址=http://b"（实测踩过）。
                 boolean paired = arr.length() >= 2 && arr.length() % 2 == 0;
                 for (int i = 0; paired && i < arr.length(); i += 2) {
-                    if (arr.optString(i, "").startsWith("http")
-                            || !arr.optString(i + 1, "").startsWith("http")) paired = false;
+                    if (isPlayableUrl(arr.optString(i, ""))
+                            || !isPlayableUrl(arr.optString(i + 1, ""))) paired = false;
                 }
                 String chosen = null;
                 if (paired) {
                     for (int i = 0; i < arr.length(); i += 2) {
-                        String url = arr.optString(i + 1, "");
+                        String url = expandPlayUrl(arr.optString(i + 1, ""));
                         qualities.put(new JSONObject()
                                 .put("name", arr.optString(i, "")).put("url", url));
                         if (chosen == null) chosen = url;
@@ -7855,13 +7880,17 @@ public class ApiServer {
                 } else {
                     for (int i = 0; i < arr.length(); i++) {
                         String s = arr.optString(i, "");
-                        if (s.startsWith("http")) {
+                        if (isPlayableUrl(s)) {
+                            s = expandPlayUrl(s);
                             qualities.put(new JSONObject().put("name", "").put("url", s));
                             if (chosen == null) chosen = s;
                         }
                     }
                 }
                 o.put("url", chosen == null ? "" : chosen);
+            } else if (u instanceof String) {
+                String s = (String) u;
+                if (isPlayableUrl(s)) o.put("url", expandPlayUrl(s));
             }
 
             if (qualities.length() > 0) o.put("qualities", qualities);
@@ -18190,6 +18219,25 @@ public class ApiServer {
 
         int code = r[0] instanceof Number ? ((Number) r[0]).intValue() : 200;
         String ct = r[1] == null ? "application/octet-stream" : String.valueOf(r[1]);
+        /*
+         * BiliGuard 的 /proxy?do=bili&...&type=mpd 返回 DASH MPD；里面的
+         * <BaseURL> 是 B 站 CDN 直链，后续分片请求必须带 Referer/UA（实测
+         * 裸请求 403）。浏览器 dash.js 无法给跨域分片加 Referer，因此这里
+         * 把 MPD 的 BaseURL 改写成走本机 /api/proxy/stream，由后端注入头。
+         */
+        if ("bili".equals(d) && ct.toLowerCase(java.util.Locale.ROOT).contains("dash")) {
+            byte[] rawBytes = readProxyBody((InputStream) r[2], 4 * 1024 * 1024);
+            String xml = new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8);
+            String patched = rewriteDashBaseUrls(xml);
+            byte[] outBytes = patched.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", ct);
+            applyCors(ex);
+            ex.sendResponseHeaders(code, outBytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(outBytes);
+            }
+            return;
+        }
         ex.getResponseHeaders().set("Content-Type", ct);
         applyCors(ex);
         ex.sendResponseHeaders(code, 0);
@@ -18197,6 +18245,48 @@ public class ApiServer {
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+        }
+    }
+
+    private static byte[] readProxyBody(InputStream in, int max) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            if (out.size() + n > max) throw new IOException("body too large");
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    /** 把 DASH MPD 里的 B 站 CDN BaseURL 代理化，避免浏览器直连被 403。 */
+    private static String rewriteDashBaseUrls(String xml) {
+        if (xml == null || xml.isEmpty()) return xml;
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<BaseURL>(.*?)</BaseURL>", java.util.regex.Pattern.DOTALL)
+                    .matcher(xml);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                String raw = m.group(1) == null ? "" : m.group(1).trim();
+                String url = raw.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">");
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(m.group(0)));
+                    continue;
+                }
+                String proxy = "/api/proxy/stream?url="
+                        + java.net.URLEncoder.encode(url, "UTF-8")
+                        + "&referer=" + java.net.URLEncoder.encode("https://www.bilibili.com", "UTF-8")
+                        + "&ua=" + java.net.URLEncoder.encode(
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+                                "UTF-8");
+                String escaped = proxy.replace("&", "&amp;");
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement("<BaseURL>" + escaped + "</BaseURL>"));
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return xml;
         }
     }
 
