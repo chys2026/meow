@@ -6,6 +6,11 @@ import android.webkit.JavascriptInterface;
 
 import java.io.File;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * 给 Web 页面用的原生能力桥。
@@ -408,6 +413,59 @@ public class TvBridge {
     @JavascriptInterface
     public String appVersion() {
         return BuildConfig.VERSION_NAME;
+    }
+
+    /**
+     * 诊断中心「本机环境」：设备/系统/内核/架构/位数/WebView 版本。
+     *
+     * <p>只读、无副作用；旧版前端不会调用，旧壳没有这个方法时前端按「旧版壳未提供」展示。
+     */
+    @JavascriptInterface
+    public String deviceInfo() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
+            o.put("model", Build.MODEL == null ? "" : Build.MODEL);
+            o.put("android", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+            o.put("sdk", Build.VERSION.SDK_INT);
+            o.put("kernel", System.getProperty("os.version", ""));
+            String[] abis = Build.SUPPORTED_ABIS;
+            JSONArray abiArr = new JSONArray();
+            if (abis != null) {
+                for (String abi : abis) {
+                    if (abi != null && !abi.isEmpty()) abiArr.put(abi);
+                }
+            }
+            o.put("abis", abiArr);
+            o.put("arch", abiArr.length() > 0 ? abiArr.optString(0, "") : "");
+            boolean is64 = Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0;
+            o.put("bits", is64 ? 64 : 32);
+            o.put("webview", webViewVersion());
+            o.put("appVersion", BuildConfig.VERSION_NAME);
+            o.put("appBuild", BuildConfig.VERSION_CODE);
+        } catch (Throwable ignored) {
+            /* 字段不全时返回已有内容 */
+        }
+        return o.toString();
+    }
+
+    /** 当前 WebView/Chromium 版本（只读诊断，取不到返回空串）。 */
+    private String webViewVersion() {
+        String ua = "";
+        try {
+            if (webView != null) {
+                ua = webView.getSettings().getUserAgentString();
+            } else {
+                ua = android.webkit.WebSettings.getDefaultUserAgent(activity);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (ua == null || ua.isEmpty()) return "";
+        Matcher m = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
+        if (m.find()) return "Android WebView " + m.group(1);
+        Matcher v = Pattern.compile("Version/([0-9.]+)").matcher(ua);
+        if (v.find()) return "Android WebView " + v.group(1);
+        return "Android WebView";
     }
 
     // ---------------------------------------------------------------- 文本输入

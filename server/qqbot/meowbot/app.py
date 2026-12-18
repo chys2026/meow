@@ -174,7 +174,7 @@ def _diagnostic_hint(question: str, answer: str, has_images: bool = False) -> st
         return ""
     return (
         "\n\n如果还没解决，直接发一张整屏截图（播放类带上「播放错误」「换线错误」两行），"
-        "或到 设置 → 运行日志 → 诊断中心 导出诊断包发我。"
+        "或到 设置 → 运行日志 → 诊断中心：首屏顶部可截屏或复制「本机环境」，诊断包页签可导出诊断包发我。"
     )
 
 

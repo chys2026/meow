@@ -240,7 +240,7 @@ class Toolbox:
                     "type": "function",
                     "function": {
                         "name": "ask_user",
-                        "description": "关键信息不足时，向用户追问最关键的一个问题（例如平台/版本/完整报错/源地址）。优先请用户发整屏截图、报错原文，或引导到 设置 → 运行日志 → 诊断中心 导出诊断包/复制体检结果，并说明具体点击路径；一次只问最关键的一项。调用后本轮结束，等待用户下一条补充。",
+                        "description": "关键信息不足时，向用户追问最关键的一个问题（例如平台/版本/完整报错/源地址）。优先请用户发整屏截图、报错原文，或引导到 设置 → 运行日志 → 诊断中心：首屏顶部可直接截屏或点「复制环境信息」发「本机环境」，诊断包页签可导出诊断包；体检页签可复制体检结果。说明具体点击路径；一次只问最关键的一项。调用后本轮结束，等待用户下一条补充。",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -660,6 +660,25 @@ class Toolbox:
             re.findall(r"(?:localhost|127\.0\.0\.1|\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{2,5})", sample)
         ))[:8]
         codes = list(dict.fromkeys(re.findall(r"\b(?:HTTP\s*)?([1-5]\d{2})\b", sample)))[:8]
+        env_fields: dict[str, str] = {}
+        for key, label in (
+            ("端型", "端型"),
+            ("设备形态", "形态"),
+            ("设备", "设备"),
+            ("系统", "系统"),
+            ("内核", "内核"),
+            ("架构/位数", "架构/位数"),
+            ("页面引擎", "页面引擎"),
+            ("应用版本", "应用版本"),
+            ("当前后端", "当前后端"),
+            ("后端版本", "后端版本"),
+            ("后端宿主", "后端宿主"),
+            ("JVM/资源", "JVM/资源"),
+            ("运行时", "运行时"),
+        ):
+            m = re.search(rf"^{re.escape(key)}:\s*(.+)$", sample, re.M)
+            if m:
+                env_fields[label] = m.group(1).strip()[:180]
         low = sample.lower()
         category = ""
         directions: list[str] = []
@@ -696,6 +715,22 @@ class Toolbox:
         if not category:
             category = "未细分（需结合截图/上下文）"
         if not platform.strip():
+            env_os = env_fields.get("系统", "")
+            env_ty = env_fields.get("端型", "")
+            probe = f"{env_ty} {env_os}".lower()
+            for label, pat in (
+                ("iOS", r"iphone|ipad|ios"),
+                ("TV / Android", r"android|tv"),
+                ("Windows", r"windows"),
+                ("macOS", r"macos"),
+                ("fnOS", r"fnos|飞牛"),
+                ("Docker", r"docker"),
+                ("Web", r"web|浏览器"),
+            ):
+                if re.search(pat, probe):
+                    platform = label
+                    break
+        if not platform.strip():
             for label, pat in (
                 ("Windows", r"windows|win32|\.exe|%appdata%"),
                 ("macOS", r"macos|osx|\.dmg"),
@@ -728,6 +763,10 @@ class Toolbox:
         lines.append(f"- 问题分类：{category}")
         if platform.strip():
             lines.append(f"- 平台线索：{platform.strip()[:40]}")
+        if env_fields:
+            lines.append(
+                "- 本机环境：" + "；".join(f"{k}={v}" for k, v in env_fields.items())
+            )
         if versions:
             lines.append("- 版本线索：" + "、".join(versions))
         if ports:

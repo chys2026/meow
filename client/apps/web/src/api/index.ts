@@ -386,6 +386,13 @@ export interface BootInfo {
    * 与桌面端版本号是两套，会导致"需要 0.6.0 或更高（当前 0.2.0）"的误判。
    */
   app_version?: string
+  /** 以下为诊断中心「本机环境」使用的桌面宿主信息（旧壳没有则缺省） */
+  os?: string
+  os_version?: string
+  kernel?: string
+  arch?: string
+  bits?: number
+  build?: string
 }
 
 /**
@@ -622,8 +629,41 @@ async function request<T>(
  * 后端会回退保留旧 jar，站点随新配置指向不存在的类 → 搜索/播放报
  * 「缺少依赖类」。只读，不改变任何加载行为（2026-12-02 加）。
  */
+export interface BackendEnvInfo {
+  /** 操作系统名（Android / iOS / Linux / Windows / macOS / 发行版名） */
+  os?: string
+  /** 发行版/系统版本补充（如 Debian GNU/Linux 12） */
+  osRelease?: string
+  /** 内核版本（Linux/Android/Darwin）或 Windows NT 版本 */
+  kernel?: string
+  arch?: string
+  bits?: string
+  java?: string
+  javaVendor?: string
+  vm?: string
+}
+
 export async function getHealth(): Promise<{
   ok?: boolean
+  version?: string
+  docker?: boolean
+  now?: number
+  uptime?: number
+  heapMaxMB?: number
+  capabilities?: string[]
+  jsRuntimeBreaker?: string
+  jsRuntimePy?: string
+  jsRuntimeFails?: number
+  pyRuntimeAddr?: string
+  pyRuntimeState?: string
+  sites?: number
+  configuredSites?: number
+  implementedSites?: number
+  ext?: number
+  jarFailedCount?: number
+  disabledCount?: number
+  /** 后端宿主的 OS/内核/架构/JVM 信息（新后端提供；旧后端缺省） */
+  env?: BackendEnvInfo
   spiderJar?: boolean
   /** 源 jar 装载失败原因；空串 = 正常 */
   spiderError?: string

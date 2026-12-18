@@ -2857,6 +2857,84 @@ public class ApiServer {
      * <p>判定 {@code ok} 的条件：HTTP 服务活着 且 spider jar 已加载 且 站点表非空。
      * 单个源站失效不影响 {@code ok}——那是健康状态机的事（阶段 4）。
      */
+    /** 启动后不会变化的后端宿主信息：只算一次，保证 /api/health 仍是毫秒级。 */
+    private static volatile JSONObject BACKEND_ENV_CACHE = null;
+
+    /**
+     * 后端宿主环境（诊断中心「本机环境」用）。
+     *
+     * <p>字段都来自系统属性/启动期一次读取，不探测网络、不启动子进程。
+     * 取不到的字段直接省略，前端按「后端未提供」展示，不能猜。
+     */
+    private static JSONObject backendEnvInfo() {
+        JSONObject cached = BACKEND_ENV_CACHE;
+        if (cached != null) return cached;
+        JSONObject e = new JSONObject();
+        try {
+            String androidRelease = androidVersionRelease();
+            boolean android = !androidRelease.isEmpty();
+            String osName = sysProp("os.name");
+            if (android) {
+                e.put("os", "Android");
+                e.put("osRelease", androidRelease);
+            } else if (!osName.isEmpty()) {
+                e.put("os", osName);
+                String pretty = readLinuxOsPrettyName();
+                if (!pretty.isEmpty()) e.put("osRelease", pretty);
+            }
+            String kernel = sysProp("os.version");
+            if (!kernel.isEmpty()) e.put("kernel", kernel);
+            String arch = sysProp("os.arch");
+            if (!arch.isEmpty()) e.put("arch", arch);
+            String bits = sysProp("sun.arch.data.model");
+            if (bits.isEmpty() && android) bits = is32BitAndroid() ? "32" : "64";
+            if (!bits.isEmpty()) e.put("bits", bits);
+            String javaVer = sysProp("java.version");
+            if (javaVer.isEmpty() || "0".equals(javaVer)) javaVer = sysProp("java.vm.version");
+            if (!javaVer.isEmpty()) e.put("java", javaVer);
+            String vendor = sysProp("java.vendor");
+            if (!vendor.isEmpty()) e.put("javaVendor", vendor);
+            String vm = sysProp("java.vm.name");
+            if (!vm.isEmpty()) e.put("vm", vm);
+        } catch (Throwable ignored) {
+            /* 字段不全不影响 health 主体 */
+        }
+        BACKEND_ENV_CACHE = e;
+        return e;
+    }
+
+    /** Android 系统发行版本（Build.VERSION.RELEASE）；非 Android 返回空串。 */
+    private static String androidVersionRelease() {
+        try {
+            Class<?> c = Class.forName("android.os.Build$VERSION");
+            Object v = c.getField("RELEASE").get(null);
+            return v == null ? "" : String.valueOf(v).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** Linux 发行版名（/etc/os-release 的 PRETTY_NAME）；没有文件返回空串。 */
+    private static String readLinuxOsPrettyName() {
+        java.io.File f = new java.io.File("/etc/os-release");
+        if (!f.isFile()) return "";
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("PRETTY_NAME=")) {
+                    String v = line.substring("PRETTY_NAME=".length()).trim();
+                    if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+                        v = v.substring(1, v.length() - 1);
+                    }
+                    return v.trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
     private static String healthJson() {
         JSONObject o = new JSONObject();
         try {
@@ -2892,6 +2970,7 @@ public class ApiServer {
             o.put("nativeSources", sources.NativeSources.size());
             o.put("version", VERSION);
             o.put("capabilities", caps);
+            o.put("env", backendEnvInfo());
             /*
              * Docker 提示用：Java 的代理在 policy.json，drpy/pyrt 是独立容器，
              * 只能读 .env 注入的 HTTP_PROXY/ALL_PROXY。前端据此提示"还差一层"。

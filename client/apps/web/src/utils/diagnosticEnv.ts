@@ -1,0 +1,428 @@
+/**
+ * 诊断中心「本机环境」快照与文本格式。
+ *
+ * 单一数据源：界面卡片、「复制信息」、诊断包里的 client.env 都用这里的快照，
+ * 避免不同位置各拼一份、字段口径漂移。
+ */
+
+import { bootInfo, getHealth, type BootInfo, type PluginInfo } from '@/api'
+import {
+  collectClientEnv,
+  formLabel,
+  shellLabel,
+  type ClientEnv,
+} from '@/compat/diagnosticEnv'
+import { currentShell } from '@/compat/shell'
+import { currentBackendProfile, type BackendProfile, type BackendProvider } from './backendProfile'
+
+export interface PluginEnvView {
+  id: string
+  name: string
+  version: string
+  status: string
+  required: boolean
+  tool: boolean
+}
+
+export interface BackendEnvView {
+  provider: BackendProvider
+  providerLabel: string
+  /** 脱敏后的生效地址（不含 query / 用户信息）；同源为空串 */
+  base: string
+  connected: boolean
+  healthOk: boolean | null
+  version: string
+  deploy: string
+  os: string
+  kernel: string
+  arch: string
+  bits: string
+  java: string
+  heapMaxMB: number | null
+  uptimeSec: number | null
+  capabilities: string[]
+  runtime: string
+  /** PC：本机插件状态（即使当前在用外部后端也展示，便于解释“为什么没生效”） */
+  localNote: string
+}
+
+export interface DiagnosticSnapshot {
+  generatedAt: number
+  client: ClientEnv
+  backend: BackendEnvView
+  plugins: PluginEnvView[]
+  pluginsApplicable: boolean
+}
+
+export interface EnvRow {
+  label: string
+  value: string
+}
+
+export interface EnvGroup {
+  title: string
+  rows: EnvRow[]
+}
+
+const BACKEND_MISSING = '后端未提供'
+const NONE_LABEL = '等待数据'
+
+const PROVIDER_LABELS: Record<BackendProvider, string> = {
+  'same-origin': '同源部署后端',
+  remote: '外部后端（手填地址）',
+  'desktop-plugin': '本机插件后端',
+  'tv-local': 'TV 本机网关',
+  'ios-embedded': 'iOS 端内后端',
+  none: '未配置后端',
+}
+
+export function providerLabel(provider: BackendProvider): string {
+  return PROVIDER_LABELS[provider] || provider
+}
+
+/** 地址脱敏：只保留协议 + 主机 + 端口 + 路径，去掉用户信息、query、hash。 */
+export function sanitizeEndpoint(raw: string): string {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `http://${s}`
+  try {
+    const u = new URL(withProto)
+    const path = u.pathname && u.pathname !== '/' ? u.pathname.replace(/\/$/, '') : ''
+    return `${u.protocol}//${u.host}${path}`
+  } catch {
+    return s.replace(/[?#].*$/, '').replace(/\/\/[^/@]+@/, '//')
+  }
+}
+
+function normalizeArch(raw: string): string {
+  const a = String(raw || '').trim().toLowerCase()
+  if (!a) return ''
+  if (a === 'amd64' || a === 'x86_64' || a === 'x64') return 'x64'
+  if (a === 'aarch64' || a === 'arm64' || a === 'arm64-v8a') return 'arm64'
+  if (a === 'x86' || a === 'i386' || a === 'i686') return 'x86'
+  if (a === 'arm' || a === 'armv7' || a === 'armeabi-v7a') return 'armv7'
+  return String(raw).trim()
+}
+
+function normalizeBits(raw: unknown): string {
+  const s = String(raw ?? '').trim().toLowerCase()
+  if (!s) return ''
+  if (s === '32' || s.startsWith('32')) return '32 位'
+  if (s === '64' || s.startsWith('64')) return '64 位'
+  return String(raw).trim()
+}
+
+function backendOsText(env: { os?: string; osRelease?: string } | undefined): string {
+  if (!env) return BACKEND_MISSING
+  const os = String(env.os || '').trim()
+  const rel = String(env.osRelease || '').trim()
+  if (!os && !rel) return BACKEND_MISSING
+  if (!os) return rel
+  if (!rel) return os
+  if (rel.toLowerCase().includes(os.toLowerCase())) return rel
+  // Android / iOS 的产品版本直接跟在系统名后；Linux 发行版用 · 分隔更清楚
+  if (os === 'Android' || os === 'iOS') return `${os} ${rel}`
+  return `${os} · ${rel}`
+}
+
+function pluginStatus(p: PluginInfo): string {
+  if (!p.installed) return '未安装'
+  if (!p.enabled) return '已停用'
+  if (p.phase === 'ready') return '运行中'
+  if (p.phase === 'starting') return '启动中'
+  if (p.phase === 'failed') return '启动失败'
+  return '已停止'
+}
+
+function pluginViews(plugins: PluginInfo[] | undefined): PluginEnvView[] {
+  return (plugins || []).map((p) => ({
+    id: String(p.id || ''),
+    name: String(p.name || p.id || '插件'),
+    version: String(p.version || ''),
+    status: pluginStatus(p),
+    required: !!p.required,
+    tool: !!p.tool,
+  }))
+}
+
+function localPluginNote(plugins: PluginInfo[] | undefined): string {
+  const installed = (plugins || []).filter((p) => p.installed)
+  if (!installed.length) return '未安装'
+  const backend = installed.find((p) => p.required && !p.tool) || installed[0]
+  return `${backend.name || backend.id}：${pluginStatus(backend)}${backend.version ? ` ${backend.version}` : ''}`
+}
+
+function pyCapText(raw: string): string {
+  if (raw === 'yes') return '支持'
+  if (raw === 'no') return '不支持'
+  if (raw === 'unknown') return '未知'
+  return raw || '未知'
+}
+
+function pyStateText(raw: string): string {
+  switch (raw) {
+    case 'running':
+      return '运行中'
+    case 'failed':
+      return '启动失败'
+    case 'unavailable':
+      return '不可用'
+    case 'disabled':
+      return '按需未启动'
+    case 'pending':
+      return '等待启动'
+    default:
+      return raw
+  }
+}
+
+function runtimeText(h: {
+  jsRuntimeBreaker?: string
+  jsRuntimePy?: string
+  jsRuntimeFails?: number
+  pyRuntimeState?: string
+  pyRuntimeAddr?: string
+} | null): string {
+  if (!h) return '未连接，无法读取'
+  const parts: string[] = []
+  if (h.jsRuntimeBreaker) {
+    parts.push(`JS 熔断：${h.jsRuntimeBreaker === 'open' ? 'open（已熔断）' : 'closed（未熔断）'}`)
+  }
+  if (h.jsRuntimePy) parts.push(`PY 能力：${pyCapText(h.jsRuntimePy)}`)
+  if (typeof h.jsRuntimeFails === 'number') parts.push(`JS 连续失败：${h.jsRuntimeFails}`)
+  if (h.pyRuntimeState) parts.push(`Python 引擎：${pyStateText(h.pyRuntimeState)}`)
+  else if (h.pyRuntimeAddr) parts.push('Python 引擎：已配置地址')
+  if (!parts.length) return '后端未上报运行时状态'
+  return parts.join(' · ')
+}
+
+function fmtUptime(sec: number | null): string {
+  if (sec == null || !Number.isFinite(sec) || sec < 0) return ''
+  if (sec < 60) return `${Math.round(sec)} 秒`
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分`
+  return `${Math.floor(sec / 86400)} 天 ${Math.floor((sec % 86400) / 3600)} 小时`
+}
+
+export interface SnapshotInput {
+  profile?: BackendProfile
+  /** 测试注入；不传时按当前端真实读取 */
+  boot?: BootInfo | null
+  health?: Awaited<ReturnType<typeof getHealth>> | null
+  healthFailed?: boolean
+  skipFetch?: boolean
+}
+
+/**
+ * 生成当前运行环境快照。
+ *
+ * 网络失败不影响客户端信息展示：后端区域明确降级为「未连接」，
+ * 不沿用上次旧数据，避免截图里出现过期环境。
+ */
+export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promise<DiagnosticSnapshot> {
+  const profile = input.profile || currentBackendProfile()
+  const boot =
+    input.boot !== undefined
+      ? input.boot
+      : input.skipFetch || currentShell() !== 'tauri'
+        ? null
+        : await bootInfo().catch(() => null)
+
+  const client = await collectClientEnv(
+    boot
+      ? {
+          appVersion: boot.app_version,
+          platform: boot.platform,
+          os: boot.os,
+          osVersion: boot.os_version,
+          kernel: boot.kernel,
+          arch: boot.arch,
+          bits: boot.bits,
+          build: boot.build,
+        }
+      : undefined,
+  )
+
+  let health: Awaited<ReturnType<typeof getHealth>> | null = null
+  let connected = false
+  if (input.health !== undefined) {
+    health = input.health
+    connected = !!input.health && !input.healthFailed
+  } else if (!input.skipFetch && profile.provider !== 'none') {
+    try {
+      health = await getHealth()
+      connected = true
+    } catch {
+      health = null
+      connected = false
+    }
+  }
+
+  const plugins = pluginViews(boot?.plugins)
+  const hasLocalPlugins = client.shell === 'tauri'
+  const h = health
+  const envTyped = h?.env
+  const javaParts: string[] = []
+  if (envTyped?.java) javaParts.push(`Java ${envTyped.java}`)
+  if (envTyped?.vm) javaParts.push(envTyped.vm)
+  if (envTyped?.javaVendor) javaParts.push(envTyped.javaVendor)
+  const heap = typeof h?.heapMaxMB === 'number' ? h.heapMaxMB : null
+  const uptime = typeof h?.uptime === 'number' ? h.uptime : null
+  const memoryParts: string[] = []
+  if (javaParts.length) memoryParts.push(javaParts.join(' · '))
+  if (heap != null) memoryParts.push(`堆上限 ${heap}MB`)
+  if (uptime != null) memoryParts.push(`已运行 ${fmtUptime(uptime)}`)
+
+  const deploy =
+    h?.docker === true
+      ? 'Docker 容器'
+      : h?.docker === false
+        ? '宿主机 / 非 Docker'
+        : BACKEND_MISSING
+
+  const backend: BackendEnvView = {
+    provider: profile.provider,
+    providerLabel: providerLabel(profile.provider),
+    base: sanitizeEndpoint(profile.base),
+    connected,
+    healthOk: typeof h?.ok === 'boolean' ? h.ok : null,
+    version: connected ? String(h?.version || BACKEND_MISSING) : '—',
+    deploy: connected ? deploy : '—',
+    os: connected ? backendOsText(envTyped) : '未连接，无法读取',
+    kernel: connected
+      ? String(envTyped?.kernel || '').trim() || BACKEND_MISSING
+      : '未连接，无法读取',
+    arch: connected
+      ? normalizeArch(String(envTyped?.arch || '')) || BACKEND_MISSING
+      : '未连接，无法读取',
+    bits: connected ? normalizeBits(envTyped?.bits) || BACKEND_MISSING : '未连接，无法读取',
+    java: connected ? memoryParts.join(' · ') || BACKEND_MISSING : '未连接，无法读取',
+    heapMaxMB: heap,
+    uptimeSec: uptime,
+    capabilities: Array.isArray(h?.capabilities) ? h.capabilities.map(String) : [],
+    runtime: connected ? runtimeText(h) : '未连接，无法读取',
+    localNote: hasLocalPlugins ? localPluginNote(boot?.plugins) : '',
+  }
+
+  return {
+    generatedAt: Date.now(),
+    client,
+    backend,
+    plugins,
+    pluginsApplicable: hasLocalPlugins,
+  }
+}
+
+/** 诊断中心卡片的三组行数据（界面与复制文本共用同一口径）。 */
+export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
+  if (!s) {
+    return [{ title: '本机环境', rows: [{ label: '状态', value: NONE_LABEL }] }]
+  }
+  const c = s.client
+  const b = s.backend
+  const sim = c.simulatedTo
+    ? `（开发模拟；真实壳：${shellLabel(c.realShell)}）`
+    : ''
+  const buildText =
+    c.shellBuild && !c.shellBuild.startsWith('未知') ? `（构建 ${c.shellBuild}）` : ''
+  const appVer = `壳 ${c.shellVersion}${buildText} · Web ${c.webVersion}`
+
+  const clientRows: EnvRow[] = [
+    { label: '端型', value: `${shellLabel(c.shell)} · ${formLabel(c.form)}${sim}` },
+    { label: '设备', value: c.deviceModel },
+    { label: '系统', value: c.osName },
+    { label: '内核', value: c.kernel },
+    { label: '架构/位数', value: `${c.arch} / ${c.bits}` },
+    { label: '页面引擎', value: c.engine },
+    { label: '版本', value: appVer },
+  ]
+  if (c.runtime && !c.runtime.startsWith('未知')) {
+    clientRows.push({ label: '壳运行时', value: c.runtime })
+  }
+
+  const state = b.connected
+    ? b.healthOk === false
+      ? '已连接 · 后端自检异常'
+      : '已连接'
+    : '未连接'
+  const backendRows: EnvRow[] = [
+    { label: '类型', value: `${b.providerLabel} · ${state}` },
+    { label: '地址', value: b.base || (b.provider === 'same-origin' ? '同源（当前页面）' : '—') },
+    { label: '版本/部署', value: `${b.version} · ${b.deploy}` },
+    {
+      label: '宿主',
+      value: `系统 ${b.os} · 内核 ${b.kernel} · ${b.arch} / ${b.bits}`,
+    },
+    { label: 'JVM/资源', value: b.java },
+  ]
+  if (b.localNote && b.provider !== 'desktop-plugin') {
+    backendRows.push({ label: '本机插件', value: b.localNote })
+  }
+
+  const runtimeRows: EnvRow[] = [{ label: '运行时', value: b.runtime }]
+  if (s.pluginsApplicable) {
+    if (s.plugins.length) {
+      for (const p of s.plugins) {
+        runtimeRows.push({
+          label: p.name,
+          value: `${p.version || '版本未知'} · ${p.status}`,
+        })
+      }
+    } else {
+      runtimeRows.push({ label: '插件', value: '无已安装插件' })
+    }
+  } else {
+    runtimeRows.push({ label: '插件', value: '当前端不使用本机插件（由壳 / 后端托管）' })
+  }
+
+  return [
+    { title: '客户端', rows: clientRows },
+    { title: '当前后端', rows: backendRows },
+    { title: '运行时与插件', rows: runtimeRows },
+  ]
+}
+
+/** 可复制的纯文本格式；诊断包里的 client.envText 也用这一份。 */
+export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
+  const lines = ['## 猫窝运行环境']
+  try {
+    lines.push(`生成时间: ${new Date(s.generatedAt).toLocaleString('zh-CN', { hour12: false })}`)
+  } catch {
+    lines.push(`生成时间: ${new Date(s.generatedAt).toISOString()}`)
+  }
+  const c = s.client
+  lines.push(`端型: ${shellLabel(c.shell)}${c.simulatedTo ? `（开发模拟；真实壳 ${shellLabel(c.realShell)}）` : ''}`)
+  lines.push(`设备形态: ${formLabel(c.form)}`)
+  lines.push(`设备: ${c.deviceModel}`)
+  lines.push(`系统: ${c.osName}`)
+  lines.push(`内核: ${c.kernel}`)
+  lines.push(`架构/位数: ${c.arch} / ${c.bits}`)
+  lines.push(`页面引擎: ${c.engine}`)
+  const buildText =
+    c.shellBuild && !c.shellBuild.startsWith('未知') ? `（构建 ${c.shellBuild}）` : ''
+  lines.push(`应用版本: 壳 ${c.shellVersion}${buildText} / Web ${c.webVersion}`)
+  if (c.runtime && !c.runtime.startsWith('未知')) lines.push(`壳运行时: ${c.runtime}`)
+
+  const b = s.backend
+  const state = b.connected ? (b.healthOk === false ? '已连接（后端自检异常）' : '已连接') : '未连接'
+  lines.push(`当前后端: ${b.providerLabel} · ${state}${b.base ? ` · ${b.base}` : ''}`)
+  lines.push(`后端版本: ${b.version} · ${b.deploy}`)
+  lines.push(`后端宿主: 系统 ${b.os} · 内核 ${b.kernel} · ${b.arch} / ${b.bits}`)
+  lines.push(`JVM/资源: ${b.java}`)
+  lines.push(`运行时: ${b.runtime}`)
+  if (b.localNote && b.provider !== 'desktop-plugin') lines.push(`本机插件: ${b.localNote}`)
+  if (s.pluginsApplicable) {
+    if (s.plugins.length) {
+      lines.push(
+        `插件: ${s.plugins
+          .map((p) => `${p.name} ${p.version || '版本未知'} [${p.status}]`)
+          .join(' · ')}`,
+      )
+    } else {
+      lines.push('插件: 无已安装插件')
+    }
+  } else {
+    lines.push('插件: 当前端不使用本机插件（由壳 / 后端托管）')
+  }
+  return lines.join('\n')
+}

@@ -1,0 +1,265 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { collectClientEnv } from '../src/compat/diagnosticEnv'
+import {
+  buildDiagnosticSnapshot,
+  envGroups,
+  formatDiagnosticEnvText,
+  sanitizeEndpoint,
+  type DiagnosticSnapshot,
+} from '../src/utils/diagnosticEnv'
+
+const ROOT = join(__dirname, '..')
+
+function resetEnv(): void {
+  document.documentElement.dataset.shell = 'web'
+  document.documentElement.dataset.form = 'desktop'
+  delete (window as any).__TAURI_INTERNALS__
+  delete (window as any).__TAURI__
+  delete (window as any).meowTv
+  delete (window as any).meowIos
+  localStorage.clear()
+}
+
+afterEach(() => {
+  resetEnv()
+  try {
+    delete (navigator as any).userAgentData
+  } catch {
+    /* ignore */
+  }
+})
+
+describe('本机环境采集：原生信息与降级口径', () => {
+  it('TV deviceInfo() 提供内核/架构/位数/WebView 与构建号', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'tv'
+    document.documentElement.dataset.form = 'tv-large'
+    ;(window as any).meowTv = {
+      deviceInfo: () =>
+        JSON.stringify({
+          manufacturer: 'Xiaomi',
+          model: 'MiTV-4',
+          android: '9',
+          sdk: 28,
+          kernel: '4.9.233-perf',
+          arch: 'arm64-v8a',
+          abis: ['arm64-v8a', 'armeabi-v7a'],
+          bits: 64,
+          webview: 'Android WebView 66.0.3359.158',
+          appVersion: '1.5.14',
+          appBuild: 1514,
+        }),
+    }
+    const env = await collectClientEnv()
+    expect(env.shell).toBe('tv')
+    expect(env.simulatedTo).toBeNull()
+    expect(env.deviceModel).toBe('Xiaomi MiTV-4')
+    expect(env.osName).toContain('Android 9')
+    expect(env.osName).toContain('SDK 28')
+    expect(env.kernel).toBe('4.9.233-perf')
+    expect(env.arch).toBe('arm64')
+    expect(env.bits).toBe('64 位')
+    expect(env.engine).toBe('Android WebView 66.0.3359.158')
+    expect(env.shellVersion).toBe('1.5.14')
+    expect(env.shellBuild).toBe('1514')
+  })
+
+  it('旧版 TV 壳没有 deviceInfo()：不猜内核/架构/位数', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'tv'
+    ;(window as any).meowTv = { appVersion: () => '1.2.0' }
+    const env = await collectClientEnv()
+    expect(env.shellVersion).toBe('1.2.0')
+    expect(env.kernel).toBe('未知（旧版壳未提供）')
+    expect(env.arch).toBe('未知（旧版壳未提供）')
+    expect(env.bits).toBe('未知（旧版壳未提供）')
+  })
+
+  it('iOS 桥的系统/内核/架构/构建字段直接透传', async () => {
+    resetEnv()
+    document.documentElement.dataset.shell = 'ios'
+    document.documentElement.dataset.form = 'phone'
+    ;(window as any).meowIos = {
+      version: '1.5.14',
+      build: '1514',
+      systemName: 'iOS',
+      systemVersion: '18.1',
+      deviceModel: 'iPhone',
+      machine: 'iPhone16,1',
+      kernel: 'Darwin 24.1.0',
+      arch: 'arm64',
+      bits: 64,
+      engine: 'WKWebView (WebKit)',
+      runtime: 'OpenJDK 9 Zero',
+    }
+    const env = await collectClientEnv()
+    expect(env.shell).toBe('ios')
+    expect(env.deviceModel).toBe('iPhone (iPhone16,1)')
+    expect(env.osName).toBe('iOS 18.1')
+    expect(env.kernel).toBe('Darwin 24.1.0')
+    expect(env.arch).toBe('arm64')
+    expect(env.bits).toBe('64 位')
+    expect(env.engine).toBe('WKWebView (WebKit)')
+    expect(env.shellBuild).toBe('1514')
+    expect(env.runtime).toBe('OpenJDK 9 Zero')
+  })
+
+  it('Web 浏览器：UA-CH 补系统/架构/位数，内核明确写未知', async () => {
+    resetEnv()
+    Object.defineProperty(navigator, 'userAgentData', {
+      configurable: true,
+      value: {
+        platform: 'Windows',
+        brands: [{ brand: 'Google Chrome', version: '131.0.6778.86' }],
+        getHighEntropyValues: async () => ({
+          architecture: 'x86',
+          bitness: '64',
+          platformVersion: '15.0.0',
+          uaFullVersion: '131.0.6778.86',
+          fullVersionList: [{ brand: 'Google Chrome', version: '131.0.6778.86' }],
+        }),
+      },
+    })
+    const env = await collectClientEnv()
+    expect(env.shell).toBe('web')
+    expect(env.osName).toBe('Windows 11 (15.0.0)')
+    expect(env.arch).toBe('x86')
+    expect(env.bits).toBe('64 位')
+    expect(env.engine).toBe('Chrome 131.0.6778.86 (Chromium)')
+    expect(env.kernel).toBe('未知（浏览器不提供）')
+  })
+})
+
+describe('本机环境快照与文本', () => {
+  it('地址脱敏去掉用户信息、query 和 hash', () => {
+    expect(sanitizeEndpoint('http://user:pass@192.168.1.2:9979/base/?token=abc#x')).toBe(
+      'http://192.168.1.2:9979/base',
+    )
+    expect(sanitizeEndpoint('')).toBe('')
+  })
+
+  it('后端 env 解析为可读宿主信息并纳入复制文本', async () => {
+    resetEnv()
+    const snap = await buildDiagnosticSnapshot({
+      profile: { provider: 'remote', base: 'http://u:p@10.0.0.2:9979/?token=x', mode: '' },
+      boot: null,
+      health: {
+        ok: true,
+        version: '1.5.14',
+        docker: true,
+        uptime: 90061,
+        heapMaxMB: 256,
+        capabilities: ['trace'],
+        jsRuntimeBreaker: 'closed',
+        jsRuntimePy: 'no',
+        jsRuntimeFails: 0,
+        pyRuntimeState: 'running',
+        env: {
+          os: 'Linux',
+          osRelease: 'Debian GNU/Linux 12',
+          kernel: '6.1.0-fnos',
+          arch: 'amd64',
+          bits: '64',
+          java: '17.0.9',
+          javaVendor: 'Eclipse Adoptium',
+        },
+      } as any,
+      skipFetch: true,
+    })
+    const groups = envGroups(snap)
+    const backend = groups.find((g) => g.title === '当前后端')!
+    const map = Object.fromEntries(backend.rows.map((r) => [r.label, r.value]))
+    expect(map['类型']).toBe('外部后端（手填地址） · 已连接')
+    expect(map['地址']).toBe('http://10.0.0.2:9979')
+    expect(map['版本/部署']).toBe('1.5.14 · Docker 容器')
+    expect(map['宿主']).toBe('系统 Debian GNU/Linux 12 · 内核 6.1.0-fnos · x64 / 64 位')
+    expect(map['JVM/资源']).toContain('Java 17.0.9')
+    expect(map['JVM/资源']).toContain('堆上限 256MB')
+
+    const runtime = groups.find((g) => g.title === '运行时与插件')!
+    expect(runtime.rows[0].value).toContain('JS 熔断：closed（未熔断）')
+    expect(runtime.rows[0].value).toContain('Python 引擎：运行中')
+
+    const text = formatDiagnosticEnvText(snap)
+    expect(text).toContain('## 猫窝运行环境')
+    expect(text).toContain('后端宿主: 系统 Debian GNU/Linux 12')
+    expect(text).toContain('当前后端: 外部后端（手填地址） · 已连接')
+    expect(text).not.toContain('token=')
+    expect(text).not.toContain('u:p@')
+  })
+
+  it('PC 外部后端时额外展示本机插件状态；模拟身份明确标记', () => {
+    const snap: DiagnosticSnapshot = {
+      generatedAt: 1_700_000_000_000,
+      client: {
+        shell: 'tauri',
+        realShell: 'web',
+        simulatedTo: 'tauri',
+        form: 'desktop',
+        deviceModel: 'PC',
+        osName: 'Windows 11 · 10.0.22631',
+        kernel: '10.0.22631',
+        arch: 'x64',
+        bits: '64 位',
+        engine: 'Edge 131.0 (Chromium)',
+        shellVersion: '1.5.14',
+        shellBuild: '未知（旧版壳未提供）',
+        webVersion: '1.5.14',
+        runtime: '未知（旧版壳未提供）',
+      },
+      backend: {
+        provider: 'remote',
+        providerLabel: '外部后端（手填地址）',
+        base: 'http://nas:9979',
+        connected: true,
+        healthOk: true,
+        version: '1.5.14',
+        deploy: 'Docker 容器',
+        os: 'Linux',
+        kernel: '6.1.0',
+        arch: 'arm64',
+        bits: '64 位',
+        java: 'Java 17 · 堆上限 256MB',
+        heapMaxMB: 256,
+        uptimeSec: 100,
+        capabilities: [],
+        runtime: 'JS 熔断：closed（未熔断） · PY 能力：支持',
+        localNote: '影视后端：运行中 1.5.14',
+      },
+      pluginsApplicable: true,
+      plugins: [
+        { id: 'apiserver', name: '影视后端', version: '1.5.14', status: '运行中', required: true, tool: false },
+        { id: 'drpy', name: 'JS 运行时', version: '0.9.0', status: '已停用', required: false, tool: true },
+      ],
+    }
+    const groups = envGroups(snap)
+    const backend = groups.find((g) => g.title === '当前后端')!
+    expect(backend.rows.find((r) => r.label === '本机插件')?.value).toBe('影视后端：运行中 1.5.14')
+    const client = groups.find((g) => g.title === '客户端')!
+    expect(client.rows[0].value).toContain('开发模拟；真实壳：Web 浏览器')
+    const text = formatDiagnosticEnvText(snap)
+    expect(text).toContain('端型: PC (Tauri)（开发模拟；真实壳 Web 浏览器）')
+    expect(text).toContain('JS 运行时 0.9.0 [已停用]')
+    expect(text).toContain('本机插件: 影视后端：运行中 1.5.14')
+  })
+})
+
+describe('诊断中心落点与单一数据源', () => {
+  const diag = readFileSync(join(ROOT, 'src/views/DiagnosticsView.vue'), 'utf8')
+  const settings = readFileSync(join(ROOT, 'src/views/SettingsView.vue'), 'utf8')
+
+  it('本机环境卡片放在诊断中心首屏，而不是设置页', () => {
+    expect(diag).toContain('data-env-panel')
+    expect(diag).toContain('复制环境信息')
+    expect(diag).toContain('buildDiagnosticSnapshot')
+    expect(diag).toContain('formatDiagnosticEnvText')
+    expect(diag).toContain('env: env ? { ...env, envText: formatDiagnosticEnvText(env) } : null')
+  })
+
+  it('iOS 复制诊断复用同一份环境快照', () => {
+    expect(settings).toContain('buildDiagnosticSnapshot')
+    expect(settings).toContain('formatDiagnosticEnvText(envSnap)')
+  })
+})
