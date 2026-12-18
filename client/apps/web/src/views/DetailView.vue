@@ -81,10 +81,13 @@ function scrollTop() {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 let prefetchFirstTimer: number | undefined
+/** 线路/集数切换代数：旧线路的在途 fetchPlay 晚到不能把旧线弹幕写进预热 */
+let prefetchFirstSeq = 0
 let detailUnmounted = false
 onMounted(() => window.addEventListener('scroll', evalCompact, { passive: true }))
 onBeforeUnmount(() => {
   detailUnmounted = true
+  prefetchFirstSeq++
   window.removeEventListener('scroll', evalCompact)
   if (compactRaf) cancelAnimationFrame(compactRaf)
   if (prefetchFirstTimer) {
@@ -354,8 +357,10 @@ function maybePrefetchFirstDanmaku(name: string) {
    * 离开页面时 onBeforeUnmount 会清掉定时器，避免后台积压预取。
    */
   if (prefetchFirstTimer) window.clearTimeout(prefetchFirstTimer)
+  const seq = ++prefetchFirstSeq
   prefetchFirstTimer = window.setTimeout(() => {
     prefetchFirstTimer = undefined
+    const mySeq = seq
     void (async () => {
       const year = item.value?.vod_year || ''
       /*
@@ -366,7 +371,7 @@ function maybePrefetchFirstDanmaku(name: string) {
        */
       try {
         const pr = await fetchPlay(site, line.name, first.url)
-        if (detailUnmounted) return
+        if (detailUnmounted || mySeq !== prefetchFirstSeq) return
         const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''
         if (spiderDm) {
           prefetchDanmaku(name, first.name, year, {
@@ -377,8 +382,9 @@ function maybePrefetchFirstDanmaku(name: string) {
           return
         }
       } catch {
-        if (detailUnmounted) return
+        if (detailUnmounted || mySeq !== prefetchFirstSeq) return
       }
+      if (detailUnmounted || mySeq !== prefetchFirstSeq) return
       prefetchDanmaku(name, first.name, year)
     })()
   }, 1500)
@@ -767,6 +773,9 @@ function revealEpLabel(ev: FocusEvent) {
 function selectLine(i: number) {
   activeLine.value = i
   epPage.value = 0
+  // 换线路后首集弹幕地址/解析都变了：重新评估首集预取（旧线路在途请求用 seq 作废）
+  const n = item.value?.vod_name || ''
+  if (n) maybePrefetchFirstDanmaku(n)
 }
 
 /**

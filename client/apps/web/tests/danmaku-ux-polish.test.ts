@@ -86,8 +86,9 @@ describe('预取更早触发 + 失败重试一次', () => {
     expect(play).toContain('if (used >= 1) return')
     expect(play).toContain('prefetchedPlayEp.delete(key)')
     expect(play).toContain('prefetchArmed = false')
-    expect(play).toContain("notePrefetch('fail:empty')\n      retryPrefetchNextPlayOnce(key)")
-    expect(play).toContain("retryPrefetchNextPlayOnce(key)\n  }\n}")
+    expect(play).toContain("notePrefetch('fail:empty')")
+    expect(play).toContain('retryPrefetchNextPlayOnce(key)')
+    expect(play).toContain('retryPrefetchNextPlayOnce(key)\n  }\n}')
   })
 
   it('详情页首集预取先探 play：spider 弹幕预热直取，否则回退标题；离开页面不再触发', () => {
@@ -98,7 +99,7 @@ describe('预取更早触发 + 失败重试一次', () => {
     expect(body).toContain('const pr = await fetchPlay(site, line.name, first.url)')
     expect(body).toContain("const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''")
     expect(body).toContain("via: 'spider'")
-    expect(body).toContain('if (detailUnmounted) return')
+    expect(body).toContain('if (detailUnmounted || mySeq !== prefetchFirstSeq) return')
     expect(body).toContain('prefetchDanmaku(name, first.name, year)')
   })
 })

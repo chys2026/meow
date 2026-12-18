@@ -62,6 +62,17 @@ export function hasPlayPrefetch(key: string): boolean {
   return cache.has(key)
 }
 
+/** 条目年龄（毫秒）；不存在返回 null。只读，不改 LRU/淘汰 */
+export function playPrefetchAgeMs(key: string, now = Date.now()): number | null {
+  const e = cache.get(key)
+  return e ? now - e.at : null
+}
+
+/** 删除一条预取结果（长暂停后刷新/手动失效用） */
+export function deletePlayPrefetch(key: string): void {
+  cache.delete(key)
+}
+
 export function clearPlayPrefetch(): void {
   cache.clear()
 }

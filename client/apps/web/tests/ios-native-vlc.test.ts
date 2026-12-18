@@ -118,7 +118,11 @@ describe('原生弹幕：参数与 TV / 网页渲染器对齐', () => {
     expect(DANMAKU).toContain('22 * scale * narrow * short')
     expect(DANMAKU).toContain('min(40, max(12,')
     expect(DANMAKU).toContain('laneH = textSize.rounded(.up) + 10')
-    expect(DANMAKU).toContain('Int(h * areaRatio / laneH)')
+    expect(DANMAKU).toContain('Int(h * effectiveAreaRatio / laneH)')
+    // 2026-12-18：原生 overlay 合并网页 autoFit（矮屏抬区域/透明度），自定义档不变
+    expect(DANMAKU).toContain('private var autoFit = true')
+    expect(DANMAKU).toContain('func fitBoost()')
+    expect(DANMAKU).toContain('min(1, areaRatio + fitBoost())')
     // 不再预留顶/底行（网页的静态弹幕是动态找空位）
     expect(DANMAKU).not.toContain('topRows')
     expect(DANMAKU).toContain('private func staticLane(')
@@ -442,7 +446,10 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
   it('弹幕：换集要换弹幕源（否则第 2 集还在飞第 1 集的弹幕）', () => {
     expect(BRIDGE).toContain("| 'dmUrl'")
     expect(PLAYER).toContain('case "dmUrl":')
-    expect(LAYER).toContain("iosNativeCmd('dmUrl', u)")
+    expect(LAYER).toContain("iosNativeCmd('dmUrl', u || '')")
+    // 空串也推：切集等待新 play 时原生要立即清屏并作废旧请求
+    expect(PLAYER).toContain('if s.isEmpty {')
+    expect(PLAYER).toContain('danmaku.setItems([])')
   })
 
   it('弹幕：车道满就丢弃，不强行叠字（TV 同一判据"宁可少，不叠"）', () => {
@@ -514,10 +521,14 @@ describe('控制层：切集 / 静音 / 弹幕（第三轮）', () => {
     expect(PLAY).toContain('if (hasIosNativePlayer() && tryIosNative()) return')
   })
 
-  it('弹幕解析与网页 filterDanmaku 对齐（数字实体 / 纯符号 / 同文 1.5s 去重）', () => {
+  it('弹幕解析与网页 filterDanmaku 对齐（数字实体 / 纯符号 / 同文 1.5s 合并 ×N / 正则屏蔽）', () => {
     expect(DANMAKU).toContain('decodeNumericEntities')
     expect(DANMAKU).toContain('rangeOfCharacter(from: .alphanumerics)')
-    expect(DANMAKU).toContain('abs(timeMs - prev) < 1_500')
+    expect(DANMAKU).toContain('abs(timeMs - prev.timeMs) < 1_500')
+    expect(DANMAKU).toContain('×\\(count)')
+    expect(DANMAKU).toContain('NSRegularExpression(pattern: pattern, options: opts)')
+    expect(PLAYER).toContain('private static func splitBlockRules')
+    expect(PLAYER).toContain('autoFit: fit')
   })
 
   it('长弹幕按网页 durFor 加速（速度观感两边一致）', () => {

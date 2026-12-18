@@ -29,7 +29,9 @@ describe('spider 自带弹幕优先', () => {
     expect(body).toContain('return proxyDanmaku(name, episode')
     const j = play.indexOf('const danmakuUrl = computed')
     expect(j).toBeGreaterThan(-1)
-    expect(play.slice(j, j + 160)).toContain('buildPlayDanmakuUrl(play.value, title, epName.value')
+    expect(play.slice(j, j + 420)).toContain('buildPlayDanmakuUrl(play.value, title, epName.value')
+    // 2026-12-18：新一集 play 未归属当前时返回空，防旧 play.danmaku 串集
+    expect(play.slice(j, j + 420)).toContain('if (!playBelongsToCurrent.value) return')
   })
 
   it('proxyDanmakuByUrl 支持 via/header/fallback 参数', () => {
@@ -131,7 +133,10 @@ describe('投屏/下一集统一接入 spider 弹幕', () => {
 
   it('buildCastEpisodes / pushCast 构造弹幕 URL 时优先 spider', () => {
     expect(play).toContain('buildPlayDanmakuUrl(nr, title, next.name')
-    expect(play).toContain('const castDanmakuUrl = buildPlayDanmakuUrl(play.value, title, epName.value')
+    // 2026-12-18：当前集投屏优先手选弹幕源，其次自动 URL；下一集追加平台偏好
+    expect(play).toContain('const castDanmakuUrl = buildCastCurrentDanmakuUrl(cb)')
+    expect(play).toContain('function buildCastCurrentDanmakuUrl')
+    expect(play).toContain('nextDm = appendDmPrefer(nextDm, castDmState.value.prefer)')
     expect(play).toContain('danmakuUrl: castDanmakuUrl')
   })
 

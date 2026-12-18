@@ -438,10 +438,17 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
              * 换集 / 换源 / 30 秒自动重试都会推这个地址（2026-11-27）。
              * 同地址也接受一次：网页重试用的是同一个 URL，而那时说明上一次
              * 拉取失败（danmakuXml 为空）；已成功装载过的重复推送直接跳过。
+             * 空串 = 切集等待新 play：立即清屏并作废旧请求，不能继续飞上一集弹幕。
              */
-            if let s = value as? String, !s.isEmpty,
-               (s != (danmakuUrl ?? "") || danmakuXml == nil) {
-                loadDanmaku(s)
+            if let s = value as? String {
+                if s.isEmpty {
+                    danmakuRequestGeneration += 1
+                    danmakuUrl = nil
+                    danmakuXml = nil
+                    danmaku.setItems([])
+                } else if s != (danmakuUrl ?? "") || danmakuXml == nil {
+                    loadDanmaku(s)
+                }
             }
         case "dmOptions":
             /*
@@ -1018,11 +1025,20 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
 
     /// 只应用「看起来怎么样」的四项（透明度/字号/速度/区域）
     private func applyVisualOptions(_ dm: [String: Any]) {
+        let fit: Bool
+        if let b = dm["autoFit"] as? Bool {
+            fit = b
+        } else if let n = dm["autoFit"] as? NSNumber {
+            fit = n.boolValue
+        } else {
+            fit = true
+        }
         danmaku.applyOptions(
             opacity: CGFloat((dm["opacity"] as? NSNumber)?.doubleValue ?? 0.9),
             scale: CGFloat((dm["scale"] as? NSNumber)?.doubleValue ?? 1.0),
             durationSec: (dm["duration"] as? NSNumber)?.intValue ?? 12,
-            areaRatio: CGFloat((dm["area"] as? NSNumber)?.doubleValue ?? 0.7))
+            areaRatio: CGFloat((dm["area"] as? NSNumber)?.doubleValue ?? 0.7),
+            autoFit: fit)
     }
 
     /// 网页下发的弹幕设置块（metaJson.dm + 后续 dmOptions 覆盖）。没有就全部走默认值
@@ -1063,10 +1079,40 @@ final class NativeVlcPlayer: UIViewController, WKScriptMessageHandler, WKNavigat
         // 网页的 offset 单位是**秒**（dmOffset.ts 的 setDmOffset(sec)），这里换毫秒
         let offsetMs = Int(((dm["offset"] as? NSNumber)?.doubleValue ?? 0) * 1000)
         let raw = dm["block"] as? String ?? ""
-        let words = raw.split(whereSeparator: {
-            $0 == "," || $0 == "，" || $0.isWhitespace
-        }).map { String($0) }.filter { !$0.isEmpty }
+        // 与网页 splitDmBlockTokens 同口径：逗号/换行分隔，/正则/ 内的逗号与空格不拆
+        let words = splitBlockRules(raw)
         return VlcDanmakuOverlay.parse(xml: xml, offsetMs: offsetMs, blockWords: words)
+    }
+
+    private static func splitBlockRules(_ raw: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+        var inRe = false
+        var esc = false
+        for ch in raw {
+            if inRe {
+                cur.append(ch)
+                if esc { esc = false }
+                else if ch == "\\" { esc = true }
+                else if ch == "/" { inRe = false }
+                continue
+            }
+            if ch == "/" && cur.trimmingCharacters(in: .whitespaces).isEmpty {
+                inRe = true
+                cur.append(ch)
+                continue
+            }
+            if ch == "," || ch == "，" || ch == "\n" || ch == "\r" {
+                let t = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { out.append(t) }
+                cur = ""
+                continue
+            }
+            cur.append(ch)
+        }
+        let tail = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { out.append(tail) }
+        return out
     }
 
     // MARK: - 进度回传

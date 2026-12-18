@@ -75,8 +75,11 @@ import {
 import { useAppStore } from '@/stores/app'
 import { addWatchTime } from '@/stores/watchStats'
 import {
+  deletePlayPrefetch,
+  hasPlayPrefetch,
   notePrefetch,
   notePrefetchProgress,
+  playPrefetchAgeMs,
   prefetchDiag,
   prefetchKey,
   putPlayPrefetch,
@@ -274,6 +277,24 @@ function parsePlaylist(raw?: string): Array<{ name: string; url: string }> {
 }
 
 const play = ref<PlayResult | null>(null)
+/**
+ * `play` 实际属于哪一集/哪条线路（site|vod|flag|id）。
+ *
+ * 切集/换线时路由先变、新 play 后回来；用这个 key 把旧 play 的 spider
+ * 弹幕地址隔离掉，避免拿上一集的 `play.danmaku` 去拼新集弹幕 URL。
+ */
+const playRequestKey = computed(() => `${site}\u0001${vodId}\u0001${flag.value}\u0001${rawId.value}`)
+const playOwnerKey = ref('')
+watch(
+  () => play.value,
+  (v) => {
+    if (v) playOwnerKey.value = playRequestKey.value
+  },
+  { flush: 'sync' },
+)
+const playBelongsToCurrent = computed(
+  () => !!play.value && playOwnerKey.value === playRequestKey.value,
+)
 const loading = ref(true)
 const error = ref('')
 /**
@@ -439,6 +460,49 @@ function applySuggestion() {
 }
 const prefs = getPrefs()
 const player = ref<InstanceType<typeof VideoPlayer>>()
+/** 播放器上报的手选弹幕源/平台偏好（投屏、原生播放器交接要跟手选走） */
+const castDmState = ref<{ overrideUrl: string; prefer: string }>({ overrideUrl: '', prefer: '' })
+/** 预取状态摘要（播放器诊断面板展示） */
+const prefetchState = ref('')
+function onDmSourceState(s: { overrideUrl: string; prefer: string }) {
+  castDmState.value = { overrideUrl: s.overrideUrl || '', prefer: s.prefer || '' }
+}
+
+function normalizedDmPrefer(prefer: string): string {
+  const p = String(prefer || '').toLowerCase()
+  if (p === 'qiyi' || p === 'iqiyi') return 'iqiyi'
+  if (p === 'qq' || p === 'tencent') return 'tencent'
+  return p
+}
+
+/** 给自动弹幕 URL 追加 prefer（只对自家聚合接口且内置平台生效） */
+function appendDmPrefer(url: string, prefer: string): string {
+  const p = normalizedDmPrefer(prefer)
+  if (!url || (p !== 'iqiyi' && p !== 'tencent')) return url
+  if (!url.includes('/api/proxy/danmaku?')) return url
+  if (/[?&]prefer=/.test(url)) return url
+  return url + '&prefer=' + encodeURIComponent(p)
+}
+
+/** 投屏当前集弹幕：优先手选源，其次自动 URL + 平台偏好 */
+function buildCastCurrentDanmakuUrl(cb: { base: string; token: string }): string {
+  const ov = castDmState.value.overrideUrl
+  if (ov) return proxyDanmakuByUrl(ov, { base: cb.base, token: cb.token })
+  const auto = buildPlayDanmakuUrl(
+    playBelongsToCurrent.value ? play.value : null,
+    title,
+    epName.value || '1',
+    { base: cb.base, token: cb.token },
+  )
+  return appendDmPrefer(auto, castDmState.value.prefer)
+}
+
+/** 交给原生播放器（TV / iOS VLCKit）的当前集弹幕地址：跟手选源走 */
+function activeNativeDanmakuUrl(): string {
+  const ov = castDmState.value.overrideUrl
+  if (ov) return proxyDanmakuByUrl(ov)
+  return appendDmPrefer(danmakuUrl.value, castDmState.value.prefer)
+}
 
 /** 加载态文案：解析比普通取地址慢，需要告诉用户现在在干什么 */
 const loadingText = ref('正在获取播放地址…')
@@ -923,9 +987,12 @@ function buildPlayDanmakuUrl(
   })
 }
 
-const danmakuUrl = computed(() =>
-  buildPlayDanmakuUrl(play.value, title, epName.value || '1'),
-)
+const danmakuUrl = computed(() => {
+  // 新一集的 play 还没回来：返回空 URL，让播放器立即清掉上一集弹幕，
+  // 也避免拿旧 play.danmaku 去请求上一集的 spider 地址。
+  if (!playBelongsToCurrent.value) return ''
+  return buildPlayDanmakuUrl(play.value, title, epName.value || '1')
+})
 
 /**
  * 补剧集表。
@@ -1066,7 +1133,7 @@ function ensurePlayTrace() {
 }
 
 async function load() {
-  playEpoch++
+  const myEpoch = ++playEpoch
   loadT0 = Date.now()
   ensurePlayTrace()
   /*
@@ -1202,6 +1269,7 @@ async function load() {
   // 断网时 fetchPlay 必然失败，而磁盘上的分片其实齐全——不先查本地的话
   // 用户看到的是"源站挂了"，而片子明明已经下好了。
   const cached = await pickCachedPlaylist()
+  if (myEpoch !== playEpoch) return
   if (cached) {
     play.value = { url: cached } as PlayResult
     loading.value = false
@@ -1217,9 +1285,14 @@ async function load() {
      */
     const hit = takePlayPrefetch(prefetchKey(site, flag.value, rawId.value))
     notePrefetch(hit ? 'use:hit' : 'use:miss')
+    prefetchState.value = hit
+      ? `本集地址：命中预取（${epName.value || '当前集'}）`
+      : `本集地址：未命中，现取（${epName.value || '当前集'}）`
     const r = hit
       ? ({ url: hit.url, header: hit.header, parse: hit.parse ?? 0, danmaku: hit.danmaku } as PlayResult)
       : await fetchPlay(site, flag.value, rawId.value)
+    // 快速切集/换线：上一轮请求晚到不能覆盖当前这一集
+    if (myEpoch !== playEpoch) return
     play.value = r
     if (needsParse(r)) {
       const target = typeof r.url === 'string' ? r.url : ''
@@ -1232,6 +1305,7 @@ async function load() {
       }
       loadingText.value = '正在解析该线路…'
       const p = await fetchParse(target, flag.value, '', site)
+      if (myEpoch !== playEpoch) return
       if (p.ok && p.url) {
         // 解析出的地址要连同 header 一起替换：jx 接口给的 Referer 通常
         // 就是播放必需的那个，丢了会 403
@@ -1282,6 +1356,7 @@ async function load() {
     if (pu && !needsParse(r) && /^https?:/i.test(pu)) {
       loadingText.value = '正在检查线路…'
       const pf = await probeLine(pu, play.value.header)
+      if (myEpoch !== playEpoch) return
       if (pf === 'dead') {
         addFailedLine(flag.value, 1, '预检失败（地址打不开）')
         const cand = nextLineCandidate.value
@@ -1317,7 +1392,7 @@ async function load() {
     }
     error.value = msg
   } finally {
-    loading.value = false
+    if (myEpoch === playEpoch) loading.value = false
     /*
      * 取址阶段就失败、且没有自动换线候选 → 这条链路到此为止。
      * 有候选时 error 已被清空、autoRetryHint 非空，继续共用同一 trace
@@ -1717,6 +1792,7 @@ function buildNativeMeta(): string {
         area: prefs.danmakuArea,
         block: prefs.danmakuBlock,
         offset: getDmOffset(title),
+        autoFit: prefs.danmakuDensity !== 'custom',
       },
     })
   } catch {
@@ -1794,7 +1870,7 @@ function tryNative() {
    * 老壳没有 openNativeFull 时逐级退回，不影响拉起。
    */
   const meta = buildNativeMeta()
-  if (openNative(nativePlayUrl(u), title, play.value?.header, handoffPos(), danmakuUrl.value, meta)) {
+  if (openNative(nativePlayUrl(u), title, play.value?.header, handoffPos(), activeNativeDanmakuUrl(), meta)) {
     error.value = ''
     autoRetryHint.value = '已改用原生播放器（ExoPlayer）'
   } else {
@@ -1881,7 +1957,7 @@ function tryIosNative(): boolean {
     title,
     play.value?.header,
     handoffPos(),
-    danmakuUrl.value,
+    activeNativeDanmakuUrl(),
     buildNativeMeta(),
     // 控制层是另一个 WKWebView，得把后端地址带过去（那边没有宿主注入的桥）
     apiBase(),
@@ -3245,10 +3321,12 @@ async function buildCastEpisodes(
         token: cb.token,
         site,
       })
-      const nextDm = buildPlayDanmakuUrl(nr, title, next.name, {
+      let nextDm = buildPlayDanmakuUrl(nr, title, next.name, {
         base: cb.base,
         token: cb.token,
       })
+      // 本剧有手选平台偏好：下集自动源也按同一平台排前（内置平台才生效）
+      nextDm = appendDmPrefer(nextDm, castDmState.value.prefer)
       episodes.push({
         name: next.name,
         url: nextUrl,
@@ -3288,10 +3366,7 @@ async function pushCast(mediaUrl: string, position: number, titleText?: string):
 
   if (s.device.kind === 'meow') {
     // B 类：推会话（带弹幕地址），接收端自己播放并汇报状态
-    const castDanmakuUrl = buildPlayDanmakuUrl(play.value, title, epName.value || '1', {
-      base: cb.base,
-      token: cb.token,
-    })
+    const castDanmakuUrl = buildCastCurrentDanmakuUrl(cb)
     const episodes = await buildCastEpisodes(proxied, mediaUrl, castDanmakuUrl, text, cb)
     const r = await castSessionPlay(
       s.device,
@@ -4105,6 +4180,7 @@ function onProgress(p: { pos: number; dur: number; final: boolean; watched?: num
     if (delta > 0 && delta <= 5) addWatchTime(delta)
     lastTickPos = p.pos
   }
+  maybeRefreshNextPlayPrefetch()
   maybePrefetchNextDanmaku(p.pos, p.dur)
   maybePrefetchNextPlay(p.pos)
 }
@@ -4174,6 +4250,8 @@ let prefetchArmed = false
  * 同集预取失败允许再试一次（见 prefetchedPlayAttempts）。
  */
 const PLAY_PREFETCH_AFTER_SEC = 8
+/** 预取条目超过这个年龄就刷新（TTL 10 分钟，留 2 分钟余量防止用到将过期签名） */
+const PLAY_PREFETCH_STALE_MS = 8 * 60_000
 
 function retryPrefetchNextPlayOnce(key: string) {
   const used = prefetchedPlayAttempts.get(key) || 0
@@ -4182,6 +4260,7 @@ function retryPrefetchNextPlayOnce(key: string) {
   prefetchedPlayEp.delete(key)
   prefetchArmed = false
   notePrefetch('retry:armed')
+  prefetchState.value = '下集地址：预取失败，将重试一次'
 }
 
 /**
@@ -4226,11 +4305,13 @@ async function prefetchNextPlay() {
   }
   prefetchedPlayEp.add(key)
   notePrefetch(`start:idx=${i + 1}`)
+  prefetchState.value = `下集地址：预取中（${next.name}）`
   try {
     // 预取和真实播放走同一个接口，保证拿到的地址形态完全一致
     const r = await fetchPlay(site, flag.value, epUrl)
     if (!r?.url) {
       notePrefetch('fail:empty')
+      prefetchState.value = `下集地址：预取失败，空结果（${next.name}）`
       retryPrefetchNextPlayOnce(key)
       return
     }
@@ -4243,6 +4324,7 @@ async function prefetchNextPlay() {
      */
     if (needsParse(r)) {
       notePrefetch('skip:needs-parse')
+      prefetchState.value = `下集地址：需解析线路，跳过预取（${next.name}）`
       return
     }
     putPlayPrefetch(key, {
@@ -4253,6 +4335,7 @@ async function prefetchNextPlay() {
     })
     prefetchedPlayAttempts.delete(key)
     notePrefetch(`ok:${Array.isArray(r.url) ? 'arr' : 'str'}`)
+    prefetchState.value = `下集地址：已预取（${next.name}）`
     // 下集自带精确弹幕地址时顺手预热直取缓存；标题预取链路等原逻辑
     // 在 `prefetchedSpiderDmEp` 拦截（同一集不重复打上游）。
     const spiderDm = typeof r.danmaku === 'string' ? r.danmaku.trim() : ''
@@ -4263,11 +4346,36 @@ async function prefetchNextPlay() {
         via: 'spider',
         header: r.header,
       })
+      prefetchState.value = `下集弹幕：直取缓存预热（${next.name}）`
     }
   } catch (e) {
     notePrefetch(`fail:${(e as Error)?.message?.slice(0, 40) || 'unknown'}`)
+    prefetchState.value = `下集地址：预取异常（${next.name}）`
     retryPrefetchNextPlayOnce(key)
   }
+}
+
+/**
+ * 长暂停/挂后台超过 8 分钟后，旧预取条目快过期（TTL 10 分钟）：
+ * 删掉并重新预取，避免恢复播放切下一集时命中一个即将过期的地址。
+ */
+function maybeRefreshNextPlayPrefetch() {
+  if (isLibraryPlay.value) return
+  const i = currentIndex.value
+  const next = playlist.value[i + 1]
+  if (!next?.url) return
+  const key = prefetchKey(site, flag.value, safeDecode(next.url))
+  if (!hasPlayPrefetch(key)) return
+  const age = playPrefetchAgeMs(key)
+  if (age === null || age < PLAY_PREFETCH_STALE_MS) return
+  deletePlayPrefetch(key)
+  prefetchedPlayEp.delete(key)
+  prefetchedPlayAttempts.delete(key)
+  prefetchArmed = false
+  notePrefetch('stale:refresh')
+  prefetchArmed = true
+  prefetchState.value = `下集地址：预取过期，刷新中（${next.name}）`
+  void prefetchNextPlay()
 }
 
 /** 播到一定进度后触发下集地址预取（每集只触发一次） */
@@ -4300,6 +4408,7 @@ function maybePrefetchNextDanmaku(pos: number, dur: number) {
     dur: Math.round(dur),
     total: Math.round(total),
     next: playlist.value[currentIndex.value + 1]?.name || '',
+    state: prefetchState.value,
   }
   if (!prefetchOn.value) return
   if (!Number.isFinite(pos) || !Number.isFinite(dur) || dur <= 0) return
@@ -4330,6 +4439,7 @@ function maybePrefetchNextDanmaku(pos: number, dur: number) {
   // fire-and-forget（POST，带副作用；失败静默）。实现见 api.prefetchDanmaku ——
   // 详情页预取第 1 集走同一个函数，避免两处 URL/方法漂移。
   prefetchDanmaku(displayTitle(), next.name, titleYear)
+  prefetchState.value = `下集弹幕：标题缓存预热（${next.name}）`
 }
 
 /** 读预取配置（policy.json）；失败保持默认，不该挡住播放 */
@@ -5024,6 +5134,7 @@ onBeforeUnmount(() => {
       :ahead-start-seconds="libraryStart"
       :auto-play="!castSession"
       :danmaku-url="danmakuUrl"
+      :prefetch-info="prefetchState"
       :title="`${title}${epName ? ' · ' + epName : ''}`"
       :episodes="playlist"
       :current-index="currentIndex"
@@ -5070,6 +5181,7 @@ onBeforeUnmount(() => {
       @download="downloadCurrent"
       @download-all="downloadAll"
       @cast="openCast"
+      @dm-source-state="onDmSourceState"
     >
       <!--
         #overlay（2026-11-03）：连播倒计时与投屏面板必须画在播放器子树里。

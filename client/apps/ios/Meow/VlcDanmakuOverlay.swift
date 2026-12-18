@@ -61,6 +61,8 @@ final class VlcDanmakuOverlay: UIView {
     private var scale: CGFloat = 1
     private var scrollMs: Int = 12_000
     private var areaRatio: CGFloat = 0.7
+    /// 小屏/矮屏自动补偿（与网页 DanmakuOptions.autoFit 同公式；自定义档为 false）
+    private var autoFit = true
 
     // 视频实际显示区域（aspect-fit 后的 rect，overlay 坐标）。nil = 退回全屏
     private var videoRect: CGRect?
@@ -87,13 +89,31 @@ final class VlcDanmakuOverlay: UIView {
 
     // MARK: - 配置
 
-    func applyOptions(opacity: CGFloat, scale: CGFloat, durationSec: Int, areaRatio: CGFloat) {
+    func applyOptions(opacity: CGFloat, scale: CGFloat, durationSec: Int, areaRatio: CGFloat, autoFit: Bool = true) {
         // 上下限与网页 DanmakuOptions 一致（0.2 / 0.5~2 / 4~30s / 0.3）
         self.opacity = min(1, max(0.2, opacity))
         self.scale = min(2, max(0.5, scale))
         self.scrollMs = min(30, max(4, durationSec)) * 1000
         self.areaRatio = min(1, max(0.3, areaRatio))
+        self.autoFit = autoFit
         recomputeMetrics()
+    }
+
+    /// 与网页 DanmakuRenderer.fitBoost 同公式：容器高度 <540 时抬显示区域
+    private func fitBoost() -> CGFloat {
+        guard autoFit else { return 0 }
+        let h = viewport.height
+        guard h > 1, h < 540 else { return 0 }
+        return min(0.15, (540 - h) / 540 * 0.28)
+    }
+
+    private func effectiveOpacity() -> CGFloat {
+        min(1, opacity + min(0.12, fitBoost() * 0.8))
+    }
+
+    /// 网页同款：非自定义档在小屏上有效区域/透明度补偿
+    private var effectiveAreaRatio: CGFloat {
+        min(1, areaRatio + fitBoost())
     }
 
     /// 视频显示区域（aspect-fit 后的 rect）。弹幕只在画面内飞，不飘黑边。
@@ -172,7 +192,7 @@ final class VlcDanmakuOverlay: UIView {
          * 尺寸/参数签名：没变就什么都不做（layoutSubviews 会被频繁调用，
          * 每次都 clearActive 会让在场弹幕不间断地被抹掉）。
          */
-        let sig = "\(Int(w))x\(Int(h))|\(scale)|\(areaRatio)|\(scrollMs)"
+        let sig = "\(Int(w))x\(Int(h))|\(scale)|\(areaRatio)|\(autoFit)|\(scrollMs)"
         guard sig != layoutSig else { return }
         layoutSig = sig
         /*
@@ -189,7 +209,7 @@ final class VlcDanmakuOverlay: UIView {
         let short = min(1, max(0.66, h / 480))
         textSize = min(40, max(12, 22 * scale * narrow * short))
         laneH = textSize.rounded(.up) + 10
-        lanes = max(3, Int(h * areaRatio / laneH))
+        lanes = max(3, Int(h * effectiveAreaRatio / laneH))
         // 字重与网页 `600 ${fontSize}px` 对齐（bold=700 在真机上偏粗）
         font = .systemFont(ofSize: textSize, weight: .semibold)
         // 尺寸变了，按新行数重排（清掉重来，比错位好）
@@ -359,7 +379,8 @@ final class VlcDanmakuOverlay: UIView {
          */
         label.text = item.text
         label.font = font
-        label.textColor = item.color.withAlphaComponent(opacity)
+        let visOpacity = effectiveOpacity()
+        label.textColor = item.color.withAlphaComponent(visOpacity)
         /*
          * 渐变弹幕（2026-11-27 对齐网页的 `g=` 属性）：逐字插值上色。
          * 网页是 canvas 渐变填充；iOS 侧用"每个字一个颜色"近似 —— 中文弹幕
@@ -368,9 +389,9 @@ final class VlcDanmakuOverlay: UIView {
          */
         if let g = item.gradient, g.count >= 2 {
             label.attributedText = Self.gradientText(item.text, colors: g,
-                                                    font: font, opacity: opacity)
+                                                    font: font, opacity: visOpacity)
         }
-        label.layer.shadowColor = UIColor.black.withAlphaComponent(opacity * 0.85).cgColor
+        label.layer.shadowColor = UIColor.black.withAlphaComponent(visOpacity * 0.85).cgColor
         // 与网页 sprite 的 shadowBlur=3 对齐（位图缓存，不会每帧重算）
         label.layer.shadowRadius = 2
         label.layer.shadowOffset = .zero
@@ -550,7 +571,25 @@ final class VlcDanmakuOverlay: UIView {
         let ns = xml as NSString
         let matches = re.matches(in: xml, range: NSRange(location: 0, length: ns.length))
         out.reserveCapacity(matches.count)
-        var lastAt: [String: Int] = [:]
+        // 与网页 parseDmBlockRules 同口径：`/正则/i` + 普通词（不区分大小写）
+        let parsedRules: [(String?, NSRegularExpression?)] = blockWords.compactMap { rawToken -> (String?, NSRegularExpression?)? in
+            let t = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty { return nil }
+            if t.hasPrefix("/"), let end = t.dropFirst().lastIndex(of: "/") {
+                let bodyStart = t.index(after: t.startIndex)
+                let pattern = String(t[bodyStart..<end])
+                let flags = String(t[t.index(after: end)...])
+                var opts: NSRegularExpression.Options = []
+                if flags.contains("i") { opts.insert(.caseInsensitive) }
+                if flags.contains("m") { opts.insert(.anchorsMatchLines) }
+                if flags.contains("s") { opts.insert(.dotMatchesLineSeparators) }
+                if let re = try? NSRegularExpression(pattern: pattern, options: opts) {
+                    return (nil, re)
+                }
+            }
+            return (t.lowercased(), nil)
+        }
+        var last: [String: (idx: Int, timeMs: Int, count: Int)] = [:]
         for m in matches {
             guard m.numberOfRanges >= 3 else { continue }
             let p = ns.substring(with: m.range(at: 1))
@@ -565,15 +604,27 @@ final class VlcDanmakuOverlay: UIView {
             // 纯符号 / 纯 emoji（网页 pureSymbol 同一判据）
             guard decoded.rangeOfCharacter(from: .alphanumerics) != nil else { continue }
             var blocked = false
-            for w in blockWords where !w.isEmpty {
-                if decoded.contains(w) { blocked = true; break }
+            let lowerDecoded = decoded.lowercased()
+            let textRange = NSRange(decoded.startIndex..<decoded.endIndex, in: decoded)
+            for (word, re) in parsedRules {
+                if let word, !word.isEmpty, lowerDecoded.contains(word) { blocked = true; break }
+                if let re, re.firstMatch(in: decoded, range: textRange) != nil { blocked = true; break }
             }
             if blocked { continue }
             let timeMs = Int(seconds * 1000) + offsetMs
             guard timeMs >= 0 else { continue }
-            // 同文本 1.5s 内重复 = 刷屏，只留第一条
-            if let prev = lastAt[decoded], abs(timeMs - prev) < 1_500 { continue }
-            lastAt[decoded] = timeMs
+            // 同文本 1.5s 内重复 = 刷屏：合并成一条标 ×N（与网页一致）
+            if let prev = last[decoded], abs(timeMs - prev.timeMs) < 1_500 {
+                let count = prev.count + 1
+                last[decoded] = (prev.idx, prev.timeMs, count)
+                let old = out[prev.idx]
+                out[prev.idx] = Item(timeMs: old.timeMs,
+                                     text: "\(decoded) ×\(count)",
+                                     mode: old.mode,
+                                     color: old.color,
+                                     gradient: old.gradient)
+                continue
+            }
             /*
              * 渐变弹幕 `<d p="…" g="FF0000,00FF00">`：g 不在 p 里，从整段标签里抠。
              * 单色（无 g）时保持 undefined（走纯色路径，零额外开销）。
@@ -591,6 +642,7 @@ final class VlcDanmakuOverlay: UIView {
                             mode: mode,
                             color: Self.color(fromDecimal: color),
                             gradient: gradient))
+            last[decoded] = (out.count - 1, timeMs, 1)
         }
         return out
     }
