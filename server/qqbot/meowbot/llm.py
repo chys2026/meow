@@ -23,6 +23,19 @@ RETRY_DELAYS = (1.0, 3.0)
 REASONING_BACKOFF = 1.0
 
 
+def _has_json_object(text: str) -> bool:
+    decoder = json.JSONDecoder()
+    text = text or ""
+    for hit in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text[hit.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return True
+    return False
+
+
 def _post_chat(url: str, payload: dict, headers: dict, timeout: int, retries=RETRY_DELAYS) -> dict:
     """POST /chat/completions，瞬时错误退避重试，其余异常原样抛出。"""
     last: Exception | None = None
@@ -350,7 +363,7 @@ def chat(
                     rc = (message.get("reasoning_content") or "").strip()
                     # 只有推理内容里已经出现完整 JSON 对象才直接接受；否则多半是
                     # 思考被 max_tokens 截断，继续翻倍 max_tokens 重试拿正式正文。
-                    if "{" in rc and "}" in rc:
+                    if _has_json_object(rc):
                         message["_provider"] = dep["provider"]
                         message["_model"] = dep["model"]
                         _notify_call(
