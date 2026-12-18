@@ -1255,6 +1255,11 @@ impl Installer {
         let urls = self.download_candidates(&url);
         let mut last_err = String::new();
         for (i, u) in urls.iter().enumerate() {
+            // 候选间没有子进程在跑；用户此时点「取消」也要立刻退出，别开下一条。
+            if cancel.load(Ordering::SeqCst) {
+                *self.active.lock().unwrap() = None;
+                return Err("已取消".into());
+            }
             if i > 0 {
                 self.set_progress(Progress {
                     id: id.to_string(),
@@ -1266,12 +1271,35 @@ impl Installer {
                 });
             }
             let _ = std::fs::remove_file(&out);
+            // ★ Active 槽跨候选复用：轮换只复位 child，不能把 Active 整个清空。
+            //   清空后 `download_one` 的 `if let Some(a)` 静默跳过 → curl 子进程
+            //   被直接 drop（进程继续跑）、循环永远 try_wait 到 None → 卡 99%，
+            //   而且「取消」拿不到 Active、点了也没反应（2026-12-18 实测）。
+            {
+                let mut g = self.active.lock().unwrap();
+                match g.as_mut() {
+                    Some(a) => a.child = None,
+                    None => {
+                        *g = Some(Active {
+                            cancel: cancel.clone(),
+                            child: None,
+                        })
+                    }
+                }
+            }
             match self.download_one(id, u, &out, entry, &cancel) {
-                Ok(()) => return Ok(out),
-                Err(e) if e == "已取消" => return Err(e),
+                Ok(()) => {
+                    *self.active.lock().unwrap() = None;
+                    return Ok(out);
+                }
+                Err(e) if e == "已取消" => {
+                    *self.active.lock().unwrap() = None;
+                    return Err(e);
+                }
                 Err(e) => last_err = e,
             }
         }
+        *self.active.lock().unwrap() = None;
         let msg = if last_err.is_empty() {
             "没有可用的下载地址".to_string()
         } else {
@@ -1368,8 +1396,16 @@ impl Installer {
 
         {
             let mut g = self.active.lock().unwrap();
-            if let Some(a) = g.as_mut() {
-                a.child = Some(child);
+            match g.as_mut() {
+                Some(a) => a.child = Some(child),
+                None => {
+                    // 兜底：槽位意外为空时自建 Active 挂住子进程。
+                    // 直接跳过会让 child 被 drop（curl 仍在跑却不被监控）→ 卡 99%。
+                    *g = Some(Active {
+                        cancel: cancel.clone(),
+                        child: Some(child),
+                    });
+                }
             }
         }
         let mut last_len = 0u64;
@@ -1413,7 +1449,10 @@ impl Installer {
             if let Some(st) = done {
                 {
                     let mut g = self.active.lock().unwrap();
-                    *g = None;
+                    // 只清 child，保留 Active 槽给下一条候选（外层负责收尾清槽）
+                    if let Some(a) = g.as_mut() {
+                        a.child = None;
+                    }
                 }
                 if cancel.load(Ordering::SeqCst) {
                     let _ = std::fs::remove_file(out);
