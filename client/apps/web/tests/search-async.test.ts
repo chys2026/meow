@@ -71,16 +71,22 @@ describe('异步搜索前端', () => {
   it('用轮询而不是等最终结果', () => {
     expect(v, '没调 startSearch').toContain('startSearch(')
     expect(v, '没调 fetchSearchSnapshot').toContain('fetchSearchSnapshot(')
-    expect(v, '没有轮询周期常量').toContain('SEARCH_POLL_MS')
+    expect(v, '没有自适应轮询函数').toContain('searchPollDelay(')
   })
 
-  it('轮询周期不能太长（否则错过边出边看）', () => {
-    // 首批结果 0.3~1.0 秒就回来；3 秒轮询等于白做
-    const m = v.match(/const SEARCH_POLL_MS = (\d[\d_]*)/)
-    expect(m, '找不到轮询周期').toBeTruthy()
-    const ms = Number(m![1].replace(/_/g, ''))
-    expect(ms, '轮询周期太长，首批结果会被错过').toBeLessThanOrEqual(1000)
-    expect(ms, '轮询太频繁（TV 上请求量翻倍）').toBeGreaterThanOrEqual(300)
+  it('轮询采用自适应节奏（首批快、长尾慢，不能错过边出边看）', () => {
+    // 首批结果 0.3~1.0 秒就回来；3 秒轮询等于白做。
+    // 2026-12-18：改为前 2.5s 250ms，2.5~8s 450ms，之后 800ms。
+    const fast = v.match(/const SEARCH_POLL_FAST_MS = (\d[\d_]*)/)
+    const mid = v.match(/const SEARCH_POLL_MID_MS = (\d[\d_]*)/)
+    const slow = v.match(/const SEARCH_POLL_SLOW_MS = (\d[\d_]*)/)
+    expect(fast && mid && slow, '找不到轮询周期常量').toBeTruthy()
+    const n = (m: RegExpMatchArray) => Number(m[1].replace(/_/g, ''))
+    expect(n(fast!), '首轮周期太长，首批结果会被错过').toBeLessThanOrEqual(500)
+    expect(n(fast!), '首轮太频繁').toBeGreaterThanOrEqual(150)
+    expect(n(mid!), '中段周期应在首轮与长尾之间').toBeGreaterThan(n(fast!))
+    expect(n(slow!), '长尾周期不能太频繁').toBeGreaterThanOrEqual(600)
+    expect(v).toContain('searchPollDelay(')
   })
 
   it('拿到第一批结果就收起加载态', () => {

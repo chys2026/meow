@@ -73,8 +73,10 @@ describe('返回体感：页面先渲染旧数据，再静默刷新', () => {
     expect(search).toContain('if (!silent) {\n    error.value = \'\'')
   })
 
-  it('搜索：轮询 800ms（快照整包 61KB，降频省 37% 请求）', () => {
-    expect(search).toContain('const SEARCH_POLL_MS = 800')
+  it('搜索：轮询自适应（首批 250ms 尽快上屏，长尾退回 800ms 省请求）', () => {
+    expect(search).toContain('const SEARCH_POLL_FAST_MS = 250')
+    expect(search).toContain('const SEARCH_POLL_SLOW_MS = 800')
+    expect(search).toContain('searchPollDelay(')
   })
 
   it('分类页：缓存恢复 + 静默刷新 + 滚动恢复', () => {

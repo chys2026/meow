@@ -3350,6 +3350,39 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
     })
   }
 
+  /*
+   * TV 壳：网页 <video> 解码/容器失败（HEVC / MKV / DTS / 10-bit 等）时，
+   * 同页内嵌 ExoPlayer 往往能直接播——用户反馈「一直用普通没法播放，但是
+   * 原生就行」。这里只在 `media`（解码/容器）类失败自动切**同页内嵌**原生：
+   * 不跳 Activity、不丢页面与返回栈，返回键直接回网页；其他错误（网络/超时/
+   * 403）仍按换线/转码处理，避免又回到「任何抖动都自己弹原生」的老问题。
+   */
+  if (
+    isTvShell() && kind === 'media' && !nativeTried && canUseNative.value
+    && hasEmbedPlayer()
+  ) {
+    const raw = play.value?.url
+    const u = typeof raw === 'string' ? raw : ''
+    if (u) {
+      const meta = buildNativeMeta()
+      const switched = embedPlay(
+        nativePlayUrl(u),
+        String(play.value?.header || ''),
+        Math.round(handoffPos() * 1000),
+        meta,
+      )
+      if (switched) {
+        nativeTried = true
+        playError.value = ''
+        error.value = ''
+        autoRetryHint.value = ''
+        addSpan('player.native_fallback', true, 0, 'TV_MEDIA_EMBED')
+        showSilentHint('网页解码失败，已切到原生解码播放（返回键回到网页）', false)
+        return
+      }
+    }
+  }
+
   // 浏览器解不了的格式（MKV 容器 / HEVC / DTS 音轨）换线路也没用：
   // 同一集在不同源上编码基本一样。这里让后端现转 HLS 兜一次——
   // 实测 11 倍速、源文件不动，H.265 4K 的 MKV 在浏览器里能播且能拖。

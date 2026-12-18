@@ -10246,8 +10246,25 @@ public class ApiServer {
         if (w.length() >= 3) {
             String head = w.substring(0, Math.max(2, w.length() * 2 / 3));
             if (t.contains(head)) return true;
+            /*
+             * 缩写/合称：源站按别名能搜到，但标题是另一套写法。
+             * 实测 2026-12-17 用户反馈「复联五」搜不到，源站返回的标题是
+             * 《复仇者联盟5》；norm 已把中文数字归一成阿拉伯数字 →
+             * w="复联5" 是 t="复仇者联盟5" 的有序子序列（复→联→5）。
+             * 只在 >=3 字时开启，避免两个字的关键词误匹配太多。
+             */
+            if (isOrderedSubsequence(w, t)) return true;
         }
         return false;
+    }
+
+    /** a 的每个字符是否按原顺序出现在 b 中（用于「复联五 → 复仇者联盟5」这类缩写/合称） */
+    private static boolean isOrderedSubsequence(String a, String b) {
+        int i = 0;
+        for (int j = 0; j < b.length() && i < a.length(); j++) {
+            if (a.charAt(i) == b.charAt(j)) i++;
+        }
+        return i == a.length();
     }
 
     /**
@@ -10311,15 +10328,40 @@ public class ApiServer {
         return false;
     }
 
-    /** 归一化：去掉标点/空白/全角符号，统一小写，便于比较 */
+    /**
+     * 归一化：去掉标点/空白/全角符号，统一小写，中文数字转阿拉伯数字
+     * （「复联五」与「复仇者联盟5」需要能对上；「第一季」与「第1季」同理）。
+     */
     private static String norm(String s) {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder(s.length());
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
+            char digit = cnDigit(c);
+            if (digit != 0) {
+                sb.append(digit);
+                continue;
+            }
             if (Character.isLetterOrDigit(c)) sb.append(Character.toLowerCase(c));
         }
         return sb.toString();
+    }
+
+    /** 中文数字字符 → '0'..'9'，不是中文数字返回 0（\u0000 作哨兵，'0' 是合法结果） */
+    private static char cnDigit(char c) {
+        switch (c) {
+            case '零': case '〇': case '○': return '0';
+            case '一': case '壹': case '幺': return '1';
+            case '二': case '贰': case '两': return '2';
+            case '三': case '叁': return '3';
+            case '四': case '肆': return '4';
+            case '五': case '伍': return '5';
+            case '六': case '陆': return '6';
+            case '七': case '柒': return '7';
+            case '八': case '捌': return '8';
+            case '九': case '玖': return '9';
+            default: return 0;
+        }
     }
 
     // ---------------------------------------------------------------- danmaku

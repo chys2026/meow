@@ -148,6 +148,22 @@
   var FOCUSABLE = 'a[href]:not([data-tv-skip]),button:not([data-tv-skip]),input:not([data-tv-skip]),select:not([data-tv-skip]),textarea:not([data-tv-skip]),[tabindex]:not([tabindex="-1"]):not([data-tv-skip])'
   var current = -1
   /**
+   * 单次按键 / 单次焦点操作的 items() 结果缓存。
+   *
+   * 一次方向键会经过 currentFocus / find / lateralTarget / highlight 等，
+   * 老实现每次 items() 都做一遍 querySelectorAll + 全量 getBoundingClientRect
+   * + getComputedStyle；搜索页/海报墙有上百个可聚焦元素时，单次按键能扫
+   * 5~8 遍，遥控器上就是「不跟手」。同一拍内 DOM 不会变（Vue 更新是异步
+   * 微任务），缓存到下一次按键/观察器入口前即可；每次入口先失效，保证跨
+   * 按键/路由/弹层变化仍拿到最新列表。
+   */
+  var itemsCache = null
+  var itemsCacheRoot = null
+  function invalidateItemsCache() {
+    itemsCache = null
+    itemsCacheRoot = null
+  }
+  /**
    * 最近一次真正加过焦点框的元素。
    *
    * <p>用途只有一个：框架把 class 抹掉后还能找回来（见 currentFocus）。
@@ -528,9 +544,11 @@
   function items() {
     var scope = activeScope()
     var root = scope || document
-    return Array.prototype.slice.call(root.querySelectorAll(FOCUSABLE))
-      .filter(visible)
-      .filter(usable)
+    if (itemsCache && itemsCacheRoot === root) return itemsCache
+    var raw = root.querySelectorAll(FOCUSABLE)
+    var out = []
+    for (var i = 0; i < raw.length; i++) {
+      var el = raw[i]
       /*
        * `data-tv-skip`：从遥控器导航里排除（触摸/鼠标仍可点）。
        *
@@ -543,7 +561,14 @@
        * 一环。要从它身上按方向键时，currentFocus() 不在 items 里 → find()
        * 走 nearestToLast 就近恢复，不会卡死。
        */
-      .filter(function (el) { return !el.hasAttribute('data-tv-skip') })
+      if (el.hasAttribute('data-tv-skip')) continue
+      if (!visible(el)) continue
+      if (!usable(el)) continue
+      out.push(el)
+    }
+    itemsCache = out
+    itemsCacheRoot = root
+    return out
   }
 
   /**
@@ -1806,6 +1831,7 @@
     // 旧闭包的实现不该再被调用（新闭包已接管同一个 window 属性，
     // 这里是防御：某些页面可能缓存了旧引用）
     if (disposed) return false
+    invalidateItemsCache()
     var el = typeof target === 'string' ? document.querySelector(target) : target
     if (!el) return false
     if (!(el instanceof HTMLElement)) return false
@@ -1858,6 +1884,7 @@
    */
   window.__meowTvScopeClosed = function (fallbackSelector) {
     if (disposed) return false
+    invalidateItemsCache()
     var back = scopeReturnEl
     scopeReturnEl = null
     lastScopeEl = null
@@ -1948,6 +1975,8 @@
 
   window.__meowTvNav = function (action, repeatCount) {
     if (disposed) return false
+    // 新的一拍按键：DOM 可能有异步变化，丢弃上一拍的 items 缓存
+    invalidateItemsCache()
     /*
      * 遥控/键盘操作 = key 模式。
      *
@@ -2066,6 +2095,7 @@
   var timer
   var observer = new MutationObserver(function () {
     if (disposed) return
+    invalidateItemsCache()
     /*
      * ★ 弹层开合必须抢在宽限期判断之前处理。
      *
@@ -2082,6 +2112,8 @@
     var scopeNow = activeScope()
     clearTimeout(timer)
     timer = setTimeout(function () {
+      // timer 是异步的：这 300ms 里可能又有 DOM 变化（含 v-show/属性变动）
+      invalidateItemsCache()
       /*
        * ★ 刚按过键的宽限期内，不因为 DOM 变动去动焦点。
        *
@@ -2240,6 +2272,7 @@
    */
   window.__meowTvDispose = function () {
     disposed = true
+    invalidateItemsCache()
     try { observer.disconnect() } catch (e) {}
     try { if (scopeIdleTimer) clearTimeout(scopeIdleTimer) } catch (e) {}
     try { if (timer) clearTimeout(timer) } catch (e) {}
@@ -2344,6 +2377,7 @@
   function initialFocus() {
     // 旧闭包的重置：见 disposed 的注释（它会把新闭包刚恢复的焦点改掉）
     if (disposed) return
+    invalidateItemsCache()
     installStyle()
     /*
      * ★ 页面显式指定的落点（`pin`）在短时间内拥有最高优先级。
@@ -2406,6 +2440,7 @@
   function onRouteChange() {
     if (location.href === lastHref) return
     lastHref = location.href
+    invalidateItemsCache()
     /*
      * ★ 路由变化时重置 `userMoved`，但**不要**踩掉刚钉住的落点。
      *

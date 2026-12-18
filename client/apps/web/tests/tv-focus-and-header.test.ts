@@ -309,13 +309,22 @@ describe('电视遥控焦点（实测踩过的三处）', () => {
     )
     expect(bridge).toContain('export function shouldUseNativeInput')
     expect(bridge).toContain('export function beginInlineInput')
-    // 搜索页里那个框照旧走公共判据（它确实可能被输入法遮住）
+    // 搜索页的输入框在 TV 上改走 App 内置搜索键盘（2026-12-18）：
+    // 不再弹系统输入法，也不再走原生输入对话框，遥控器直接选字。
     const searchView = readFileSync(
       join(REPO, 'client', 'apps', 'web', 'src', 'views', 'SearchView.vue'),
       'utf8',
     )
-    expect(searchView, 'SearchView 没走公共判据').toContain('shouldUseNativeInput')
-    expect(searchView, 'SearchView 没做就地输入').toContain('beginInlineInput')
+    expect(searchView, 'SearchView 没接内置搜索键盘').toContain('TvSearchKeyboard')
+    expect(searchView, 'SearchView 没接内置搜索键盘').toContain('tvKeyboardOpen')
+    expect(searchView, 'TV 搜索框不应再唤起原生输入').not.toContain('beginInlineInput')
+    expect(searchView, 'TV 搜索框不应再弹系统输入法').not.toContain('nativeInputText')
+    const keyboard = readFileSync(
+      join(REPO, 'client', 'apps', 'web', 'src', 'components', 'common', 'TvSearchKeyboard.vue'),
+      'utf8',
+    )
+    expect(keyboard, '内置键盘弹层应锁定遥控焦点').toContain('data-tv-scope')
+    expect(keyboard, '内置键盘应支持返回键关闭').toContain("e.key === 'Escape'")
 
     /*
      * 顶栏搜索框不再自己扛输入（2026-11-04 用户要求：点击/OK 直接进搜索页）。
