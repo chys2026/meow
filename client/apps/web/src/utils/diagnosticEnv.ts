@@ -237,7 +237,7 @@ function sourceText(h: Awaited<ReturnType<typeof getHealth>> | null): string {
   const sites = typeof h.sites === 'number' ? h.sites : null
   const configured = typeof h.configuredSites === 'number' ? h.configuredSites : null
   if (sites != null) parts.push(`站点 ${sites}`)
-  if (configured != null && configured !== sites) parts.push(`配置 ${configured}`)
+  if (configured != null && configured > 0 && configured !== sites) parts.push(`配置 ${configured}`)
   if (typeof h.ext === 'number') parts.push(`扩展 ${h.ext}`)
   const nativeSources = typeof h.nativeSources === 'number' ? h.nativeSources : 0
   if (nativeSources > 0) parts.push(`原生源 ${nativeSources}`)
@@ -353,9 +353,13 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
   const h = health
   const envTyped = h?.env
   const javaParts: string[] = []
-  if (envTyped?.java) javaParts.push(`Java ${envTyped.java}`)
-  if (envTyped?.vm) javaParts.push(envTyped.vm)
-  if (envTyped?.javaVendor) javaParts.push(envTyped.javaVendor)
+  const vmName = String(envTyped?.vm || '').trim()
+  const androidVm = /^(dalvik|art)$/i.test(vmName)
+  if (envTyped?.java) {
+    javaParts.push(androidVm ? `${vmName}（Android Java ${envTyped.java}）` : `Java ${envTyped.java}`)
+  }
+  if (vmName && !androidVm) javaParts.push(vmName)
+  if (envTyped?.javaVendor && !androidVm) javaParts.push(envTyped.javaVendor)
   const heap = typeof h?.heapMaxMB === 'number' ? h.heapMaxMB : null
   const heapUsed = typeof h?.heapUsedMB === 'number' ? h.heapUsedMB : null
   const threads = typeof h?.threads === 'number' ? h.threads : null
@@ -382,6 +386,17 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
   const backendNow = typeof h?.now === 'number' ? h.now : null
   const clockSkewSec =
     connected && backendNow != null ? Math.round((backendNow - Date.now()) / 1000) : null
+  let backendVersion = connected ? String(h?.version || BACKEND_MISSING) : '—'
+  if (
+    connected &&
+    backendVersion === BACKEND_MISSING &&
+    profile.provider === 'tv-local' &&
+    client.shellVersion &&
+    !client.shellVersion.startsWith('未知')
+  ) {
+    // TV 本机网关与 TV 壳同一 APK、同版本发布；health 未单独上报时不能写成 unknown
+    backendVersion = `${client.shellVersion}（随壳）`
+  }
 
   const backend: BackendEnvView = {
     provider: profile.provider,
@@ -390,7 +405,7 @@ export async function buildDiagnosticSnapshot(input: SnapshotInput = {}): Promis
     pageOrigin,
     connected,
     healthOk: typeof h?.ok === 'boolean' ? h.ok : null,
-    version: connected ? String(h?.version || BACKEND_MISSING) : '—',
+    version: backendVersion,
     deploy: connected ? deploy : '—',
     os: connected ? backendOsText(envTyped) : '未连接，无法读取',
     kernel: connected
@@ -437,8 +452,11 @@ export function envGroups(s: DiagnosticSnapshot | null): EnvGroup[] {
     c.shellBuild && !c.shellBuild.startsWith('未知') ? `（构建 ${c.shellBuild}）` : ''
   const appVer = `壳 ${c.shellVersion}${buildText} · Web ${c.webVersion}`
 
+  // TV 壳运行在手机形模拟器上时，设备形态识别会报 phone；端型仍以 TV 壳为准，避免「TV · phone」自相矛盾
+  const isTvPhoneShape = c.shell === 'tv' && c.form === 'phone'
+  const formText = isTvPhoneShape ? '' : formLabel(c.form)
   const clientRows: EnvRow[] = [
-    { label: '端型', value: `${shellLabel(c.shell)} · ${formLabel(c.form)}${sim}` },
+    { label: '端型', value: `${shellLabel(c.shell)}${formText ? ` · ${formText}` : ''}${sim}` },
     { label: '设备', value: c.deviceModel },
     { label: '系统', value: c.osName },
     { label: '内核', value: c.kernel },
@@ -515,7 +533,7 @@ export function formatDiagnosticEnvText(s: DiagnosticSnapshot): string {
   }
   const c = s.client
   lines.push(`端型: ${shellLabel(c.shell)}${c.simulatedTo ? `（开发模拟；真实壳 ${shellLabel(c.realShell)}）` : ''}`)
-  lines.push(`设备形态: ${formLabel(c.form)}`)
+  lines.push(`设备形态: ${c.shell === 'tv' && c.form === 'phone' ? 'TV 端（Android 壳）' : formLabel(c.form)}`)
   lines.push(`设备: ${c.deviceModel}`)
   lines.push(`系统: ${c.osName}`)
   lines.push(`内核: ${c.kernel}`)
