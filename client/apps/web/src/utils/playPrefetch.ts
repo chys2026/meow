@@ -24,6 +24,8 @@ export interface PlayPrefetchEntry {
   header?: string | Record<string, string>
   /** 0 = 不需要解析；非 0 说明存的是已解析过的地址 */
   parse?: number
+  /** spider 自带的精确弹幕地址（切集时要一起带过去，否则退回标题搜索） */
+  danmaku?: string
   /** 预取时刻，用于 TTL 判定 */
   at: number
 }

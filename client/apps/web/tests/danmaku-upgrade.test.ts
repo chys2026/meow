@@ -293,7 +293,7 @@ describe('手选弹幕必须真正生效（2026-11-16 定因）', () => {
   it('pick 分支先于后台补全分支，且无条件 apply', () => {
     const i = player.indexOf('async function loadDanmaku(')
     expect(i).toBeGreaterThan(-1)
-    const body = player.slice(i, i + 6000)
+    const body = player.slice(i, i + 8000)
     const pickAt = body.indexOf('if (pick) {')
     const upgradeAt = body.indexOf('if (fresh || serverOnly) {')
     expect(pickAt).toBeGreaterThan(-1)

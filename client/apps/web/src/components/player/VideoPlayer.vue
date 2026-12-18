@@ -874,6 +874,29 @@ function decodeDmParams(raw: string): string {
   if (raw.includes('fresh=1')) out.push('强制重抓')
   return out.join(' · ')
 }
+
+function dmStateLabel(state: string): string {
+  switch (state) {
+    case 'loading': return '加载中'
+    case 'retry': return '失败待重试'
+    case 'no-data': return '源站暂无弹幕'
+    case 'failed': return '加载失败'
+    case 'ready': return '正常'
+    default: return '空闲'
+  }
+}
+
+function dmReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'source-empty': return '源站返回合法空弹幕'
+    case 'direct-failed': return '源自带弹幕直取失败'
+    case 'fallback-no-match': return '标题搜索未匹配到该集'
+    case 'all-sources-empty': return '所有弹幕源均未返回结果'
+    case 'self-load-failed': return '内置弹幕加载失败'
+    case 'network': return '网络/请求异常'
+    default: return reason || '未知'
+  }
+}
 /** 所有源都没拿到弹幕（后端 X-Danmaku-Empty=1） */
 const dmEmpty = ref(false)
 /**
@@ -884,6 +907,15 @@ const dmEmpty = ref(false)
  * 混在一起就会出现「弹幕加载失败（重试中…）」永远挂着（2026-11-27 修）。
  */
 const dmNoData = ref(false)
+/** 空态原因分类：failed=抓取失败 / no-data=源站合法空弹幕（X-Danmaku-Empty-Kind） */
+const dmEmptyKind = ref('')
+const dmEmptyReason = ref('')
+const dmRetryAt = ref<number | null>(null)
+/** 诊断指标：前台弹幕请求次数 / 最近一次耗时 / HTTP 状态 / 时间 */
+const dmReqCount = ref(0)
+const dmLastMs = ref<number | null>(null)
+const dmLastHttp = ref<number | null>(null)
+const dmLastAt = ref<number | null>(null)
 let dmRetryTimer: number | undefined
 /** 快速换集防抖：只让最后一次停留的集发弹幕请求，避免连点切换打上游限流 */
 let dmLoadDebounceTimer: number | undefined
@@ -2199,12 +2231,40 @@ function collectDebug() {
       traceId: currentTraceId() || null,
       danmaku: (() => {
         const q = dmQuality.value ?? dmQualityStats([], duration.value || shownDur.value)
+        const emptyKind = dmEmptyKind.value
+          || (dmEmpty.value || dmNoData.value ? 'failed' : '')
+        const state = dmLoading.value
+          ? 'loading'
+          : dmEmpty.value
+            ? 'retry'
+            : dmNoData.value
+              ? (emptyKind === 'no-data' ? 'no-data' : 'failed')
+              : dmCount.value > 0
+                ? 'ready'
+                : 'idle'
         return {
           count: dmCount.value,
           onScreen: (dmr as any)?.active?.length ?? 0,
           lanes: (dmr as any)?.laneCount ?? 0,
           loading: dmLoading.value,
+          state,
           source: dmSourceLabel.value || dmSource.value || '未知',
+          sourceKey: dmSource.value || '',
+          sourceLabel: dmSourceLabel.value || dmSource.value || '未知',
+          emptyKind: emptyKind || null,
+          reason: dmEmptyReason.value || null,
+          retryInMs: dmRetryAt.value ? Math.max(0, Math.round(dmRetryAt.value - Date.now())) : null,
+          retried: dmRetried,
+          localCount: dmLocalCount.value,
+          total: dmTotal.value,
+          truncated: dmTruncated.value,
+          requests: dmReqCount.value,
+          lastHttp: dmLastHttp.value,
+          lastMs: dmLastMs.value,
+          lastAt: dmLastAt.value,
+          diag: dmDiag.value || '',
+          hasOverride: !!dmOverrideUrl.value,
+          overrideSource: dmManualSource.value || null,
           // 滚/顶/底 三段计数（补回：排查"弹幕只出滚动不出顶部"时要用）
           scroll: q.scroll,
           top: q.top,
@@ -8062,7 +8122,7 @@ function applyDmList(
 
 async function loadDanmaku(
   url: string,
-  opts: { fresh?: boolean; serverOnly?: boolean; pick?: boolean } = {},
+  opts: { fresh?: boolean; serverOnly?: boolean; pick?: boolean; retry?: boolean } = {},
 ) {
   /*
    * 端内原生渲染：**每一次**真正发生的弹幕加载都要同步给原生（2026-11-27）。
@@ -8092,6 +8152,8 @@ async function loadDanmaku(
    * d3d30b4 把 pickDm 从普通路径改成 fresh 时引入，普通路径是直接 apply 的）。
    */
   const pick = opts.pick === true
+  /** 30 秒自动重试：保留 dmRetried=true，确保只重试一次（否则每次重试都被 clearDmRetry 复位成无限循环） */
+  const retry = opts.retry === true
   /*
    * 只有"前台加载"才抢断旧请求：
    *   · 普通首屏/换集/换线/手选 —— 新请求必须让旧请求作废；
@@ -8132,8 +8194,20 @@ async function loadDanmaku(
   if ((!fresh && !serverOnly) || pick) {
     dmLoading.value = true
     dmNoData.value = false
-    clearDmRetry()
+    if (retry) {
+      if (dmRetryTimer) {
+        window.clearTimeout(dmRetryTimer)
+        dmRetryTimer = undefined
+      }
+      dmRetryAt.value = null
+    } else {
+      clearDmRetry()
+    }
   }
+  const reqStart = typeof performance !== 'undefined' && performance.now
+    ? performance.now()
+    : Date.now()
+  if (foreground) dmReqCount.value += 1
   try {
     // 本地优先：断网时后端根本连不上，IndexedDB 里那份是唯一能出的弹幕。
     // 联网时也先用本地——省一次网络往返，且弹幕内容不会因为源站抖动而变。
@@ -8148,11 +8222,15 @@ async function loadDanmaku(
         if (cached.length) {
           dmSource.value = local.source || 'local'
           dmLocalCount.value = cached.length
+          dmEmptyKind.value = ''
+          dmEmptyReason.value = ''
+          dmRetryAt.value = null
           applyDmList(cached)
           const cv = video.value
           if (cv) dm.value?.sync(cv.currentTime)
           dmLoading.value = false
           dmEmpty.value = false
+          dmNoData.value = false
           scheduleDmUpgrade(url)
           return
         }
@@ -8170,6 +8248,14 @@ async function loadDanmaku(
         /* 已被消费/不可取消 */
       }
       return
+    }
+    if (foreground) {
+      const nowPerf = typeof performance !== 'undefined' && performance.now
+        ? performance.now()
+        : Date.now()
+      dmLastHttp.value = res.status
+      dmLastMs.value = Math.max(0, Math.round(nowPerf - reqStart))
+      dmLastAt.value = Date.now()
     }
     /*
      * 后台补全检查先用 X-Danmaku-Count 短路，不读 body、不解析。
@@ -8203,6 +8289,15 @@ async function loadDanmaku(
     // 后端 URL 编码后放在头里；面板上给一行可读的诊断，定位"弹幕对不齐"用
     dmDiag.value = decodeDmParams(res.headers.get('X-Danmaku-Params') || '')
     const empty = res.headers.get('X-Danmaku-Empty') === '1'
+    const emptyKind = (res.headers.get('X-Danmaku-Empty-Kind') || '').trim().toLowerCase()
+    const emptyReason = (res.headers.get('X-Danmaku-Reason') || '').trim()
+    if (foreground) {
+      dmEmptyKind.value = emptyKind
+      dmEmptyReason.value = emptyReason
+    }
+    // 合法空 XML（源站明确返回 <i></i>）≠ 抓取失败：
+    // no-data 直接展示“本集暂无弹幕”，只有 failed 才进入 30 秒重试。
+    const validEmpty = empty && emptyKind === 'no-data'
     // 后端裁到上限时给出截断前的真实条数（X-Danmaku-Total），用于显示 "N+"
     const totalHeader = Number(res.headers.get('X-Danmaku-Total') || 0) || 0
     const list: Danmu[] = parseDanmakuXml(xml)
@@ -8220,7 +8315,10 @@ async function loadDanmaku(
       applyDmList(list, totalHeader)
       dmEmpty.value = false
       dmNoData.value = list.length === 0 || empty
+      dmEmptyKind.value = empty ? (emptyKind || 'failed') : (list.length === 0 ? 'failed' : '')
+      dmEmptyReason.value = empty ? (emptyReason || 'pick-empty') : ''
       dmRetried = false
+      dmRetryAt.value = null
       // 与普通路径一致：非空才存，空结果多是上游抖动，存了下次也读到空
       if (list.length && !empty) {
         void putLocalDanmaku(url, xml, list.length, src)
@@ -8292,17 +8390,35 @@ async function loadDanmaku(
       dmRetried = false
       dmEmpty.value = false
       dmNoData.value = false
+      dmEmptyKind.value = ''
+      dmEmptyReason.value = ''
+      dmRetryAt.value = null
+    } else if (validEmpty) {
+      // 源站明确返回了合法空 XML（0 条弹幕）：这是“没有”，不是“失败”，
+      // 不挂 30 秒重试，也不显示“弹幕加载失败”。
+      dmRetried = false
+      dmEmpty.value = false
+      dmNoData.value = true
+      dmRetryAt.value = null
+      if (dmRetryTimer) {
+        window.clearTimeout(dmRetryTimer)
+        dmRetryTimer = undefined
+      }
     } else if (!dmRetried) {
       dmRetried = true
       dmEmpty.value = true
       dmNoData.value = false
+      dmRetryAt.value = Date.now() + 30_000
       dmRetryTimer = window.setTimeout(() => {
-        if (props.danmakuUrl === url) loadDanmaku(url)
+        dmRetryAt.value = null
+        if (props.danmakuUrl === url) loadDanmaku(url, { retry: true })
       }, 30_000)
     } else {
-      // 重试过还是空：如实说"没有弹幕"，别再挂着"重试中"骗用户
+      // 重试过还是失败：如实说“没有弹幕/仍失败”，别再挂着“重试中”骗用户；
+      // 具体是 failed 还是 no-data 由 emptyKind/reason 留在诊断面板里。
       dmEmpty.value = false
       dmNoData.value = true
+      dmRetryAt.value = null
       dmRetryTimer = undefined
     }
   } catch (e) {
@@ -8314,6 +8430,16 @@ async function loadDanmaku(
     if ((e as { name?: string } | null)?.name === 'AbortError') {
       if (timedOut && pick) showDmHint('弹幕源响应超时，视频继续播放')
       return
+    }
+    if (foreground) {
+      const nowPerf = typeof performance !== 'undefined' && performance.now
+        ? performance.now()
+        : Date.now()
+      dmLastHttp.value = null
+      dmLastMs.value = Math.max(0, Math.round(nowPerf - reqStart))
+      dmLastAt.value = Date.now()
+      dmEmptyKind.value = 'failed'
+      dmEmptyReason.value = 'network'
     }
     if (fresh) {
       /*
@@ -8446,6 +8572,9 @@ function clearDmRetry() {
   }
   dmRetried = false
   dmEmpty.value = false
+  dmRetryAt.value = null
+  dmEmptyKind.value = ''
+  dmEmptyReason.value = ''
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -10642,18 +10771,48 @@ defineExpose({
             滚/顶/底 三段计数和密度档已去掉（恒为 0 / 与设置项重复）。
           -->
           <div class="flex flex-wrap gap-x-3 text-ink-3">
+            <span :class="debugSnapshot.biz.danmaku.state === 'failed' || debugSnapshot.biz.danmaku.state === 'retry' ? 'text-hot' : (debugSnapshot.biz.danmaku.state === 'ready' || debugSnapshot.biz.danmaku.state === 'no-data' ? '' : 'text-warn')">
+              状态 {{ dmStateLabel(debugSnapshot.biz.danmaku.state) }}
+            </span>
             <span>
               弹幕 {{ debugSnapshot.biz.danmaku.count }} 条 ·
               在场 {{ debugSnapshot.biz.danmaku.onScreen }}/{{ debugSnapshot.biz.danmaku.lanes }}轨
             </span>
             <span>来源 {{ debugSnapshot.biz.danmaku.source }}</span>
+            <span v-if="debugSnapshot.biz.danmaku.sourceKey && debugSnapshot.biz.danmaku.sourceKey !== debugSnapshot.biz.danmaku.sourceLabel" class="text-ink-3">
+              key {{ debugSnapshot.biz.danmaku.sourceKey }}
+            </span>
             <!-- 滚/顶/底 分段数：排查"弹幕只出滚动、顶部/底部全丢" -->
             <span>滚 {{ debugSnapshot.biz.danmaku.scroll }} / 顶 {{ debugSnapshot.biz.danmaku.top }} / 底 {{ debugSnapshot.biz.danmaku.bottom }}</span>
             <span :class="debugSnapshot.biz.danmaku.cover > 0 && debugSnapshot.biz.danmaku.cover < 0.8 ? 'text-warn' : ''">
               覆盖 {{ pct(debugSnapshot.biz.danmaku.cover) }}
             </span>
+            <span v-if="debugSnapshot.biz.danmaku.total > debugSnapshot.biz.danmaku.count">
+              总数 {{ debugSnapshot.biz.danmaku.total }}<template v-if="debugSnapshot.biz.danmaku.truncated">+</template>
+            </span>
+            <span v-if="debugSnapshot.biz.danmaku.localCount > 0">本地命中 {{ debugSnapshot.biz.danmaku.localCount }}</span>
+            <span v-if="debugSnapshot.biz.danmaku.requests > 0">请求 {{ debugSnapshot.biz.danmaku.requests }} 次</span>
+            <span v-if="debugSnapshot.biz.danmaku.lastMs != null">
+              最近 {{ debugSnapshot.biz.danmaku.lastMs }}ms
+              <template v-if="debugSnapshot.biz.danmaku.lastHttp != null"> · HTTP {{ debugSnapshot.biz.danmaku.lastHttp }}</template>
+            </span>
+            <span v-if="debugSnapshot.biz.danmaku.retryInMs != null" class="text-warn">
+              重试倒计时 {{ Math.ceil(debugSnapshot.biz.danmaku.retryInMs / 1000) }}s
+            </span>
+            <span v-if="debugSnapshot.biz.danmaku.emptyKind" :class="debugSnapshot.biz.danmaku.emptyKind === 'no-data' ? '' : 'text-warn'">
+              空态 {{ debugSnapshot.biz.danmaku.emptyKind === 'no-data' ? '合法空（源站无弹幕）' : '抓取失败' }}
+            </span>
+            <span v-if="debugSnapshot.biz.danmaku.hasOverride" class="text-player">
+              手选 {{ debugSnapshot.biz.danmaku.overrideSource || '源' }}
+            </span>
             <span v-if="debugSnapshot.biz.danmaku.warn" class="text-warn">⚠ {{ debugSnapshot.biz.danmaku.warn }}</span>
             <span>校准 {{ debugSnapshot.biz.danmaku.offset > 0 ? '+' : '' }}{{ debugSnapshot.biz.danmaku.offset.toFixed(1) }}s</span>
+          </div>
+          <div v-if="debugSnapshot.biz.danmaku.reason" class="break-all text-warn">
+            原因 {{ dmReasonLabel(debugSnapshot.biz.danmaku.reason) }}（{{ debugSnapshot.biz.danmaku.reason }}）
+          </div>
+          <div v-if="debugSnapshot.biz.danmaku.diag" class="break-all text-ink-3">
+            参数 {{ debugSnapshot.biz.danmaku.diag }}
           </div>
         </div>
 

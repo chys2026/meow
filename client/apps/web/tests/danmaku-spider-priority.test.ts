@@ -19,14 +19,17 @@ describe('spider 自带弹幕优先', () => {
   const api = read('src/api/index.ts')
 
   it('PlayView 优先读取 play.danmaku，再回退 title 搜索', () => {
-    const i = play.indexOf('const danmakuUrl = computed')
+    const i = play.indexOf('function buildPlayDanmakuUrl')
     expect(i).toBeGreaterThan(-1)
-    const body = play.slice(i, i + 900)
-    expect(body).toContain('play.value?.danmaku')
+    const body = play.slice(i, i + 1100)
+    expect(body).toContain('pr?.danmaku')
     expect(body).toContain('proxyDanmakuByUrl(spiderDm')
     expect(body).toContain("via: 'spider'")
     expect(body).toContain('fallback:')
-    expect(body).toContain('proxyDanmaku(title')
+    expect(body).toContain('return proxyDanmaku(name, episode')
+    const j = play.indexOf('const danmakuUrl = computed')
+    expect(j).toBeGreaterThan(-1)
+    expect(play.slice(j, j + 160)).toContain('buildPlayDanmakuUrl(play.value, title, epName.value')
   })
 
   it('proxyDanmakuByUrl 支持 via/header/fallback 参数', () => {
@@ -73,11 +76,104 @@ describe('后端直取分支：缓存 + 响应头 + 回退', () => {
 
   it('sendDanmakuXml 统一下发 X-Danmaku-* 头', () => {
     const i = server.indexOf('private static void sendDanmakuXml')
-    const body = server.slice(i, i + 900)
+    const body = server.slice(i, i + 1800)
     expect(body).toContain('X-Danmaku-Source')
     expect(body).toContain('X-Danmaku-Count')
     expect(body).toContain('X-Danmaku-Params')
     expect(body).toContain('X-Danmaku-Empty')
+    expect(body).toContain('X-Danmaku-Empty-Kind')
+    expect(body).toContain('X-Danmaku-Reason')
+  })
+
+  it('自动链全部为空标记 failed，直取合法空 XML 标记 no-data', () => {
+    expect(server).toContain('ex.getResponseHeaders().set("X-Danmaku-Empty-Kind", "failed")')
+    expect(server).toContain('ex.getResponseHeaders().set("X-Danmaku-Reason", "all-sources-empty")')
+    const i = server.indexOf('private static void handleDanmakuDirect')
+    const body = server.slice(i, i + 3600)
+    expect(body).toContain('validEmpty ? "no-data" : "failed"')
+    expect(body).toContain('"source-empty"')
+    expect(body).toContain('"fallback-no-match"')
+    expect(body).toContain('"direct-failed"')
+  })
+})
+
+describe('合法空 XML 与失败彻底区分', () => {
+  const player = read('src/components/player/VideoPlayer.vue')
+  const server = readRepo('server/host/src/shared/ApiServer.java')
+
+  it('前端读取 X-Danmaku-Empty-Kind/no-data 不进入重试', () => {
+    expect(player).toContain("res.headers.get('X-Danmaku-Empty-Kind')")
+    expect(player).toContain("res.headers.get('X-Danmaku-Reason')")
+    expect(player).toContain("const validEmpty = empty && emptyKind === 'no-data'")
+    expect(player).toContain('} else if (validEmpty) {')
+    expect(player).toContain("emptyKind === 'no-data' ? 'no-data' : 'failed'")
+  })
+
+  it('失败重试只重试一次（retry 保留 dmRetried，不被 clearDmRetry 复位）', () => {
+    expect(player).toContain('retry?: boolean')
+    expect(player).toContain('const retry = opts.retry === true')
+    expect(player).toContain('loadDanmaku(url, { retry: true })')
+  })
+
+  it('CORS 暴露新头，前端能读到', () => {
+    expect(server).toContain('X-Danmaku-Empty-Kind,X-Danmaku-Reason')
+  })
+})
+
+describe('投屏/下一集统一接入 spider 弹幕', () => {
+  const play = read('src/views/PlayView.vue')
+  const api = read('src/api/index.ts')
+  const prefetch = read('src/utils/playPrefetch.ts')
+
+  it('buildCastEpisodes / pushCast 构造弹幕 URL 时优先 spider', () => {
+    expect(play).toContain('buildPlayDanmakuUrl(nr, title, next.name')
+    expect(play).toContain('const castDanmakuUrl = buildPlayDanmakuUrl(play.value, title, epName.value')
+    expect(play).toContain('danmakuUrl: castDanmakuUrl')
+  })
+
+  it('下一集地址预取保存 danmaku 并触发直取预取', () => {
+    expect(prefetch).toContain('danmaku?: string')
+    expect(play).toContain('danmaku: hit.danmaku')
+    expect(play).toContain("danmaku: typeof r.danmaku === 'string' ? r.danmaku : undefined")
+    expect(play).toContain('prefetchedSpiderDmEp.add(next.name)')
+    expect(play).toContain('prefetchDanmaku(displayTitle(), next.name, titleYear, {')
+    expect(play).toContain("url: spiderDm")
+  })
+
+  it('prefetchDanmaku 支持直取 url；后端 prefetch 走 dmu 缓存', () => {
+    expect(api).toContain("params.set('url', direct)")
+    expect(api).toContain("params.set('via', opts.via)")
+    expect(api).toContain('proxyDanmakuByUrl')
+    expect(api).toContain('opts?.base || base()')
+    const server = readRepo('server/host/src/shared/ApiServer.java')
+    const i = server.indexOf('private static void handleDanmakuPrefetch')
+    const body = server.slice(i, i + 4200)
+    expect(body).toContain('final String directKey = direct.isEmpty() ? "" : "dmu|" + md5Hex(direct);')
+    expect(body).toContain('fetchDanmakuDirectCached(')
+    expect(body).toContain('DANMAKU_PREFETCHING.add(directKey)')
+  })
+})
+
+describe('播放诊断面板弹幕指标', () => {
+  const player = read('src/components/player/VideoPlayer.vue')
+
+  it('collectDebug 输出状态/原因/请求耗时/缓存等指标', () => {
+    expect(player).toContain('state,')
+    expect(player).toContain('sourceKey: dmSource.value')
+    expect(player).toContain('emptyKind: emptyKind || null')
+    expect(player).toContain('retryInMs:')
+    expect(player).toContain('requests: dmReqCount.value')
+    expect(player).toContain('lastHttp: dmLastHttp.value')
+    expect(player).toContain('lastMs: dmLastMs.value')
+    expect(player).toContain('localCount: dmLocalCount.value')
+    expect(player).toContain('diag: dmDiag.value')
+  })
+
+  it('播放信息面板展示指标和原因文案', () => {
+    expect(player).toContain('dmStateLabel(debugSnapshot.biz.danmaku.state)')
+    expect(player).toContain('重试倒计时')
+    expect(player).toContain('dmReasonLabel(debugSnapshot.biz.danmaku.reason)')
+    expect(player).toContain('参数 {{ debugSnapshot.biz.danmaku.diag }}')
   })
 })
 

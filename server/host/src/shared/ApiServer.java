@@ -1745,7 +1745,7 @@ public class ApiServer {
         h.add("Access-Control-Expose-Headers",
                 "Content-Length,Content-Range,Accept-Ranges,"
                         + "X-Danmaku-Source,X-Danmaku-Count,X-Danmaku-Total,X-Danmaku-Empty,"
-                        + "X-Danmaku-Params");
+                        + "X-Danmaku-Empty-Kind,X-Danmaku-Reason,X-Danmaku-Params");
 
         String method = ex.getRequestMethod();
         String path = ex.getRequestURI().getPath();
@@ -11840,8 +11840,9 @@ public class ApiServer {
     private static void handleDanmakuPrefetch(HttpExchange ex) throws Exception {
         Map<String, String> q = query(ex);
         String name = q.getOrDefault("name", "").trim();
+        String direct = q.getOrDefault("url", "").trim();
         String episode = q.getOrDefault("episode", "2");
-        if (name.isEmpty()) {
+        if (name.isEmpty() && direct.isEmpty()) {
             sendJson(ex, 200, "{\"ok\":false,\"msg\":\"name required\"}");
             return;
         }
@@ -11866,7 +11867,13 @@ public class ApiServer {
         int yearRaw = parseIntSafe(q.getOrDefault("year", "").trim(), 0);
         if (yearRaw <= 0) yearRaw = parseYearOf(name);
         final int year = yearRaw;
-        final String cacheKey = "dm|" + clean + "|" + ep;
+        // 带源地址时预热直取缓存（键与主请求一致：dmu|md5(url)）；
+        // 否则预热标题搜索缓存（dm|片名|集号）。
+        final String directKey = direct.isEmpty() ? "" : "dmu|" + md5Hex(direct);
+        final String via = "spider".equalsIgnoreCase(q.getOrDefault("via", "").trim()) ? "spider" : "direct";
+        final String referer = safeDmHeaderParam(q.get("referer"));
+        final String ua = safeDmHeaderParam(q.get("ua"));
+        final String cacheKey = directKey.isEmpty() ? "dm|" + clean + "|" + ep : directKey;
 
         // 已有缓存（内存或磁盘）→ 无事可做。
         // ★ 磁盘那半用只读探测：预取自己的"查有没有"不能篡改 activeKey/LRU
@@ -11907,6 +11914,34 @@ public class ApiServer {
                 }
                 try {
                     long t0 = System.currentTimeMillis();
+                    if (!directKey.isEmpty()) {
+                        // 主请求直取进行中 → 预取让路，不抢同一上游。
+                        if (DANMAKU_INFLIGHT.contains(directKey)) {
+                            System.err.println("[danmaku] prefetch direct " + via
+                                    + " 跳过（主请求进行中）");
+                            return;
+                        }
+                        DANMAKU_PREFETCHING.add(directKey);
+                        DM_NO_NEGATIVE_CACHE.set(Boolean.TRUE);
+                        try {
+                            String[] src = new String[1];
+                            String r = fetchDanmakuDirectCached(
+                                    direct, via, false, referer, ua, src);
+                            int n = countTags(r);
+                            System.err.println("[danmaku] prefetch direct " + via
+                                    + " " + (r.isEmpty() ? "无结果" : "← " + n + " 条")
+                                    + " (" + (System.currentTimeMillis() - t0) + "ms)");
+                            // 直取失败才回退标题链；合法空 XML（r 非空）不回退，
+                            // 避免把同名别的剧的弹幕串进来。
+                            if (r.isEmpty() && !clean.isEmpty()) {
+                                fetchDanmakuAutoPrefetch(clean, ep, year);
+                            }
+                        } finally {
+                            DM_NO_NEGATIVE_CACHE.remove();
+                            DANMAKU_PREFETCHING.remove(directKey);
+                        }
+                        return;
+                    }
                     String r = fetchDanmakuAutoPrefetch(clean, ep, year);
                     if (r == null) {
                         // 主请求在跑 → 预取主动让路；这不是"没抓到结果"（日志 A13）
@@ -14352,6 +14387,10 @@ public class ApiServer {
         }
         if (xml.isEmpty() || EMPTY_DANMAKU_XML.equals(xml)) {
             ex.getResponseHeaders().set("X-Danmaku-Empty", "1");
+            // 自动标题搜索链全部空 = 抓取/匹配失败（不是“源站明确表示无弹幕”），
+            // 前端据此进入 30 秒重试，而不是直接判定本集暂无弹幕。
+            ex.getResponseHeaders().set("X-Danmaku-Empty-Kind", "failed");
+            ex.getResponseHeaders().set("X-Danmaku-Reason", "all-sources-empty");
         }
         sendText(ex, 200, xml, "text/xml; charset=utf-8");
         return;
@@ -14369,7 +14408,12 @@ public class ApiServer {
         String self = extractSelfDanmakuId(direct);
         if (self != null) {
             String xml = loadDanmakuById(self);
-            sendDanmakuXml(ex, xml, via, "via=" + via + "&self=1");
+            String raw = xml == null ? "" : xml.trim();
+            boolean hasData = countTags(raw) > 0;
+            boolean validEmpty = !hasData && !raw.isEmpty();
+            sendDanmakuXml(ex, xml, via, "via=" + via + "&self=1",
+                    hasData ? "" : (validEmpty ? "no-data" : "failed"),
+                    hasData ? "" : (validEmpty ? "source-empty" : "self-load-failed"));
             return;
         }
         boolean fresh = "1".equals(q.getOrDefault("fresh", ""));
@@ -14387,7 +14431,9 @@ public class ApiServer {
             } catch (Throwable ignored) {
             }
         }
+        boolean fallbackUsed = false;
         if (xml.isEmpty() && !name.isEmpty()) {
+            fallbackUsed = true;
             String clean = cleanName(name);
             int year = parseIntSafe(q.getOrDefault("year", "").trim(), 0);
             if (year <= 0) year = parseYearOf(name);
@@ -14398,14 +14444,25 @@ public class ApiServer {
                 epNo = 1;
             }
             String part = parseEpisodePart(episode);
+            // 沿用用户在上一集手选的平台偏好（腾讯/爱奇艺），直取失败回退时不能丢。
+            String prefer = q.getOrDefault("prefer", "").trim();
             String[] src = new String[1];
-            xml = fetchDanmakuAuto(clean, epNo, src, false, "", year, part);
+            xml = fetchDanmakuAuto(clean, epNo, src, false, prefer, year, part);
             source = src[0] == null ? "none" : src[0];
             params += "&fallback=1&q=" + urlEnc(clean) + "&ep=" + epNo;
             if (!part.isEmpty()) params += "&part=" + urlEnc(part);
             if (year > 0) params += "&year=" + year;
+            if (!prefer.isEmpty()) params += "&prefer=" + urlEnc(prefer);
         }
-        sendDanmakuXml(ex, xml, source, params);
+        String rawOut = xml == null ? "" : xml.trim();
+        boolean hasData = countTags(rawOut) > 0;
+        // 合法空 XML（源站明确返回 <i></i>）≠ 抓取失败：前者直接展示“暂无弹幕”，
+        // 后者才进入 30 秒重试；原因随响应头给诊断面板。
+        boolean validEmpty = !hasData && !rawOut.isEmpty();
+        sendDanmakuXml(ex, xml, source, params,
+                hasData ? "" : (validEmpty ? "no-data" : "failed"),
+                hasData ? "" : (validEmpty ? "source-empty"
+                        : (fallbackUsed ? "fallback-no-match" : "direct-failed")));
     }
 
     private static String safeDmHeaderParam(String raw) {
@@ -14491,20 +14548,35 @@ public class ApiServer {
             if (sourceOut != null) sourceOut[0] = srcTag;
             return xml;
         }
-        DANMAKU_CACHE.put(cacheKey, "", 30_000L);
+        if (!Boolean.TRUE.equals(DM_NO_NEGATIVE_CACHE.get())) {
+            DANMAKU_CACHE.put(cacheKey, "", 30_000L);
+        }
         if (sourceOut != null) sourceOut[0] = "none";
         return "";
     }
 
     private static void sendDanmakuXml(
             HttpExchange ex, String xml, String source, String params) throws IOException {
+        sendDanmakuXml(ex, xml, source, params, "", "");
+    }
+
+    private static void sendDanmakuXml(
+            HttpExchange ex, String xml, String source, String params,
+            String emptyKind, String reason) throws IOException {
         String out = xml == null ? "" : xml.trim();
         boolean empty = out.isEmpty() || countTags(out) == 0;
         if (empty) out = EMPTY_DANMAKU_XML;
         ex.getResponseHeaders().set("X-Danmaku-Source", source == null || source.isEmpty() ? "none" : source);
         ex.getResponseHeaders().set("X-Danmaku-Count", String.valueOf(countTags(out)));
         if (params != null && !params.isEmpty()) ex.getResponseHeaders().set("X-Danmaku-Params", params);
-        if (empty) ex.getResponseHeaders().set("X-Danmaku-Empty", "1");
+        if (empty) {
+            ex.getResponseHeaders().set("X-Danmaku-Empty", "1");
+            ex.getResponseHeaders().set("X-Danmaku-Empty-Kind",
+                    emptyKind == null || emptyKind.isEmpty() ? "failed" : emptyKind);
+            if (reason != null && !reason.isEmpty()) {
+                ex.getResponseHeaders().set("X-Danmaku-Reason", reason);
+            }
+        }
         sendText(ex, 200, out, "text/xml; charset=utf-8");
     }
 
@@ -17418,7 +17490,7 @@ public class ApiServer {
         out.set("Access-Control-Expose-Headers",
                 "Content-Length,Content-Range,Accept-Ranges,"
                         + "X-Danmaku-Source,X-Danmaku-Count,X-Danmaku-Total,X-Danmaku-Empty,"
-                        + "X-Danmaku-Params");
+                        + "X-Danmaku-Empty-Kind,X-Danmaku-Reason,X-Danmaku-Params");
         if (ct != null) out.set("Content-Type", ct);
         /*
          * DLNA 严格端（实测 Windows Media Player 类 DMR）会先看这两个头再决定

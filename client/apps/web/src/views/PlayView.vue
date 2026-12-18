@@ -899,20 +899,33 @@ async function switchQuality(url: string) {
 const dmBlockWords = computed(() => getPrefs().danmakuBlock || '')
 
 /** 弹幕地址：优先用 spider 自带的精确弹幕地址，缺失/失败再回退按片名搜索。 */
-const danmakuUrl = computed(() => {
-  const spiderDm = typeof play.value?.danmaku === 'string' ? play.value.danmaku.trim() : ''
+function buildPlayDanmakuUrl(
+  pr: PlayResult | null | undefined,
+  name: string,
+  episode: string,
+  opts?: { base?: string; token?: string },
+): string {
+  const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''
   if (spiderDm) {
     return proxyDanmakuByUrl(spiderDm, {
       via: 'spider',
-      header: play.value?.header,
-      fallback: title
-        ? { name: title, episode: epName.value || '1', year: titleYear }
-        : undefined,
+      header: pr?.header,
+      fallback: name ? { name, episode, year: titleYear } : undefined,
+      base: opts?.base,
+      token: opts?.token,
     })
   }
-  if (!title) return ''
-  return proxyDanmaku(title, epName.value || '1', { year: titleYear })
-})
+  if (!name) return ''
+  return proxyDanmaku(name, episode, {
+    base: opts?.base,
+    token: opts?.token,
+    year: titleYear,
+  })
+}
+
+const danmakuUrl = computed(() =>
+  buildPlayDanmakuUrl(play.value, title, epName.value || '1'),
+)
 
 /**
  * 补剧集表。
@@ -1205,7 +1218,7 @@ async function load() {
     const hit = takePlayPrefetch(prefetchKey(site, flag.value, rawId.value))
     notePrefetch(hit ? 'use:hit' : 'use:miss')
     const r = hit
-      ? ({ url: hit.url, header: hit.header, parse: hit.parse ?? 0 } as PlayResult)
+      ? ({ url: hit.url, header: hit.header, parse: hit.parse ?? 0, danmaku: hit.danmaku } as PlayResult)
       : await fetchPlay(site, flag.value, rawId.value)
     play.value = r
     if (needsParse(r)) {
@@ -3232,10 +3245,9 @@ async function buildCastEpisodes(
         token: cb.token,
         site,
       })
-      const nextDm = proxyDanmaku(title, next.name, {
+      const nextDm = buildPlayDanmakuUrl(nr, title, next.name, {
         base: cb.base,
         token: cb.token,
-        year: titleYear,
       })
       episodes.push({
         name: next.name,
@@ -3276,18 +3288,17 @@ async function pushCast(mediaUrl: string, position: number, titleText?: string):
 
   if (s.device.kind === 'meow') {
     // B 类：推会话（带弹幕地址），接收端自己播放并汇报状态
-    const danmakuUrl = proxyDanmaku(title, epName.value || '1', {
+    const castDanmakuUrl = buildPlayDanmakuUrl(play.value, title, epName.value || '1', {
       base: cb.base,
       token: cb.token,
-      year: titleYear,
     })
-    const episodes = await buildCastEpisodes(proxied, mediaUrl, danmakuUrl, text, cb)
+    const episodes = await buildCastEpisodes(proxied, mediaUrl, castDanmakuUrl, text, cb)
     const r = await castSessionPlay(
       s.device,
       {
         url: proxied,
         title: text,
-        danmakuUrl,
+        danmakuUrl: castDanmakuUrl,
         episodes,
         episodeIndex: 0,
         originUrl: mediaUrl,
@@ -4102,6 +4113,8 @@ function onProgress(p: { pos: number; dur: number; final: boolean; watched?: num
 
 /** 每集只预取一次（key = 集名），切集后自然换 key */
 const prefetchedEp = new Set<string>()
+/** 已经为下一集触发过 spider 直取预取的集名（跳过同集的标题预取，避免重复请求） */
+const prefetchedSpiderDmEp = new Set<string>()
 /**
  * 预取提前量（秒）。
  *
@@ -4218,8 +4231,24 @@ async function prefetchNextPlay() {
       notePrefetch('skip:needs-parse')
       return
     }
-    putPlayPrefetch(key, { url: r.url, header: r.header, parse: r.parse })
+    putPlayPrefetch(key, {
+      url: r.url,
+      header: r.header,
+      parse: r.parse,
+      danmaku: typeof r.danmaku === 'string' ? r.danmaku : undefined,
+    })
     notePrefetch(`ok:${Array.isArray(r.url) ? 'arr' : 'str'}`)
+    // 下集自带精确弹幕地址时顺手预热直取缓存；标题预取链路等原逻辑
+    // 在 `prefetchedSpiderDmEp` 拦截（同一集不重复打上游）。
+    const spiderDm = typeof r.danmaku === 'string' ? r.danmaku.trim() : ''
+    if (prefetchOn.value && spiderDm) {
+      prefetchedSpiderDmEp.add(next.name)
+      prefetchDanmaku(displayTitle(), next.name, titleYear, {
+        url: spiderDm,
+        via: 'spider',
+        header: r.header,
+      })
+    }
   } catch (e) {
     notePrefetch(`fail:${(e as Error)?.message?.slice(0, 40) || 'unknown'}`)
   }
@@ -4264,6 +4293,9 @@ function maybePrefetchNextDanmaku(pos: number, dur: number) {
   if (!next?.name) return
   const key = next.name
   if (prefetchedEp.has(key)) return
+  // 下一集 play 已带回 spider 精确弹幕并触发直取预取：不再按标题重复预取，
+  // 既省上游配额，也避免标题启发式把模糊候选结果写进缓存。
+  if (prefetchedSpiderDmEp.has(key)) return
 
   /*
    * triggerAt = min(片尾标记, 时长) - 提前量

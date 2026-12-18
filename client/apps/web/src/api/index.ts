@@ -1442,6 +1442,8 @@ export function proxyDanmakuByUrl(
     header?: string | Record<string, unknown>
     via?: string
     fallback?: { name?: string; episode?: string; year?: string | number }
+    base?: string
+    token?: string
   },
 ): string {
   const params = new URLSearchParams({ url })
@@ -1455,7 +1457,8 @@ export function proxyDanmakuByUrl(
   if (fb?.year !== undefined && fb?.year !== null && String(fb.year) !== '') {
     params.set('year', String(fb.year))
   }
-  return `${base()}/api/proxy/danmaku?${params.toString()}`
+  const ct = opts?.token ? `&ct=${encodeURIComponent(opts.token)}` : ''
+  return `${opts?.base || base()}/api/proxy/danmaku?${params.toString()}${ct}`
 }
 
 /**
@@ -1467,16 +1470,42 @@ export function proxyDanmakuByUrl(
  * <p>两个调用点：详情页（第 1 集，最常被点）、播放页片尾前（下一集）。
  * 集中在这里是为了让两处用同一份 URL 与 POST 语义——预取有副作用，
  * 用 POST 才不会被中间层或浏览器预取器当成可缓存 GET。
+ *
+ * <p>带 `opts.url` 时预热 spider 直取缓存（与主请求同 key `dmu|md5(url)`），
+ * 否则按片名预热标题搜索缓存（`dm|片名|集号`）。
  */
-export function prefetchDanmaku(name: string, episode: string, year?: string | number): void {
-  if (!name || !episode) return
-  const params = new URLSearchParams({ name, episode })
+export function prefetchDanmaku(
+  name: string,
+  episode: string,
+  year?: string | number,
+  opts?: {
+    url?: string
+    via?: string
+    header?: string | Record<string, unknown>
+    base?: string
+    token?: string
+  },
+): void {
+  if ((!name || !episode) && !opts?.url) return
+  const params = new URLSearchParams()
+  if (name) params.set('name', name)
+  if (episode) params.set('episode', episode)
   if (year !== undefined && year !== null && String(year) !== '') {
     params.set('year', String(year))
   }
-  void fetch(`${base()}/api/proxy/danmaku/prefetch?${params.toString()}`, {
-    method: 'POST',
-  }).catch(() => {})
+  const direct = opts?.url?.trim()
+  if (direct) {
+    params.set('url', direct)
+    if (opts?.via) params.set('via', opts.via)
+    const h = dmHeaderQuery(opts?.header)
+    if (h.referer) params.set('referer', h.referer)
+    if (h.ua) params.set('ua', h.ua)
+  }
+  const ct = opts?.token ? `&ct=${encodeURIComponent(opts.token)}` : ''
+  void fetch(
+    `${opts?.base || base()}/api/proxy/danmaku/prefetch?${params.toString()}${ct}`,
+    { method: 'POST' },
+  ).catch(() => {})
 }
 
 export interface DanmakuCandidate {
