@@ -212,7 +212,7 @@ $ffmpegExe = Join-Path (Join-Path $pluginsRoot 'ffmpeg') 'ffmpeg.exe'
 if (Test-Path $ffmpegExe) {
     Add-Plugin -Id 'ffmpeg' `
         -Dir (Join-Path $pluginsRoot 'ffmpeg') `
-        -Version '9.0.2' `
+        -Version '9.0.3' `
         -DisplayName 'FFmpeg 转码器' `
         -Desc '把 NAS 上的 MKV/HEVC 转成浏览器能播的格式（源文件不改动）' `
         -Hidden

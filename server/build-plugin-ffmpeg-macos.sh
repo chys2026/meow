@@ -32,7 +32,7 @@ cat > "$OUT/manifest.json" <<'JSON'
 {
   "id": "ffmpeg",
   "name": "FFmpeg 转码器",
-  "version": "9.0.2",
+  "version": "9.0.3",
   "capability": "tool",
   "required": false,
   "fatal": false,
