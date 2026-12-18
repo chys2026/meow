@@ -399,7 +399,21 @@ public final class Scrape {
                 .replace("/m_ratio_poster/", "/l_ratio_poster/");
     }
 
+    /**
+     * 聚合搜索别名扩展用的轻量 suggest：短超时、失败返回空数组。
+     *
+     * <p>豆瓣 subject_suggest 公网约 300ms；给一个短超时（连接 800ms / 读取 900ms），
+     * 拿不到就退回原关键词搜索，绝不让别名解析拖慢或拖死搜索。
+     */
+    public static JSONArray suggest(String title) {
+        return searchDouban(title, 800, 900);
+    }
+
     private static JSONArray searchDouban(String title) {
+        return searchDouban(title, 6_000, 8_000);
+    }
+
+    private static JSONArray searchDouban(String title, int connectMs, int readMs) {
         JSONArray out = new JSONArray();
         HttpURLConnection c = null;
         try {
@@ -408,7 +422,7 @@ public final class Scrape {
             // ★ 走 openCached：系统 DNS 坏掉时（NAS 的 resolv.conf 只有一个失效
             //   nameserver，实测）这里会抛 UnknownHost，表现成"每一部都搜不到"，
             //   和"豆瓣限流"长得一模一样，极难分辨。因此统一用带 DoH 兜底的连接。
-            c = httpConnection(u, 6_000, 8_000);
+            c = httpConnection(u, connectMs, readMs);
             c.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                             + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");

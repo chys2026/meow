@@ -124,6 +124,14 @@ let runSeq = 0
 const SEARCH_POLL_FAST_MS = 250
 const SEARCH_POLL_MID_MS = 450
 const SEARCH_POLL_SLOW_MS = 800
+/**
+ * 首屏尚未出任何结果时的快轮询周期（2026-12-18）。
+ *
+ * 后端现在会把缓存命中结果在任务启动后立刻发布快照；服务端缓存搜索实测 17ms
+ * 就能完成，但首轮 250ms 轮询会让画面空等半秒。前 1.2s 无结果时用 80ms 拉，
+ * 新词首源返回也能提前 100~200ms 上屏；一旦有结果就回正常节奏，不会多打请求。
+ */
+const SEARCH_POLL_BOOT_MS = 80
 function searchPollDelay(elapsedMs: number): number {
   if (elapsedMs < 2500) return SEARCH_POLL_FAST_MS
   if (elapsedMs < 8000) return SEARCH_POLL_MID_MS
@@ -279,7 +287,13 @@ const hits = computed<Hit[]>(() => {
   return out
 })
 
-/** 出现在结果里的所有源（含各自命中数），按数量降序 */
+/**
+ * 出现在结果里的所有源（含各自命中数）。
+ *
+ * 2026-12-18：不再按命中数降序 —— B 站分类源每个固定吐 20 条 UGC，按数量排
+ * 会把高中课堂/初中课堂/明星MV 顶到源筛选最前面。直接按当前 hits 中首次出现
+ * 的顺序：渐进期跟随后端“主源优先”的调度，收尾后跟随 rankGroups 的排序。
+ */
 const siteTabs = computed(() => {
   const m = new Map<string, { key: string; name: string; count: number }>()
   for (const h of hits.value) {
@@ -287,7 +301,7 @@ const siteTabs = computed(() => {
     if (cur) cur.count++
     else m.set(h.site, { key: h.site, name: h.site_name, count: 1 })
   }
-  return [...m.values()].sort((a, b) => b.count - a.count)
+  return [...m.values()]
 })
 
 /** 筛选后的结果：只留该源的卡片 */
@@ -501,7 +515,10 @@ async function run(force = false, retry = 0, silent = false) {
           endTrace(!lastError, lastError ? 'SEARCH_FAIL' : undefined)
           break
         }
-        await sleep(searchPollDelay(Date.now() - searchStartedAt))
+        const pollElapsed = Date.now() - searchStartedAt
+        await sleep(!groupsNow.length && pollElapsed < 1200
+          ? SEARCH_POLL_BOOT_MS
+          : searchPollDelay(pollElapsed))
         if (runId !== runSeq) return
         try {
           snapshot = await fetchSearchSnapshot(task.taskId)

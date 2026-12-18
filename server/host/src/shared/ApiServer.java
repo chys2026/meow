@@ -833,6 +833,27 @@ public class ApiServer {
      */
     private static final long SEARCH_IDLE_MS = 3_500L;
     /**
+     * 慢源收尾窗口（2026-12-18）。
+     *
+     * <p>实测投影仪 `.88` 搜「流浪地球2」：4s 已有 156 条、8s 时 48/56 源返回，
+     * 但最后 8 个空源把任务拖到 18s 才 done（条目数没有再增加）。用户看到的是
+     * 「重新搜索」按钮一直不回来、排序一直不生效。
+     *
+     * <p>规则：已有结果、已返回 ≥80% 源、且至少跑满 5s 后，只需要 1.5s
+     * 没有新源返回就收尾。若仍有源持续返回会不断重置 lastProgress，不会误截。
+     */
+    private static final long SEARCH_TAIL_MIN_MS = 5_000L;
+    private static final long SEARCH_TAIL_IDLE_MS = 1_500L;
+    /**
+     * 多数命中缓存时，给少数冷源一个短窗口（毫秒）。
+     *
+     * <p>原逻辑 mostlyCached 成立就立刻 break，冷源刚提交连跑都没跑完；
+     * 而且误用 futures.size()（冷源数）当分母，43 命中 + 7 冷源也会立刻收尾，
+     * 导致冷源永远补不进结果缓存。给 900ms 短窗口：快冷源能补上记录，
+     * 慢源也不会像以前那样拖满 8~18s。缓存结果已在初始快照里先展示给用户。
+     */
+    private static final long SEARCH_CACHED_GRACE_MS = 900L;
+    /**
      * 跳过之后至少要保留多少个源参与搜索。
      *
      * <p>失效判据是"累计失败"，遇到"配置刚导入还没跑过""整段网络异常"
@@ -6727,16 +6748,31 @@ public class ApiServer {
      *
      * <p>组内仍按健康分排，保持原语义。
      */
+    /**
+     * B 站分类衍生源（合集/明星MV/少儿/小学/初中/高中）。
+     *
+     * <p>它们每个源一次返回 20 条 UGC 短视频，而且通常最快返回。实测搜「复联五」
+     * 时 6 个分类源先回来直接铺满 120 条，真正 CMS 正片只有 2 条，要等 done
+     * 排序后才翻到最前。这里只把它们排到主源之后（不删），首屏先由正片源占住。
+     */
+    private static boolean isLowPriorityCategorySite(String site) {
+        String api = API.get(site);
+        return api != null && api.startsWith("csp_Bili");
+    }
+
     private static java.util.List<String> sortJarFirstThenScore(java.util.List<String> targets) {
         java.util.List<String> sorted = routes.HealthRoutes.sortByScore(targets);
-        java.util.List<String> jars = new ArrayList<>(sorted.size());
+        java.util.List<String> primaryJars = new ArrayList<>(sorted.size());
+        java.util.List<String> lowJars = new ArrayList<>();
         java.util.List<String> scripts = new ArrayList<>();
         for (String s : sorted) {
             if (isScriptApi(API.get(s))) scripts.add(s);
-            else jars.add(s);
+            else if (isLowPriorityCategorySite(s)) lowJars.add(s);
+            else primaryJars.add(s);
         }
-        jars.addAll(scripts);
-        return jars;
+        primaryJars.addAll(lowJars);
+        primaryJars.addAll(scripts);
+        return primaryJars;
     }
 
     /**
@@ -9201,6 +9237,71 @@ public class ApiServer {
         return taskJson(task, false);
     }
 
+    /**
+     * 搜索别名缓存：norm 关键词 -> {alias, expireAt}。
+     *
+     * <p>只对「短 + 带数字」的疑似缩写词调用豆瓣 suggest（如复联五、唐探3），
+     * 正常影视名不产生额外网络请求；命中或未命中都缓存 6 小时，避免重复搜时
+     * 再等豆瓣。结果为空串表示确认过没有可靠别名。
+     */
+    private static final Map<String, String[]> SEARCH_ALIAS_CACHE = new ConcurrentHashMap<>();
+    private static final long SEARCH_ALIAS_TTL_MS = 6L * 3600_000L;
+
+    private static String resolveSearchAlias(String wd) {
+        String w = norm(wd);
+        if (w.length() < 3 || w.length() > 4) return wd;
+        boolean hasDigit = false;
+        for (int i = 0; i < w.length(); i++) {
+            if (Character.isDigit(w.charAt(i))) { hasDigit = true; break; }
+        }
+        if (!hasDigit) return wd;
+        long now = System.currentTimeMillis();
+        String[] hit = SEARCH_ALIAS_CACHE.get(w);
+        if (hit != null && hit.length > 1) {
+            try {
+                if (now < Long.parseLong(hit[1])) {
+                    return hit[0] == null || hit[0].isEmpty() ? wd : hit[0];
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String alias = "";
+        try {
+            org.json.JSONArray arr = core.Scrape.suggest(wd);
+            if (arr != null) {
+                for (int i = 0; i < arr.length() && i < 6; i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    String type = o.optString("type", "");
+                    if (!type.isEmpty() && !"movie".equals(type) && !"tv".equals(type)) continue;
+                    String raw = o.optString("title", "");
+                    String t = norm(raw);
+                    /*
+                     * 只在「明确扩写」时采用：
+                     *   复联5 → 复仇者联盟5（有序子序列、变长、原文不是字面包含）
+                     * 流浪地球2 → 流浪地球2 这类不扩写的不动，避免改坏原词。
+                     */
+                    if (t.length() <= w.length()) continue;
+                    if (t.contains(w)) continue;
+                    if (!isOrderedSubsequence(w, t)) continue;
+                    alias = raw;
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        SEARCH_ALIAS_CACHE.put(w, new String[]{alias, String.valueOf(now + SEARCH_ALIAS_TTL_MS)});
+        if (SEARCH_ALIAS_CACHE.size() > 128) {
+            for (Map.Entry<String, String[]> e : SEARCH_ALIAS_CACHE.entrySet()) {
+                try {
+                    if (now >= Long.parseLong(e.getValue()[1])) SEARCH_ALIAS_CACHE.remove(e.getKey());
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return alias.isEmpty() ? wd : alias;
+    }
+
     private static String searchAll(String body) throws Exception {
         return searchAll(body, null);
     }
@@ -9210,8 +9311,13 @@ public class ApiServer {
      */
     private static String searchAll(String body, SearchTask task) throws Exception {
         JSONObject req = body == null || body.trim().isEmpty() ? new JSONObject() : new JSONObject(body);
-        String wd = req.optString("wd", "");
-        if (wd.isEmpty()) return "{\"groups\":[]}";
+        String inputWd = req.optString("wd", "");
+        if (inputWd.isEmpty()) return "{\"groups\":[]}";
+        String resolvedWd = resolveSearchAlias(inputWd);
+        if (!resolvedWd.equals(inputWd)) {
+            core.LogBuffer.info("search", "别名扩展：「" + inputWd + "」→「" + resolvedWd + "」");
+        }
+        final String wd = resolvedWd;
         SEARCH_ROUNDS.incrementAndGet();
         int skippedDegraded = 0;
         /*
@@ -9666,33 +9772,44 @@ public class ApiServer {
              *   第一级 jar 源整体在前，第二级才在各自内部把冷源提前。
              * 这样既能保证 jar 先跑，又保留"冷源优先预热缓存"的自愈。
              */
-            java.util.List<String> coldJar = new ArrayList<>();
-            java.util.List<String> warmJar = new ArrayList<>();
+            java.util.List<String> coldMainJar = new ArrayList<>();
+            java.util.List<String> warmMainJar = new ArrayList<>();
+            java.util.List<String> coldLowJar = new ArrayList<>();
+            java.util.List<String> warmLowJar = new ArrayList<>();
             java.util.List<String> coldScript = new ArrayList<>();
             java.util.List<String> warmScript = new ArrayList<>();
             for (String s : targets) {
                 boolean hit = !forceRefresh && SEARCH_CACHE.get(s, wd, "1") != null;
                 boolean script = isScriptApi(API.get(s));
+                boolean low = isLowPriorityCategorySite(s);
                 if (script) {
                     if (hit) warmScript.add(s); else coldScript.add(s);
+                } else if (low) {
+                    if (hit) warmLowJar.add(s); else coldLowJar.add(s);
                 } else {
-                    if (hit) warmJar.add(s); else coldJar.add(s);
+                    if (hit) warmMainJar.add(s); else coldMainJar.add(s);
                 }
             }
-            if (!warmJar.isEmpty() || !warmScript.isEmpty()) {
-                int coldN = coldJar.size() + coldScript.size();
+            if (!warmMainJar.isEmpty() || !coldLowJar.isEmpty() || !warmLowJar.isEmpty()
+                    || !warmScript.isEmpty()) {
+                int coldN = coldMainJar.size() + coldLowJar.size() + coldScript.size();
                 java.util.List<String> ordered = new ArrayList<>(targets.size());
-                ordered.addAll(coldJar);
-                ordered.addAll(warmJar);
+                // 主 jar 先跑完，再跑 B 站分类/UGC 源，最后才是脚本源；
+                // 每一级内部仍保持冷源优先，避免暖 UGC 源插到冷正片源前面。
+                ordered.addAll(coldMainJar);
+                ordered.addAll(warmMainJar);
+                ordered.addAll(coldLowJar);
+                ordered.addAll(warmLowJar);
                 ordered.addAll(coldScript);
                 ordered.addAll(warmScript);
                 targets = ordered;
                 core.LogBuffer.info("search", "冷热重排：冷源 " + coldN
-                        + " 个优先（jar 仍整体在前），命中缓存 "
-                        + (warmJar.size() + warmScript.size()) + " 个排后");
+                        + " 个优先（主 jar → 分类源 → 脚本），命中缓存 "
+                        + (warmMainJar.size() + warmLowJar.size() + warmScript.size()) + " 个排后");
                 System.err.println("[search] 冷热重排 cold=" + coldN
-                        + " warm=" + (warmJar.size() + warmScript.size())
-                        + " jar=" + (coldJar.size() + warmJar.size())
+                        + " warm=" + (warmMainJar.size() + warmLowJar.size() + warmScript.size())
+                        + " jar=" + (coldMainJar.size() + warmMainJar.size())
+                        + " low=" + (coldLowJar.size() + warmLowJar.size())
                         + " script=" + (coldScript.size() + warmScript.size()));
             }
         }
@@ -9928,7 +10045,21 @@ public class ApiServer {
         cachePending.clear();
         int remaining = futures.size();
         final int totalTargets = futures.size();
+        final int totalAll = cacheHits + totalTargets;
         int returned = 0;
+        /*
+         * 2026-12-18：缓存结果首批快照立刻发布。
+         *
+         * 以前要等第一个冷源返回或循环结束才 publish，命中缓存的结果只能憋在
+         * merged 里；前端第一帧只看到 0 条 + "0/3 个源"，约 0.5~1s 后才看到
+         * 131 条。现在先把缓存并进 merged 后立即发布一次，并把进度口径统一成
+         * 全部目标源（已缓存 + 真跑），不再出现"131 条但 0/3 源"的错位。
+         */
+        if (task != null) {
+            task.total = totalAll;
+            task.returned = cacheHits;
+            if (!merged.isEmpty()) publishSnapshot(task, merged, true);
+        }
         // 本轮脚本源的真实成败（用于运行时自适应降级，见下面的赋值处）
         int scriptTried = 0, scriptEmpty = 0;
         /*
@@ -9945,7 +10076,6 @@ public class ApiServer {
                 + scriptSubmitted + " apiTable=" + API.size()
                 + " breaker=" + (scriptRuntimeBreakerOpen() ? "OPEN" : "closed")
                 + " fails=" + scriptRuntimeFails.get());
-        if (task != null) task.total = totalTargets;
         /*
          * 收尾等待预算：取"本站表里已知最慢源的历史耗时"，夹在 [MIN, 12s] 之间。
          *
@@ -9976,6 +10106,7 @@ public class ApiServer {
             core.LogBuffer.info("search", "slowSites=" + slowCount + " slowest=" + slowest
                     + "ms waitBudget=" + waitBudget + "ms");
         }
+        final long loopStart = System.currentTimeMillis();
         long lastProgress = System.currentTimeMillis();
         while (remaining-- > 0) {
             /*
@@ -10044,24 +10175,45 @@ public class ApiServer {
             boolean longEnough = System.currentTimeMillis() - searchStart >= waitBudget;
             boolean mostReturned = totalTargets > 0 && returned * 10 >= totalTargets * 9;
             /*
-             * ★ 绝大多数源命中缓存时，剩余的真源不值得等。
-             *
-             * 实测（2026-10-30）：同词第 3 次搜索 263 个命中、只剩 2 个真源，
-             * 但那 2 个恰是 TingBook/Tvyb 这类卡 30 秒的 —— 为了等它们，
-             * 263 个已到手的结果一起被拖到 8 秒。
-             *
-             * 判据用缓存命中比例 ≥80%：此时用户要的结果已经在手，
-             * 少数慢源晚到也只会让首屏"多几条"，不值得让整页转 8 秒。
-             * 命中比例低时（换新词、加了新源）仍按正常预算等。
+             * 2026-12-18 慢源收尾：≥80% 真源已返回且已有结果、至少跑满 5s 后，
+             * 只需 1.5s 无新源返回就收尾。实测投影仪最后 8 个空源拖 10s
+             * 却不增加条目，提前收尾让排序和「重新搜索」按钮早 8~10s 回来。
+             * 仍有源持续返回时会刷新 lastProgress，不会误截活跃源。
              */
-            boolean mostlyCached = totalTargets > 0 && cacheHits * 10 >= totalTargets * 8
+            boolean tailReady = merged.size() > 0 && totalTargets > 0
+                    && returned * 10 >= totalTargets * 8
+                    && System.currentTimeMillis() - searchStart >= SEARCH_TAIL_MIN_MS;
+            /*
+             * ★ 绝大多数源命中缓存时，剩余的真源只给一个短窗口。
+             *
+             * 判据分母必须是全部目标源（cacheHits + totalTargets），原来误用
+             * futures.size() 会把 43 命中 + 7 冷源也判成 mostlyCached 并立刻
+             * break；冷源刚提交就跑不完，结果覆盖度越来越差。现在虽然成立，
+             * 也先等 SEARCH_CACHED_GRACE_MS 让快冷源补进缓存/快照；慢源不拖满。
+             */
+            boolean mostlyCached = totalAll > 0 && cacheHits * 10 >= totalAll * 8
                     && merged.size() > 0;
-            if (merged.size() > 0 && (noPendingReal || mostlyCached || longEnough || mostReturned)) {
-                long idleLeft = (noPendingReal || mostlyCached)
-                        ? 0
-                        : SEARCH_IDLE_MS - (System.currentTimeMillis() - lastProgress);
-                if (idleLeft <= 0) break;
+            boolean cachedGraceOver = System.currentTimeMillis() - loopStart >= SEARCH_CACHED_GRACE_MS;
+            if (merged.size() > 0 && (noPendingReal || (mostlyCached && cachedGraceOver)
+                    || longEnough || mostReturned || tailReady)) {
+                long idleWindow;
+                if (noPendingReal || mostlyCached) idleWindow = 0;
+                else if (tailReady) idleWindow = SEARCH_TAIL_IDLE_MS;
+                else idleWindow = SEARCH_IDLE_MS;
+                long idleLeft = idleWindow - (System.currentTimeMillis() - lastProgress);
+                if (idleLeft <= 0) {
+                    if (tailReady && !mostlyCached && !longEnough && !mostReturned) {
+                        core.LogBuffer.info("search", "慢源收尾：已返回 " + returned
+                                + "/" + totalTargets + " 源，空闲 " + SEARCH_TAIL_IDLE_MS + "ms 收尾");
+                    }
+                    break;
+                }
                 left = Math.min(left, idleLeft);
+            }
+            // 多数命中缓存但冷源窗口还没到：只等到窗口结束，不阻塞满预算
+            if (mostlyCached && !cachedGraceOver) {
+                left = Math.min(left, Math.max(1L,
+                        SEARCH_CACHED_GRACE_MS - (System.currentTimeMillis() - loopStart)));
             }
             Future<String> f;
             try {
@@ -10074,7 +10226,7 @@ public class ApiServer {
             lastProgress = System.currentTimeMillis();
             returned++;
             if (task != null) {
-                task.returned = returned;
+                task.returned = cacheHits + returned;
                 task.noiseFiltered = noiseHit.get();
                 task.noiseDowngraded = noiseMarked.get();
             }
