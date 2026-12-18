@@ -3570,6 +3570,8 @@ public class ApiServer {
             // 放进 warmup 只会多一条 fail。
             for (String k : implementedSiteKeys()) {
                 if (sources.NativeSources.get(k) != null) continue;
+                // 内置红果源走 Node 门面，没有 jar 类可预热；预热只会把它误标成 unsupported（TV 实测）
+                if (isBuiltinCmsSite(k)) continue;
                 if (routes.HealthRoutes.isSkipped(k)) continue;
                 out.add(k);
             }
@@ -3602,6 +3604,7 @@ public class ApiServer {
          */
         if (site == null || site.isEmpty()) return false;
         if (CACHE.containsKey(site)) return false;
+        if (isBuiltinCmsSite(site)) return false;
         try {
             /*
              * ★ 预热也要有超时，否则一个慢源就把整轮预热卡死。
@@ -23055,6 +23058,7 @@ public class ApiServer {
                 if (key.isEmpty()) continue;
                 // 判类用 api 推导的运行时 key（见 probeKeyOf 注释），不能用中文展示 key
                 String probe = probeKeyOf(api, key);
+                if (isBuiltinCmsSite(key) || isBuiltinCmsSite(probe)) continue;
                 if (siteVisible(probe)) continue;
                 markUnsupported(probe, unsupportedReasonFor(api));
             }

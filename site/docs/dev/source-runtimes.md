@@ -611,4 +611,14 @@ node 模块）。
   `/api/proxy/stream?url=…` + `Range: bytes=0-2047` 返回 **206 / 2048B /
   Content-Range: bytes 0-2047/6039301**（3.75s，解密+减壳+串流全通）。
 * 注：上游 `search` 实测 2–5s，`CmsSource.READ_MS=8s` 对 TV 弱机仍偏紧；门面仍有
-  列表/详情短缓存（`HONGGUO_CACHE_MAX_FILES=8`）。TV/iOS 真机尚未逐端验证。
+  列表/详情短缓存（`HONGGUO_CACHE_MAX_FILES=8`）。
+* TV 真机（`.78`，Android 16 / SM-S9210，release 1.5.14 APK，2026-12-18）：
+  端内网关 `/api/sites` 含 `红果|builtin:hongguo|unsupported=false`；
+  `/api/红果/home` 4.60s、`category` 18ms/24 条、`search 重生` 4.82s/20 条、
+  `detail` 0.74s/1000 集、`play` 5ms、`/api/proxy/stream` Range **206 / 2048B /
+  6039301B**（11.84s）；UI 站点下拉出现「红果短剧」，切站后首页、60 集详情页、
+  点击「立即播放」出画面且逐帧推进正常。
+* TV 踩坑（已修）：启动预热 `siteKeysForWarmup` 把内置红果也拿去 `instance()`，
+  导致 `/api/sites` 被标 `unsupported`（`cannot load spider 红果`）。现在
+  `siteKeysForWarmup` / `warmInstance` / `computeUnsupportedReasons` 均跳过内置源。
+  iOS 真机尚未逐端验证。
