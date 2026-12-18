@@ -93,15 +93,17 @@
 
 猫窝不内置任何内容源；站点配置、爬虫包与令牌均由用户自行准备、导入和更新。当前支持的源生态与上游格式如下（上游仅表示格式/协议来源，不代表项目内置或背书其内容）：
 
-1. 🔌 **CatVod / TVBox / Fongmi 系爬虫包（`csp_`）** —— 标准 `config.json` / `config.all.json` 与 `spider` jar；支持 dex / class、站点级扩展 jar、加固 Guard 壳与 `spiderJvm` 兼容字段。上游：[Fongmi/TV](https://github.com/Fongmi/TV)、[FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider)。
-2. 🧩 **drpy `.js` 规则源** —— 站点 `api` 以 `.js` / `.mjs` 结尾或 `js:` / `node:` 开头，由 drpy Node 运行时执行（TV / iOS 端内运行时或 PC / Docker 插件）。上游：[hjdhnx/dr_py](https://github.com/hjdhnx/dr_py)。
-3. 🐍 **Python `.py` 脚本源** —— 站点 `api` 以 `.py` 结尾或 `py:` 开头，由 pyrt CPython 运行时执行；TV 需安装「Python 运行时」模块，iOS 端内自带 CPython，PC / Docker / 飞牛自带 pyrt。
-4. 🎡 **Park 源（`park:<key>`）** —— 顶层 `parkSources` 指向脚本目录（`index.json` + 逐文件下载），由 drpy 内置 Park 引擎执行标准 DOM 插件。上游：[twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park)。
-5. 🧬 **HGhubX 源包（`hgx:<id>`）** —— 顶层 `hgxSources` 下发整包 JSON（manifest + code），由 drpy 内置 HGhubX v1 引擎执行。上游：[zxsos/HGhubX](https://github.com/zxsos/HGhubX)。
-6. ⚡ **HPP 插件源（`hpp:<id>`）** —— 顶层 `hppSources` 指向 manifest / 插件目录，单文件 ES 模块，由 drpy 内置 HPP 1.0 引擎执行。上游：[Minireel/HGhub](https://github.com/Minireel/HGhub)（HGhub Plugin Protocol）。
-7. 🍎 **苹果CMS 直连** —— 站点 `type: 1`，`api` 直接填 CMS 接口（`/api.php/provide/vod`），后端按 `ac=list/detail` 拉取，不需要爬虫包。上游协议：[magicblack/maccms10](https://github.com/magicblack/maccms10)。
-8. 📦 **多仓索引与源服务** —— `{"urls":[...]}` 多仓索引支持对象或裸字符串，读取时先探测各仓、选一个导入；也支持静态目录源服务发布 `config.all.json` + 爬虫包 + `park-sources/` / `hgx-sources/` / `hpp-sources/`。格式参考 [Fongmi/TV](https://github.com/Fongmi/TV) 的 `parseDepot` 语义；`config.json` 支持图片包 / Base64 伪装。
-9. 📺 **直播源** —— IPTV m3u / txt 播放列表与站点聚合直播，可在设置页统一维护、刷新和排序。
+| 源生态 | 站点形态 / 配置 | 支持说明 | 上游 |
+|---|---|---|---|
+| 🔌 CatVod / TVBox / Fongmi 爬虫包 | `csp_XXX`；`config.json` / `config.all.json` + `spider` jar | 支持 dex / class、站点级扩展 jar、加固 Guard 壳与 `spiderJvm` 兼容字段 | [Fongmi/TV](https://github.com/Fongmi/TV)、[FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider) |
+| 🧩 drpy 规则源 | `api` 为 `.js` / `.mjs` 或 `js:` / `node:` 开头 | drpy Node 运行时执行（TV / iOS 端内运行时，PC / Docker 插件） | [hjdhnx/dr_py](https://github.com/hjdhnx/dr_py) |
+| 🐍 Python 脚本源 | `api` 为 `.py` 或 `py:` 开头 | pyrt（CPython）执行；TV 装「Python 运行时」模块，iOS 端内自带，PC / Docker / 飞牛自带 pyrt | — |
+| 🎡 Park 源 | `park:<key>`，顶层 `parkSources` | drpy 内置 Park 引擎，标准 DOM 插件；`index.json` + 逐文件下载 | [twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park) |
+| 🧬 HGhubX 源包 | `hgx:<id>`，顶层 `hgxSources` | drpy 内置 HGhubX v1 引擎，整包 JSON（manifest + code） | [zxsos/HGhubX](https://github.com/zxsos/HGhubX) |
+| ⚡ HPP 插件源 | `hpp:<id>`，顶层 `hppSources` | drpy 内置 HPP 1.0 引擎，单文件 ES 模块，支持 manifest / 插件目录 | [Minireel/HGhub](https://github.com/Minireel/HGhub)（HGhub Plugin Protocol） |
+| 🍎 苹果CMS 直连 | `type: 1`，`api` 指向 CMS 接口（`/api.php/provide/vod`） | 后端按 `ac=list/detail` 直拉，不需要爬虫包 | [magicblack/maccms10](https://github.com/magicblack/maccms10) |
+| 📦 多仓索引与源服务 | `{"urls":[...]}`；静态目录源服务 | 读取时探测各仓、选一个导入；可发布 `config.all.json` + 爬虫包 + `park-sources/` / `hgx-sources/` / `hpp-sources/`；`config.json` 支持图片包 / Base64 伪装 | [Fongmi/TV](https://github.com/Fongmi/TV) 的 `parseDepot` 语义 |
+| 📺 直播源 | IPTV m3u / txt、站点聚合直播 | 设置页统一维护、刷新和排序 | — |
 
 导入入口：`设置 →「搜索与源」` 填配置地址 → 读取 → 确认导入；TV 本机执行先在 `设置 →「本机执行」` 启动本机网关或使用折叠的快捷导入。
 

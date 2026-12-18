@@ -93,15 +93,17 @@ For build, source-pack and deployment details, see the [docs site](https://upchr
 
 Meow ships no content sources; site configs, spider jars and tokens are prepared, imported and updated by you. Supported source ecosystems and upstream formats:
 
-1. 🔌 **CatVod / TVBox / Fongmi spiders (`csp_`)** —— standard `config.json` / `config.all.json` plus `spider` jars: dex / class, per-site extension jars, hardened Guard shells and the optional `spiderJvm` field. Upstream: [Fongmi/TV](https://github.com/Fongmi/TV), [FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider).
-2. 🧩 **drpy `.js` rule sources** —— site `api` ending in `.js` / `.mjs` or prefixed with `js:` / `node:`, executed by the drpy Node runtime (in-app on TV / iOS, or the PC / Docker plugin). Upstream: [hjdhnx/dr_py](https://github.com/hjdhnx/dr_py).
-3. 🐍 **Python `.py` script sources** —— site `api` ending in `.py` or prefixed with `py:`, executed by the pyrt CPython runtime; TV installs the Python runtime module, iOS bundles CPython in the app, and PC / Docker / fnOS bundle pyrt.
-4. 🎡 **Park sources (`park:<key>`)** —— top-level `parkSources` points to a script directory (`index.json` + per-file downloads), executed by drpy's built-in Park engine for standard-DOM plugins. Upstream: [twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park).
-5. 🧬 **HGhubX packs (`hgx:<id>`)** —— top-level `hgxSources` delivers whole-pack JSON (manifest + code), executed by drpy's built-in HGhubX v1 engine. Upstream: [zxsos/HGhubX](https://github.com/zxsos/HGhubX).
-6. ⚡ **HPP plugins (`hpp:<id>`)** —— top-level `hppSources` points to a manifest / plugin directory with single-file ES modules, executed by drpy's built-in HPP 1.0 engine. Upstream: [Minireel/HGhub](https://github.com/Minireel/HGhub) (HGhub Plugin Protocol).
-7. 🍎 **Apple CMS direct** —— site `type: 1` with `api` pointing directly at a CMS endpoint (`/api.php/provide/vod`); the backend calls `ac=list/detail`, no spider jar needed. Upstream protocol: [magicblack/maccms10](https://github.com/magicblack/maccms10).
-8. 📦 **Multi-repo indexes & source services** —— `{"urls":[...]}` multi-repo indexes accept objects or bare strings; reading probes every repo and lets you pick one to import. Static-directory source services can publish `config.all.json` + spider jars + `park-sources/` / `hgx-sources/` / `hpp-sources/`. Format reference: [Fongmi/TV](https://github.com/Fongmi/TV)'s `parseDepot` semantics; `config.json` also supports image-pack / Base64 wrapping.
-9. 📺 **Live sources** —— IPTV m3u / txt playlists and site-aggregated live sources, managed, refreshed and sorted in Settings.
+| Ecosystem | Site form / config | Support | Upstream |
+|---|---|---|---|
+| 🔌 CatVod / TVBox / Fongmi spiders | `csp_XXX`; `config.json` / `config.all.json` + `spider` jar | dex / class, per-site extension jars, hardened Guard shells and optional `spiderJvm` field | [Fongmi/TV](https://github.com/Fongmi/TV), [FongMi/CatVodSpider](https://github.com/FongMi/CatVodSpider) |
+| 🧩 drpy rule sources | `api` ending in `.js` / `.mjs` or prefixed `js:` / `node:` | Executed by the drpy Node runtime (in-app on TV / iOS, or PC / Docker plugin) | [hjdhnx/dr_py](https://github.com/hjdhnx/dr_py) |
+| 🐍 Python script sources | `api` ending in `.py` or prefixed `py:` | Executed by pyrt (CPython); TV installs the Python runtime module, iOS bundles it, PC / Docker / fnOS bundle pyrt | — |
+| 🎡 Park sources | `park:<key>`, top-level `parkSources` | drpy's built-in Park engine for standard-DOM plugins; `index.json` + per-file downloads | [twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park) |
+| 🧬 HGhubX packs | `hgx:<id>`, top-level `hgxSources` | drpy's built-in HGhubX v1 engine, whole-pack JSON (manifest + code) | [zxsos/HGhubX](https://github.com/zxsos/HGhubX) |
+| ⚡ HPP plugins | `hpp:<id>`, top-level `hppSources` | drpy's built-in HPP 1.0 engine, single-file ES modules, supports manifest / plugin directory | [Minireel/HGhub](https://github.com/Minireel/HGhub) (HGhub Plugin Protocol) |
+| 🍎 Apple CMS direct | `type: 1`, `api` points to a CMS endpoint (`/api.php/provide/vod`) | Backend calls `ac=list/detail` directly; no spider jar needed | [magicblack/maccms10](https://github.com/magicblack/maccms10) |
+| 📦 Multi-repo indexes & source services | `{"urls":[...]}`; static-directory source service | Reading probes every repo and lets you pick one to import; publish `config.all.json` + spider jars + `park-sources/` / `hgx-sources/` / `hpp-sources/`; `config.json` supports image-pack / Base64 wrapping | [Fongmi/TV](https://github.com/Fongmi/TV) `parseDepot` semantics |
+| 📺 Live sources | IPTV m3u / txt, site-aggregated live sources | Managed, refreshed and sorted in Settings | — |
 
 Import entry: `Settings → 搜索与源` (Search & Sources): enter the config URL → Read → Confirm import. For TV local execution, start the on-device gateway under `Settings → 本机执行` or use its quick-import section.
 
