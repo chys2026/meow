@@ -360,8 +360,25 @@ class GovernanceExtendedTest(unittest.TestCase):
         self.assertEqual(ev["faq_guard"], "passed")
         dash = metrics.dashboard(days=7, group="g1")
         self.assertEqual(dash["judge_total"], 1)
+        self.assertEqual(dash["judge_live_total"], 1)
         self.assertEqual(dash["judge_pass_rate"], 0.0)
         self.assertEqual(dash["judge_issue_rate"], 1.0)
+        self.assertEqual(dash["judge_live_issue_rate"], 1.0)
+
+        # 历史回填的评测只进总览，不计入实时告警口径。
+        metrics.record_eval(
+            group="g1", user="u1", question="怎么导入源",
+            answer="旧回答示例", meta={"status": "agent", "total_ms": 80},
+        )
+        pending2 = metrics.pending_judges(5)
+        self.assertEqual(len(pending2), 1)
+        self.assertTrue(metrics.record_judge(
+            pending2[0]["id"], True, [], "回填通过", "done", backfill=True
+        ))
+        dash = metrics.dashboard(days=7, group="g1")
+        self.assertEqual(dash["judge_total"], 2)
+        self.assertEqual(dash["judge_live_total"], 1)
+        self.assertEqual(dash["judge_live_issue_rate"], 1.0)
 
         draft = metrics.add_faq_draft(
             "怎么导入源", "打开设置 → 源管理 → 导入", source="miss",

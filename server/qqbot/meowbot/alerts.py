@@ -73,7 +73,8 @@ class AlertService:
                 f"⚠️ MeowBot 近 24h 降级率 {round((dash.get('degrade_rate') or 0) * 100)}%，"
                 "当前主要靠文档兜底，请检查模型网关。"
             )
-        if dash.get("judge_total", 0) >= 3 and (dash.get("judge_issue_rate") or 0) >= 0.5:
+        # 只看实时语义复核，排除历史回填，避免旧回答被重新判定后反复告警。
+        if dash.get("judge_live_total", 0) >= 3 and (dash.get("judge_live_issue_rate") or 0) >= 0.5:
             current["judge_bad"] = "⚠️ MeowBot 语义复核异常率偏高（50%+），建议看「智能运营」自评异常。"
         for kind, text in current.items():
             await self._send(send, groups, kind, text)

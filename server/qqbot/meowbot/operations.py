@@ -224,7 +224,8 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
             dash = build_dashboard(metrics, days=1)
             if dash.get("total", 0) >= 5 and (dash.get("degrade_rate") or 0) >= 0.8:
                 issues.append(f"近 24h 降级率偏高 {round((dash.get('degrade_rate') or 0) * 100)}%")
-            if dash.get("judge_total", 0) >= 3 and (dash.get("judge_issue_rate") or 0) >= 0.5:
+            # 只对实时语义复核的异常率告警；历史回填的旧回答不计入，避免旧数据长期触发提醒。
+            if dash.get("judge_live_total", 0) >= 3 and (dash.get("judge_live_issue_rate") or 0) >= 0.5:
                 issues.append("语义复核异常率偏高 50%+")
             guard_fb = int(dash.get("faq_guard_fallback") or 0)
             if dash.get("total", 0) >= 5 and guard_fb >= 3 and (dash.get("faq_guard_fallback_rate") or 0) >= 0.3:

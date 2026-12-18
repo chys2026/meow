@@ -193,6 +193,7 @@ class MetricsStore:
                 ("judge_ok", "ALTER TABLE evals ADD COLUMN judge_ok INTEGER"),
                 ("judge_issue", "ALTER TABLE evals ADD COLUMN judge_issue TEXT NOT NULL DEFAULT ''"),
                 ("judge_reason", "ALTER TABLE evals ADD COLUMN judge_reason TEXT NOT NULL DEFAULT ''"),
+                ("judge_backfill", "ALTER TABLE evals ADD COLUMN judge_backfill INTEGER NOT NULL DEFAULT 0"),
                 ("multimodal", "ALTER TABLE evals ADD COLUMN multimodal INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col not in eval_cols:
@@ -507,18 +508,19 @@ class MetricsStore:
 
     def record_judge(
         self, eval_id: int, ok: bool | None, issues: list[str] | None = None,
-        reason: str = "", status: str = "done",
+        reason: str = "", status: str = "done", backfill: bool = False,
     ) -> bool:
         try:
             with self._lock:
                 cur = self._db.execute(
-                    "UPDATE evals SET judge_status=?, judge_ok=?, judge_issue=?, judge_reason=?"
-                    " WHERE id=?",
+                    "UPDATE evals SET judge_status=?, judge_ok=?, judge_issue=?, judge_reason=?,"
+                    " judge_backfill=? WHERE id=?",
                     (
                         status,
                         None if ok is None else (1 if ok else 0),
                         json.dumps(list(issues or []), ensure_ascii=False)[:600],
                         str(reason or "")[:300],
+                        1 if backfill else 0,
                         int(eval_id),
                     ),
                 )
@@ -538,7 +540,7 @@ class MetricsStore:
             with self._lock:
                 rows = self._db.execute(
                     "SELECT ts,status,degraded,passed,citation_ok,citation_state,total_ms,issues,"
-                    "judge_status,judge_ok FROM evals"
+                    "judge_status,judge_ok,judge_backfill FROM evals"
                     + where + " ORDER BY ts",
                     args,
                 ).fetchall()
@@ -550,7 +552,9 @@ class MetricsStore:
                 "days": days, "total": 0, "model_rate": None, "degrade_rate": None,
                 "selfcheck_pass_rate": None, "rule_pass_rate": None,
                 "judge_total": 0, "judge_rate": None, "judge_pass_rate": None,
-                "judge_issue_rate": None, "citation_accuracy": None, "hedge_rate": None,
+                "judge_issue_rate": None, "judge_live_total": 0,
+                "judge_live_pass_rate": None, "judge_live_issue_rate": None,
+                "citation_accuracy": None, "hedge_rate": None,
                 "faq_guard_fallback": 0, "faq_guard_fallback_rate": None,
                 "avg_ms": 0, "p95_ms": 0, "statuses": {}, "issues": {}, "daily": [],
             }
@@ -559,14 +563,22 @@ class MetricsStore:
         daily: dict[str, dict] = {}
         degraded = passed = cited = hes = 0
         judged = judged_ok = judged_fail = 0
+        live_judged = live_ok = live_fail = 0
         latencies: list[int] = []
-        for ts, status, deg, ok, cok, cstate, total_ms, issues_raw, jstatus, jok in rows:
+        for (ts, status, deg, ok, cok, cstate, total_ms, issues_raw,
+             jstatus, jok, jbackfill) in rows:
             if jstatus == "done" and jok is not None:
                 judged += 1
                 if jok:
                     judged_ok += 1
                 else:
                     judged_fail += 1
+                if not int(jbackfill or 0):
+                    live_judged += 1
+                    if jok:
+                        live_ok += 1
+                    else:
+                        live_fail += 1
             statuses[status or "-"] = statuses.get(status or "-", 0) + 1
             degraded += int(deg or 0)
             passed += int(ok or 0)
@@ -600,6 +612,9 @@ class MetricsStore:
             "judge_rate": round(judged / total, 3),
             "judge_pass_rate": round(judged_ok / judged, 3) if judged else None,
             "judge_issue_rate": round(judged_fail / judged, 3) if judged else None,
+            "judge_live_total": live_judged,
+            "judge_live_pass_rate": round(live_ok / live_judged, 3) if live_judged else None,
+            "judge_live_issue_rate": round(live_fail / live_judged, 3) if live_judged else None,
             "citation_accuracy": round(cited / total, 3),
             "hedge_rate": round(hes / total, 3),
             "faq_guard_fallback": int(issues_count.get("faq_guard_fallback", 0)),
