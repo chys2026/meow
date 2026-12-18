@@ -10108,6 +10108,8 @@ public class ApiServer {
         }
         final long loopStart = System.currentTimeMillis();
         long lastProgress = System.currentTimeMillis();
+        /** 慢源收尾只看「结果真的变多」：空源/重复结果返回不刷新它，否则空源也会拖住收尾。 */
+        long lastResultProgress = loopStart;
         while (remaining-- > 0) {
             /*
              * ★ GC 闸门（`meow.gcgate=<MB>`，TV 端 32 位才设）：在**站点间隙**
@@ -10197,10 +10199,14 @@ public class ApiServer {
             if (merged.size() > 0 && (noPendingReal || (mostlyCached && cachedGraceOver)
                     || longEnough || mostReturned || tailReady)) {
                 long idleWindow;
+                long progressRef = lastProgress;
                 if (noPendingReal || mostlyCached) idleWindow = 0;
-                else if (tailReady) idleWindow = SEARCH_TAIL_IDLE_MS;
-                else idleWindow = SEARCH_IDLE_MS;
-                long idleLeft = idleWindow - (System.currentTimeMillis() - lastProgress);
+                else if (tailReady) {
+                    idleWindow = SEARCH_TAIL_IDLE_MS;
+                    // 慢源收尾按「结果有增长」计空闲，不按源返回（空源会无限续命）
+                    if (!mostlyCached && !noPendingReal) progressRef = lastResultProgress;
+                } else idleWindow = SEARCH_IDLE_MS;
+                long idleLeft = idleWindow - (System.currentTimeMillis() - progressRef);
                 if (idleLeft <= 0) {
                     if (tailReady && !mostlyCached && !longEnough && !mostReturned) {
                         core.LogBuffer.info("search", "慢源收尾：已返回 " + returned
@@ -10255,8 +10261,10 @@ public class ApiServer {
              * 写在这里就等于"只有被 poll 到的源才有缓存"。
              */
             if (raw == null || raw.isEmpty()) continue;
+            int resultCountBefore = merged.size();
             mergeOne(merged, name, raw, wd, noiseWords,
                     noiseFilterMode, noiseHit, noiseMarked);
+            if (merged.size() > resultCountBefore) lastResultProgress = System.currentTimeMillis();
             /*
              * 每收一个源就发布一次快照（不可变 String，见 SearchTask.snapshot）。
              * 只在**聚合线程内部**构造，构造完一次性 volatile 赋值，

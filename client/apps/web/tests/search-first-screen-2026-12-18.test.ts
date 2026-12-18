@@ -47,10 +47,14 @@ describe('慢源收尾：80% 返回后 1.5s 空闲收尾', () => {
   it('尾收参数与触发条件齐全', () => {
     expect(SERVER).toContain('SEARCH_TAIL_MIN_MS = 5_000L')
     expect(SERVER).toContain('SEARCH_TAIL_IDLE_MS = 1_500L')
+    expect(SERVER).toContain('lastResultProgress')
+    expect(SERVER).toContain('merged.size() > resultCountBefore')
+    expect(SERVER).toContain('progressRef = lastResultProgress')
     expect(SERVER).toContain('boolean tailReady')
     expect(SERVER).toContain('returned * 10 >= totalTargets * 8')
     expect(SERVER).toContain('System.currentTimeMillis() - searchStart >= SEARCH_TAIL_MIN_MS')
-    expect(SERVER).toContain('else if (tailReady) idleWindow = SEARCH_TAIL_IDLE_MS')
+    expect(SERVER).toContain('else if (tailReady) {')
+    expect(SERVER).toContain('idleWindow = SEARCH_TAIL_IDLE_MS;')
   })
 })
 
