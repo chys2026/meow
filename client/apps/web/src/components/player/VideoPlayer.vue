@@ -1985,6 +1985,13 @@ function toggleOutroMark() {
 }
 
 const hls = shallowRef<HlsJs | null>(null)
+/**
+ * 源切换代号：setupSource 里的 hls.js / dash.js 是异步动态导入的。
+ * 旧源还没 import 完就换源/重试/卸载时，旧异步任务若继续执行，会在同一个
+ * <video> 上再建一个播放器，出现「偶发起播失败/两路抢流」。每次 destroy 递增，
+ * 异步任务回来先核对代号，不是当前代就直接退出。
+ */
+let sourceSetupToken = 0
 /** dash.js 实例（DASH 源） */
 const dash = shallowRef<any>(null)
 const dm = shallowRef<DanmakuRenderer | null>(null)
@@ -3123,6 +3130,7 @@ function setupSource(url: string) {
   const v = video.value
   if (!v) return
   destroyHls()
+  const setupToken = ++sourceSetupToken
   clearStartupWatchdog()
   // 每次换源都允许"hls 判错 → 回退原生"各一次
   nativeSrcFallbackTried = false
@@ -3237,6 +3245,7 @@ function setupSource(url: string) {
   if (isMpd && typeof MediaSource !== 'undefined') {
     import('dashjs')
       .then((mod) => {
+        if (setupToken !== sourceSetupToken || !video.value) return
         const dashjs = (mod as any).default || mod
         if (!dashjs?.MediaPlayer) return
         const player = dashjs.MediaPlayer().create()
@@ -3263,6 +3272,7 @@ function setupSource(url: string) {
         dash.value = player
       })
       .catch(() => {
+        if (setupToken !== sourceSetupToken) return
         // dash.js 加载失败时退回浏览器原生（Safari 支持原生 DASH）
         v.src = url
       })
@@ -3273,6 +3283,7 @@ function setupSource(url: string) {
     // 动态载入 hls.js（见顶部 loadHls 的说明）；加载失败退回浏览器原生
     void (async () => {
       const Hls = await loadHls()
+      if (setupToken !== sourceSetupToken || !video.value) return
       if (!Hls || !Hls.isSupported()) {
         v.src = url
         return
@@ -3760,6 +3771,7 @@ function failPlay(detail: string, kind: PlayErrorKind = 'unknown', failure?: Pla
 }
 
 function destroyHls() {
+  sourceSetupToken++
   clearStartupWatchdog()
   if (hls.value) {
     hls.value.destroy()
@@ -10701,6 +10713,8 @@ defineExpose({
   isPaused,
   getDuration,
   unmute,
+  /** 清掉当前错误覆盖层并原地重载同一地址（解码偶发失败的「重试」） */
+  retryNow,
   /** 停掉并清空当前源（片库决定不走直连时用，避免旧片在后台继续播） */
   stop: stopPlayback,
 })

@@ -90,8 +90,6 @@ import {
 } from '@/utils/playPrefetch'
 import { useSiteName } from '@/composables/useSiteName'
 
-/** 原生播放器是否已经兜底过一次（避免来回弹 Activity / 无限重试） */
-let nativeTried = false
 /** 转码兜底只试一次：同一集反复起 ffmpeg 会拖垮机器 */
 let transcodeTried = false
 /** 片库文件编码探测结果（后端 ffprobe + 内存缓存）；null = 未探测/老后端 */
@@ -105,6 +103,10 @@ const silentHintNative = ref(false)
  * 不能只给「原生播放」一条死路。
  */
 const silentHintTranscode = ref(false)
+/** TV 网页解码失败的提示条：带「重试网页」按钮，不自动切走 */
+const silentHintRetry = ref(false)
+/** 本次提示里的「原生播放」是否要记住为下集默认（解码偶发失败不记住） */
+const silentHintRememberNative = ref(true)
 let silentHintTimer: number | undefined
 /** WebView 解码能力表（分配决策的输入；按端差异收敛在这里） */
 const WEBVIEW_VIDEO_CODECS_TV = ['h264', 'hevc']
@@ -1191,8 +1193,7 @@ async function load() {
   lineAttempts.value = readAttempts()
   loadingText.value = '正在获取播放地址…'
   // 换线路/换集都是新的尝试，允许原生再兜一次
-  nativeTried = false
-  libraryStrmUrl.value = ''
+    libraryStrmUrl.value = ''
   /*
    * `.strm`（#6）：片库里的一行直链文本。先让后端读出目标地址，
    * 之后按**在线播放**走（代理 + 运行时兜底 + 点播式转码），
@@ -3026,13 +3027,20 @@ function focusSilentHint() {
  * @param withTranscode 带「转码播放」（片库 + 后端有 ffmpeg；设备没有
  *                      Dolby 解码时这是唯一有声路径，2026-11-23 实报）
  */
-function showSilentHint(text: string, withNative = false, withTranscode = false) {
+function showSilentHint(
+  text: string,
+  withNative = false,
+  withTranscode = false,
+  opts: { retry?: boolean; rememberNative?: boolean } = {},
+) {
   silentHint.value = text
   silentHintNative.value = withNative && hasNativePlayer()
   silentHintTranscode.value =
     withTranscode && isLibraryPlay.value && !!libraryLib.value && !!libraryFile.value
+  silentHintRetry.value = !!opts.retry
+  silentHintRememberNative.value = opts.rememberNative !== false
   clearTimeout(silentHintTimer)
-  if (!silentHintNative.value && !silentHintTranscode.value) {
+  if (!silentHintNative.value && !silentHintTranscode.value && !silentHintRetry.value) {
     silentHintTimer = window.setTimeout(() => (silentHint.value = ''), 8000)
   } else {
     // 带按钮的提示：TV 上直接把焦点送过去，遥控器不用先找
@@ -3040,17 +3048,46 @@ function showSilentHint(text: string, withNative = false, withTranscode = false)
   }
 }
 
-/** 提示条上的「原生播放」：先把无声直连停掉，避免两边同时响 */
-function useNativeFromHint() {
+function dismissSilentHint() {
   clearTimeout(silentHintTimer)
   silentHint.value = ''
   silentHintNative.value = false
   silentHintTranscode.value = false
-  // 记住选择：下集不再重复问（设备能力不会变）
-  setPref('silentAction', 'native')
+  silentHintRetry.value = false
+  silentHintRememberNative.value = true
+}
+
+/** 提示条上的「原生播放」：先把无声直连停掉，避免两边同时响 */
+function useNativeFromHint() {
+  clearTimeout(silentHintTimer)
+  const remember = silentHintRememberNative.value
+  silentHint.value = ''
+  silentHintNative.value = false
+  silentHintTranscode.value = false
+  silentHintRetry.value = false
+  silentHintRememberNative.value = true
+  // 记住选择：下集不再重复问（设备能力不会变）。解码偶发失败不记住，免覆盖音轨策略
+  if (remember) setPref('silentAction', 'native')
   if (isLibraryPlay.value) libraryNoDirect.value = true
   player.value?.pauseSilent?.()
   switchToNativePlayer()
+}
+
+/** 提示条上的「重试网页」：TV 解码偶发失败时原地重载同一地址，不跳原生 */
+function retryWebPlayerFromHint() {
+  clearTimeout(silentHintTimer)
+  silentHint.value = ''
+  silentHintNative.value = false
+  silentHintTranscode.value = false
+  silentHintRetry.value = false
+  silentHintRememberNative.value = true
+  const p = player.value as unknown as { retryNow?: () => void } | null
+  if (p && typeof p.retryNow === 'function') {
+    p.retryNow()
+  } else {
+    // 老播放器实例没有 expose 时退回页面级重试
+    retryFromError()
+  }
 }
 
 /**
@@ -3064,6 +3101,7 @@ function useTranscodeFromHint() {
   silentHint.value = ''
   silentHintNative.value = false
   silentHintTranscode.value = false
+  silentHintRetry.value = false
   // ★ 不能用 transcodeTried 当守卫（2026-11-23 实测踩过）：提示条由
   //   onNoAudio 的 native-hint 分支弹出，那个分支已经把 transcodeTried
   //   置真（防重复分配），于是按钮点了直接 return —— 表现就是"点了没反应"。
@@ -3192,6 +3230,14 @@ function onPlayStarted() {
   clearFailureState()
   autoRetryHint.value = ''
   transcodeWaiting.value = false
+  // 网页重试/重新起播成功：撤掉解码失败提示条
+  if (silentHintRetry.value) {
+    clearTimeout(silentHintTimer)
+    silentHint.value = ''
+    silentHintNative.value = false
+    silentHintRetry.value = false
+    silentHintRememberNative.value = true
+  }
 }
 
 async function onHighDrop(p: {
@@ -3352,35 +3398,22 @@ async function onPlayerError(payload: PlayErrorPayload | string) {
 
   /*
    * TV 壳：网页 <video> 解码/容器失败（HEVC / MKV / DTS / 10-bit 等）时，
-   * 同页内嵌 ExoPlayer 往往能直接播——用户反馈「一直用普通没法播放，但是
-   * 原生就行」。这里只在 `media`（解码/容器）类失败自动切**同页内嵌**原生：
-   * 不跳 Activity、不丢页面与返回栈，返回键直接回网页；其他错误（网络/超时/
-   * 403）仍按换线/转码处理，避免又回到「任何抖动都自己弹原生」的老问题。
+   * 不在错误处理里自动跳原生（无论整页还是内嵌）：一方面用户明确要求不要
+   * 自动切，另一方面这类失败有时只是 WebView 解码器偶发异常——原地重试
+   * 或进一次原生再返回就能恢复。这里保留播放器现场，只在进度条上方给提示：
+   *   「重试网页」= 同一地址原地重载（VideoPlayer.retryNow）
+   *   「用原生播放」= 用户显式选择才切原生
+   * 不进入换线/转码/错误页流程，避免把可恢复的偶发失败整页打断。
    */
-  if (
-    isTvShell() && kind === 'media' && !nativeTried && canUseNative.value
-    && hasEmbedPlayer()
-  ) {
-    const raw = play.value?.url
-    const u = typeof raw === 'string' ? raw : ''
-    if (u) {
-      const meta = buildNativeMeta()
-      const switched = embedPlay(
-        nativePlayUrl(u),
-        String(play.value?.header || ''),
-        Math.round(handoffPos() * 1000),
-        meta,
-      )
-      if (switched) {
-        nativeTried = true
-        playError.value = ''
-        error.value = ''
-        autoRetryHint.value = ''
-        addSpan('player.native_fallback', true, 0, 'TV_MEDIA_EMBED')
-        showSilentHint('网页解码失败，已切到原生解码播放（返回键回到网页）', false)
-        return
-      }
-    }
+  if (isTvShell() && kind === 'media' && canUseNative.value) {
+    playError.value = msg
+    hopError.value = ''
+    addSpan('player.tv_media_hint', true, 0, 'NATIVE_HINT_ONLY')
+    showSilentHint('网页解码失败，可先重试；仍不行再切原生播放', true, false, {
+      retry: true,
+      rememberNative: false,
+    })
+    return
   }
 
   // 浏览器解不了的格式（MKV 容器 / HEVC / DTS 音轨）换线路也没用：
@@ -4266,7 +4299,7 @@ const onEmbedClosed = (ev?: Event) => {
     reportClientLog('warn', summary, 'play')
     showSilentHint(f.userMessage, false, false)
   } else {
-    showSilentHint('已回到网页播放（该文件音轨网页解不了，仍无声）', false)
+    showSilentHint('已回到网页播放', false)
   }
   void syncProgressFromNative()
 }
@@ -5364,6 +5397,8 @@ watch(
     silentHint.value = ''
     silentHintNative.value = false
     silentHintTranscode.value = false
+    silentHintRetry.value = false
+    silentHintRememberNative.value = true
     clearTimeout(silentHintTimer)
     // 转码机会也按集重置：上一集转过/无声检测触发过，下一集是另一个文件，
     // 音轨编码可能完全不同（AAC 直连有声、AC3 无声），不能沿用旧结论
@@ -6023,6 +6058,13 @@ onBeforeUnmount(() => {
         用原生播放
       </button>
       <button
+        v-if="silentHintRetry"
+        class="shrink-0 rounded-md bg-accent/15 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-accent transition hover:bg-accent/25"
+        @click="retryWebPlayerFromHint"
+      >
+        重试网页
+      </button>
+      <button
         v-if="silentHintTranscode"
         class="shrink-0 rounded-md bg-accent/15 px-3 py-1.5 text-xs font-medium whitespace-nowrap text-accent transition hover:bg-accent/25"
         data-tv-first
@@ -6032,7 +6074,7 @@ onBeforeUnmount(() => {
       </button>
       <button
         class="shrink-0 text-xs text-ink-3 transition hover:text-ink"
-        @click="silentHint = ''; silentHintNative = false; silentHintTranscode = false"
+        @click="dismissSilentHint"
       >
         ✕
       </button>

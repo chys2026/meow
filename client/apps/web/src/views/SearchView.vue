@@ -68,7 +68,7 @@ import {
   removeSearchHistory,
   clearSearchHistory,
 } from '@/stores/searchHistory'
-import TvSearchKeyboard from '@/components/common/TvSearchKeyboard.vue'
+import { hasNativeInput, nativeInputText, shouldUseNativeInput, beginInlineInput } from '@/api/nativeBridge'
 import { useReturnRestore } from '@/composables/useReturnRestore'
 import { isScoreRemarks } from '@/utils/remarks'
 import { isTvEnv, isWideLayout } from '@/compat/shell'
@@ -101,9 +101,6 @@ const scope = ref<'current' | 'all'>('all')
 const keyword = ref(wd.value)
 /** 搜索框（进页面自动聚焦，见 onMounted） */
 const inputEl = ref<HTMLInputElement | null>(null)
-/** TV 壳内置搜索键盘（替代系统输入法） */
-const tvKeyboardOpen = ref(false)
-const tvMode = isTvEnv()
 /** 结果区锚点：手机上提交搜索后把结果滚进视野（键盘收起后不用手再滑一下） */
 const resultsAnchor = ref<HTMLElement | null>(null)
 /** 只有「用户主动提交」才自动滚；从详情返回不抢 useReturnRestore 的恢复 */
@@ -457,6 +454,7 @@ async function run(force = false, retry = 0, silent = false) {
       // 首屏：先把手上的结果渲染出来，加载态保持到第一次拿到内容或任务结束
       let lastError = ''
       let pollFailures = 0
+      let renderedCount = -1
       const searchStartedAt = Date.now()
       let stallLogged = false
       while (true) {
@@ -477,8 +475,14 @@ async function run(force = false, retry = 0, silent = false) {
           logEvent('warn', 'search', `搜索「${k}」超过 30 秒无任何源返回`
             + `（参与 ${snapshot.total || 0} 个），可能是后端线程池卡住或本机网关异常`)
         }
-        if (groupsNow.length) {
+        /*
+         * 快照每拍都是新解析出来的对象；条目数没变就不重新赋值。
+         * 否则每 250/450/800ms 都会触发整批卡片重新 patch，TV 上列表滚动和
+         * 遥控焦点都会被无意义的重渲染打断（不是后端出新结果，是轮询重复）。
+         */
+        if (groupsNow.length && (groupsNow.length !== renderedCount || snapshot.done)) {
           groups.value = groupsNow
+          renderedCount = groupsNow.length
           loading.value = false
           maybeRevealResults()
         }
@@ -740,11 +744,7 @@ function searchByName(name: string) {
 
 function submit() {
   const k = keyword.value.trim()
-  if (!k) {
-    // TV 遥控器：空关键词按搜索 = 打开内置键盘，省得用户找输入框
-    if (isTvEnv()) tvKeyboardOpen.value = true
-    return
-  }
+  if (!k) return
   /*
    * 提交即收键盘（2026-11-12）：Android 上 IME 不收起就一直盖着下半屏，
    * 结果出来了也只能看到第一行。blur 之后键盘自行落下，不必用户再点一下。
@@ -756,30 +756,30 @@ function submit() {
   router.push({ name: 'search', query: { wd: k } })
 }
 
-/** 让搜索框拿到焦点（TV 上只画虚拟焦点框，不聚焦真实 input，避免弹系统输入法） */
-function tvFocusInput() {
-  const el = inputEl.value
-  if (!el) return
-  const w = window as unknown as { __meowTvFocus?: (target: Element, pin?: boolean) => boolean }
-  if (typeof w.__meowTvFocus === 'function') w.__meowTvFocus(el, true)
-}
-
-/** TV：遥控器 ok 落在搜索框上 → 打开 App 内置键盘（不弹系统输入法） */
+/**
+ * TV：遥控器 ok 落在搜索框上时的输入处理。
+ *
+ * 分两种（判据见 nativeBridge.shouldUseNativeInput）：
+ *   · 输入框会被输入法遮住（页面下半部）→ 弹原生对话框
+ *   · 不会被遮（这个搜索框在页面上方）→ 就地聚焦 + 弹系统输入法，
+ *     打完字按搜索/回车直接提交，不多一步确认
+ *
+ * 为什么要在这里判断而不是交给 tv-nav：标了 `data-tv-input-owner` 的元素
+ * 由页面全权处理（tv-nav 只 click）。搜索框需要"打完字立刻提交"，
+ * 而提交逻辑在页面里，所以判断也必须在页面里，用同一个公共判据保证一致。
+ */
 function onSearchClick(ev: MouseEvent) {
   if (!isTvEnv()) return
-  ev.preventDefault()
-  tvKeyboardOpen.value = true
-}
-
-function closeTvKeyboard() {
-  tvKeyboardOpen.value = false
-  void nextTick(() => tvFocusInput())
-}
-
-function onTvKeyboardConfirm(v: string) {
-  keyword.value = v.trim()
-  tvKeyboardOpen.value = false
-  if (keyword.value) submit()
+  if (!hasNativeInput()) return
+  const el = ev.currentTarget as HTMLElement | null
+  if (!shouldUseNativeInput(el)) {
+    beginInlineInput(el)
+    return
+  }
+  const v = nativeInputText('搜索影片', keyword.value, false)
+  if (v == null) return
+  keyword.value = v
+  if (v.trim()) submit()
 }
 
 /**
@@ -856,15 +856,14 @@ onMounted(() => {
   void nextTick(() => {
     const el = inputEl.value
     if (!el) return
-    if (document.documentElement.dataset.tv === '1') {
-      // TV：只画虚拟焦点环，不调用 el.focus()（真 DOM 聚焦会触发系统输入法）
-      tvFocusInput()
-      return
-    }
     try {
       el.focus({ preventScroll: true })
     } catch {
       /* 老内核不支持 focus 选项 */
+    }
+    if (document.documentElement.dataset.tv === '1') {
+      const w = window as unknown as { __meowTvFocus?: (t: Element, pin?: boolean) => boolean }
+      if (typeof w.__meowTvFocus === 'function') w.__meowTvFocus(el, true)
     }
   })
   ;(window as unknown as { __meowTvPageBack?: () => boolean }).__meowTvPageBack =
@@ -937,7 +936,6 @@ onBeforeUnmount(() => {
           enterkeyhint="search"
           placeholder="输入片名，回车搜索"
           data-tv-input-owner
-          :readonly="tvMode"
           class="h-12 w-full rounded-full border border-transparent bg-field pl-11 pr-4 text-[15px] outline-none transition placeholder:text-ink-3 focus:border-accent/40 max-sm:h-10 max-sm:pl-10 max-sm:text-[14px]"
           @click="onSearchClick"
           @keyup.enter="submit"
@@ -957,14 +955,7 @@ onBeforeUnmount(() => {
       </button>
     </form>
 
-    <!-- TV 搜索内置键盘：遥控器进入搜索框后打开，替代系统输入法 -->
-    <TvSearchKeyboard
-      v-if="tvKeyboardOpen"
-      v-model="keyword"
-      @confirm="onTvKeyboardConfirm"
-      @close="closeTvKeyboard"
-    />
-
+    
     <!-- 结果区锚点：提交搜索后滚到这里（吸顶搜索条高度用 scroll-mt 让开） -->
     <div
       ref="resultsAnchor"
