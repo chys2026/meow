@@ -355,7 +355,7 @@ export const DEFAULTS: Prefs = {
   autoNextMode: 'countdown',
   autoNextDelay: 5,
   searchLayout: 'grid',
-  searchThreads: 12,
+  searchThreads: 20,
   cacheDays: 1,
   historyLimit: 30,
   skipIntro: 0,

@@ -1390,7 +1390,7 @@ const layoutOptions = [
   { value: 'grid', label: '缩略图' },
   { value: 'list', label: '列表' },
 ]
-const threadOptions = [4, 8, 12, 16, 24].map((v) => ({ value: v, label: `${v} 线程` }))
+const threadOptions = [4, 8, 12, 16, 20, 24].map((v) => ({ value: v, label: `${v} 线程` }))
 // cacheDays 已移除：全仓只有设置页读写它，没有任何代码消费（死控件）。
 // prefs.ts 里仍保留字段，只为兼容老数据，不再暴露到界面。
 const historyOptions = [10, 30, 50, 100].map((v) => ({ value: v, label: `${v} 条` }))

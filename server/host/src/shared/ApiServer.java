@@ -9529,7 +9529,7 @@ public class ApiServer {
         }
 
         // 并发上限由前端「搜索线程」设置控制，避免同时打太多源被限流
-        int threads = req.optInt("threads", 12);
+        int threads = req.optInt("threads", 20);
         threads = Math.max(1, Math.min(32, threads));
         long searchStart = System.currentTimeMillis();
 
@@ -9601,14 +9601,14 @@ public class ApiServer {
         /*
          * ★ 用户显式设置优先，memBound 只作兜底。
          *
-         * 设置页「搜索线程」有 4/8/12/16/24 五档，默认 12（prefs.searchThreads），
+         * 设置页「搜索线程」有 4/8/12/16/20/24 六档，默认 20（prefs.searchThreads），
          * 每次搜索都会带上来。早先这里无条件 `min(threads, memBound)`，
          * 等于把用户的选择悄悄改掉 —— 实测 MuMu 上选 24 实际只跑 16
          * （192MB/3/4MB=16），界面上看不出差别，用户只会觉得"选了没用"。
          *
          * 规则改成：
          *   1. 请求里带了 threads（>0）→ **完全按用户的**
-         *   2. 没带 → 用 memBound 兜底（防止老客户端不带参数时按默认 12 冲大设备）
+         *   2. 没带 → 用 memBound 兜底（防止老客户端不带参数时按默认 20 冲大设备）
          *   3. 32 位 Android 例外：设备能力上限 12 优先于用户设置，
          *      但通过 searchConcurrencyCapped 暴露"被压低了"，让设置页能提示
          */

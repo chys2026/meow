@@ -38,6 +38,10 @@ describe('设置页控件统一', () => {
     expect(n, `TileSelect 只用 ${n} 处，疑似退化`).toBeGreaterThanOrEqual(20)
   })
 
+  it('搜索线程提供 20 档（对齐 Fongmi 搜索并发）', () => {
+    expect(src).toContain('const threadOptions = [4, 8, 12, 16, 20, 24]')
+  })
+
   it('搜索缓存的三档时长都在「搜索与源」区', () => {
     /*
      * 用户原话：「应该放到 浏览与搜索 区域内」。

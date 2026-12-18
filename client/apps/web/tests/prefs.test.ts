@@ -81,6 +81,18 @@ describe('autoNextMode 三态', () => {
   })
 })
 
+describe('searchThreads 默认并发', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    __resetPrefsCache()
+  })
+
+  it('默认 20 线程（与 Fongmi 搜索池一致）', () => {
+    expect(DEFAULTS.searchThreads).toBe(20)
+    expect(getPrefs().searchThreads).toBe(20)
+  })
+})
+
 /**
  * 弹幕密度档位。
  *

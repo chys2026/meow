@@ -472,7 +472,7 @@ export async function meowSearch(
      * 并发数取设置页的 `searchThreads`（原来写死 8）：并发是用户的选择，
      * 搜索页和 AI 走同一个值，不然"同一个词 AI 比搜索框慢"会被当成 bug。
      */
-    const threads = Number(getPrefs().searchThreads) || 8
+    const threads = Number(getPrefs().searchThreads) || 20
     const r = await fetchSearchAllWait(wd, threads)
     const limit = opts.limit ?? 20
     // 先排序再截断：后端顺序是源返回顺序，直接截断会只拿到先返回的那批
