@@ -5,10 +5,12 @@ import {
   __resetPrefsCache,
   getPrefs,
   migrateDanmakuDefaults,
+  migrateSearchThreadsDefault,
   paramsToDensity,
   savePrefs,
   setDanmakuDensity,
   setDanmakuTuning,
+  wasSearchThreadsDefaultMigrated,
 } from '../src/stores/prefs'
 
 /**
@@ -90,6 +92,60 @@ describe('searchThreads 默认并发', () => {
   it('默认 20 线程（与 Fongmi 搜索池一致）', () => {
     expect(DEFAULTS.searchThreads).toBe(20)
     expect(getPrefs().searchThreads).toBe(20)
+  })
+
+  it('老设备存着旧默认 12 时，升级后自动迁到 20 并写回 localStorage', () => {
+    localStorage.setItem('meow.prefs', JSON.stringify({ searchThreads: 12, homeCols: 7 }))
+    __resetPrefsCache()
+    const p = getPrefs()
+    expect(p.searchThreads).toBe(20)
+    expect(p.homeCols).toBe(7)
+    expect(wasSearchThreadsDefaultMigrated()).toBe(true)
+    const raw = JSON.parse(localStorage.getItem('meow.prefs') || '{}')
+    expect(raw.searchThreads).toBe(20)
+    expect(raw.homeCols).toBe(7)
+  })
+
+  it('旧版本里用户选过的 4/8/16/24 保持不变', () => {
+    for (const v of [4, 8, 16, 24]) {
+      localStorage.clear()
+      localStorage.setItem('meow.prefs', JSON.stringify({ searchThreads: v }))
+      __resetPrefsCache()
+      const p = getPrefs()
+      expect(p.searchThreads).toBe(v)
+      expect(wasSearchThreadsDefaultMigrated()).toBe(false)
+    }
+  })
+
+  it('升级后用户主动选回 12 线程，重启后不会被再次迁成 20', () => {
+    localStorage.setItem('meow.prefs', JSON.stringify({ searchThreads: 12 }))
+    __resetPrefsCache()
+    expect(getPrefs().searchThreads).toBe(20)
+
+    savePrefs({ searchThreads: 12 })
+    __resetPrefsCache()
+    expect(getPrefs().searchThreads).toBe(12)
+    expect(wasSearchThreadsDefaultMigrated()).toBe(false)
+  })
+
+  it('保存其他设置时，老设备的旧默认 12 也会先迁到 20', () => {
+    localStorage.setItem('meow.prefs', JSON.stringify({ searchThreads: 12 }))
+    __resetPrefsCache()
+    savePrefs({ homeCols: 7 })
+    const raw = JSON.parse(localStorage.getItem('meow.prefs') || '{}')
+    expect(raw.searchThreads).toBe(20)
+    expect(raw.homeCols).toBe(7)
+  })
+
+  it('后端旧 state-prefs 的 12 走同一迁移；用户选过 12 后则不迁', () => {
+    const remote: Record<string, unknown> = { searchThreads: 12 }
+    expect(migrateSearchThreadsDefault(remote as never)).toBe(true)
+    expect(remote.searchThreads).toBe(20)
+
+    savePrefs({ searchThreads: 12 })
+    const explicit: Record<string, unknown> = { searchThreads: 12 }
+    expect(migrateSearchThreadsDefault(explicit as never)).toBe(false)
+    expect(explicit.searchThreads).toBe(12)
   })
 })
 

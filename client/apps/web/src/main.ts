@@ -63,9 +63,11 @@ import {
   getPrefs,
   getWebdav,
   migrateDanmakuDefaults,
+  migrateSearchThreadsDefault,
   savePrefs,
   saveWebdav,
   type Prefs,
+  wasSearchThreadsDefaultMigrated,
 } from './stores/prefs'
 import { fetchHealthState, resetHealth } from './api/health'
 import { registerAction } from './actions/registry'
@@ -856,6 +858,9 @@ function flushPrefsOnHide() {
 }
 
 async function startStateChannel() {
+  // 先读一次本地偏好，确保老默认 searchThreads=12 的本地迁移已执行，
+  // 后面才知道这次启动是否需要把迁好的 20 反推回后端。
+  getPrefs()
   // 能力探测：hasStateCapability 只在 /api/health **答复了**之后才缓存结果
   // （含 false——老版本后端确实不支持，重试多少次都一样）。请求本身失败时它
   // 不缓存，所以重试几轮能跨过"后端刚起还没监听"的窗口，而不是整场会话都
@@ -890,6 +895,7 @@ async function startStateChannel() {
   // 设置：只有远端比本地记录的新才覆盖。
   // 判断依据是后端写入时打的 at，不是本地时间——两台设备的时钟不一定一致。
   const remotePrefs = await fetchStatePrefs()
+  let migratedRemoteSearchThreads = false
   if (remotePrefs) {
     let lastAt = 0
     try {
@@ -901,12 +907,13 @@ async function startStateChannel() {
       applyingRemotePrefs = true
       try {
         /*
-         * 后端存的也可能是旧弹幕默认（standard/12/0.7/0.9）。
-         * 本地已经迁到稀疏时，这里再原样写回去就会把它翻掉 ——
+         * 后端存的也可能是旧弹幕默认（standard/12/0.7/0.9）或旧搜索线程默认 12。
+         * 本地已经迁到新默认时，这里再原样写回去就会把它翻掉 ——
          * 先按同一口径迁移远端值；external:true 表示这不是本机用户改动，
-         * 不能打「用户选过」标记（否则用户真选标准+90% 也会被当成没改过）。
+         * 不能打「用户选过」标记（否则用户真选标准+90% / 12 线程也会被当成没改过）。
          */
         migrateDanmakuDefaults(remotePrefs.prefs as Partial<Prefs>)
+        migratedRemoteSearchThreads = migrateSearchThreadsDefault(remotePrefs.prefs as Partial<Prefs>)
         // 不 silent：主题/列数/弹幕样式要靠这个事件刷新 UI
         savePrefs(remotePrefs.prefs as Partial<Prefs>, { external: true })
       } finally {
@@ -918,6 +925,11 @@ async function startStateChannel() {
         /* 忽略 */
       }
     }
+  }
+  // 升级迁移出来的 20 要反推回后端，否则后端 state-prefs 仍存着旧 12，
+  // 换设备/清数据后又被旧值覆盖。只在本次确实发生过迁移时推，不搅动正常同步。
+  if (migratedRemoteSearchThreads || wasSearchThreadsDefaultMigrated()) {
+    void pushLocalPrefs()
   }
 
   window.addEventListener('meow:history-changed', () => {

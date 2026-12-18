@@ -329,6 +329,48 @@ function markDanmakuUserSet(patch: Partial<Prefs>) {
   }
 }
 
+/**
+ * 老设备的搜索线程默认值迁移（2026-12-18）。
+ *
+ * <p>旧版本默认 `searchThreads=12`，而且只要用户动过任意设置，savePrefs 就会把
+ * 整份 Prefs 落盘，所以老设备 localStorage / 后端 state-prefs 里大多存着显式
+ * 的 12。新版本只改 DEFAULTS 的话，这些设备升级后读到的仍是旧值 12。
+ *
+ * <p>策略：没有「用户主动选过搜索线程」标记时，把旧默认 12 一次性迁到新默认
+ * 20；旧版本已有 4/8/16/24 等非默认值保持不变。用户升级后主动选 12 时
+ * savePrefs 会打标记，之后重启 / 远端下发都不会再被翻回 20。
+ * 后端旧 state-prefs 同样是 12：main.ts 的 state 通道会用同一函数迁远端。
+ */
+const SEARCH_THREADS_USER_KEY = 'meow.searchThreadsUserSet'
+const SEARCH_THREADS_OLD_DEFAULT = 12
+
+let searchThreadsDefaultMigrated = false
+
+export function wasSearchThreadsDefaultMigrated(): boolean {
+  return searchThreadsDefaultMigrated
+}
+
+export function migrateSearchThreadsDefault(p: Partial<Prefs>): boolean {
+  try {
+    if (localStorage.getItem(SEARCH_THREADS_USER_KEY)) return false
+  } catch {
+    return false
+  }
+  if (Number(p.searchThreads) !== SEARCH_THREADS_OLD_DEFAULT) return false
+  p.searchThreads = DEFAULTS.searchThreads
+  return true
+}
+
+/** 用户显式选过搜索线程：打标记，阻止默认值迁移再次覆盖他的选择 */
+function markSearchThreadsUserSet(patch: Partial<Prefs>) {
+  if (!('searchThreads' in patch)) return
+  try {
+    localStorage.setItem(SEARCH_THREADS_USER_KEY, '1')
+  } catch {
+    /* 隐私模式：标记写不进去也不影响本次保存 */
+  }
+}
+
 export const DEFAULTS: Prefs = {
   updateSource: '',
   updateBackupSource: '',
@@ -455,6 +497,7 @@ let cache: Prefs | null = null
 /** 仅供测试：清掉内存缓存，让下次 getPrefs() 重新读 localStorage */
 export function __resetPrefsCache(): void {
   cache = null
+  searchThreadsDefaultMigrated = false
 }
 
 function migrate(): void {
@@ -561,6 +604,9 @@ export function getPrefs(): Prefs {
   }
   // 见 migrateDanmakuDefaults：老设备停在旧默认时一次性升级到新默认
   const migratedDmDefaults = migrateDanmakuDefaults(out)
+  // 老版本默认搜索线程 12 → 新默认 20（旧自定义值 4/8/16/24 不受影响）
+  const migratedSearchThreads = migrateSearchThreadsDefault(out)
+  if (migratedSearchThreads) searchThreadsDefaultMigrated = true
   if (!['bar', 'inline', 'off'].includes(out.danmakuHeat)) out.danmakuHeat = 'bar'
   // 倒计时秒数收紧到 3–30
   const delay = Number(out.autoNextDelay)
@@ -585,7 +631,7 @@ export function getPrefs(): Prefs {
   //   主题迁移也一样：raw 里还是 miuix，写回后才是 claude。
   let dirty =
     'wallpaperDim' in raw || (raw as { themeStyle?: unknown }).themeStyle === 'miuix'
-  if (migratedDmDefaults) dirty = true
+  if (migratedDmDefaults || migratedSearchThreads) dirty = true
   // 跳过提示的倒计时：0 = 直接跳，否则 3–15 秒
   const scd = Number(out.skipCountdown)
   if (!Number.isFinite(scd) || scd < 0) out.skipCountdown = 5
@@ -613,7 +659,10 @@ export function savePrefs(
 ): Prefs {
   // external = 来自后端/WebDAV 的合并下发，不是用户在本机改的；
   // 只有本机改动才打「用户选过」标记（见 migrateDanmakuDefaults）
-  if (!opts.external) markDanmakuUserSet(patch)
+  if (!opts.external) {
+    markDanmakuUserSet(patch)
+    markSearchThreadsUserSet(patch)
+  }
   const next = { ...getPrefs(), ...patch }
   cache = next
   try {
