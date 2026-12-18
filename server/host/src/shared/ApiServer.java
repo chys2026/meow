@@ -9482,13 +9482,15 @@ public class ApiServer {
          *   - JVM（docker / PC 插件）：取不到 dalvik 属性，完全不进来
          *   - 64 位 Android（MuMu / 现代盒子）：region space 从 4GB 起，
          *     实测 12 并发 5/5 稳定，没有任何理由压它的并发
-         *   - 32 位 Android：实测 6 源稳定 / 10 源第 2 轮必崩，
-         *     压到 6 才有可用性（否则整个进程被打死，一个源都拿不到）
+         *   - 32 位 Android：真机 .88（极米 Android 9，192MB growthlimit）实测
+         *     6 并发时堆峰值只有 24MB，但 18s 预算内只跑完 41/118 个源、首屏要
+         *     等约 5 秒；将 32 位上限从 6 提到 12，接近默认搜索线程数，仍低于
+         *     memBound（192MB/3/4MB=16），并用实际峰值和连续多轮搜索复测稳定性。
          */
         // is32BitAndroid()：is32Bit() 在 ART 上恒 false，判据从未生效（与串行/节流同源 bug）
         final boolean lowMemDevice = dalvikHeapLimitMB() > 0 && is32BitAndroid();
         if (lowMemDevice) {
-            memBound = Math.min(memBound, 6);
+            memBound = Math.min(memBound, 12);
         }
         /*
          * ★ 用户显式设置优先，memBound 只作兜底。
@@ -9501,7 +9503,7 @@ public class ApiServer {
          * 规则改成：
          *   1. 请求里带了 threads（>0）→ **完全按用户的**
          *   2. 没带 → 用 memBound 兜底（防止老客户端不带参数时按默认 12 冲大设备）
-         *   3. 32 位 Android 例外：设备能力上限 6 优先于用户设置，
+         *   3. 32 位 Android 例外：设备能力上限 12 优先于用户设置，
          *      但通过 searchConcurrencyCapped 暴露"被压低了"，让设置页能提示
          */
         final boolean userSet = req.has("threads") && req.optInt("threads", 0) > 0;
@@ -9529,7 +9531,7 @@ public class ApiServer {
          * 时都会在 GC 后崩），但同机 Fongmi 用 20 线程搜索同配置并不崩，说明
          * "32 位 ART 不能并发"并不成立；硬压成 1 的代价是 97 个源串行、首屏
          * 和完整结果都要慢一个数量级。这里恢复为上面的设备上限（32 位
-         * lowMemDevice 仍被 memBound 压到最多 6 并发，用户设置更低则按用户的），
+         * lowMemDevice 仍被 memBound 压到最多 12 并发，用户设置更低则按用户的），
          * 保留 debug.meow.serial=1 作为异常设备的回退开关。
          */
         if (boolProp("debug.meow.serial")) {

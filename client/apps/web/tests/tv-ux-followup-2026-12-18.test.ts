@@ -99,6 +99,7 @@ describe('搜索并发对齐 Fongmi + 轮次隔离', () => {
     expect(SERVER).not.toContain('is32BitAndroid() && !boolProp("debug.meow.noserial")')
     expect(SERVER).toContain('if (boolProp("debug.meow.serial"))')
     expect(SERVER).toContain('32 位并发模式')
+    expect(SERVER).toContain('memBound = Math.min(memBound, 12)')
   })
 
   it('旧轮收尾不能 drain 新轮队列，新一轮开始时取消旧轮外层 Future', () => {
