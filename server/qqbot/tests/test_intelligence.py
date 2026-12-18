@@ -117,6 +117,15 @@ class AnalyticsTest(unittest.TestCase):
         self.metrics = analytics.MetricsStore(Path(self.tmp.name) / "a.sqlite3")
         self.addCleanup(self.metrics.close)
 
+    def test_reflect_ignores_short_chitchat_off_topic(self):
+        res = analytics.heuristic_reflect(
+            "现在几点了",
+            "现在是 2026年12月18日 10:00，星期五（UTC+8）。",
+            {"status": "agent"},
+        )
+        self.assertNotIn("off_topic", res["issues"])
+        self.assertTrue(res["passed"])
+
     def test_reflect_and_dashboard(self):
         res = analytics.heuristic_reflect(
             "怎么安装应用",

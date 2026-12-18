@@ -75,6 +75,46 @@ class LlmRetryTest(unittest.TestCase):
         self.assertIn("回答可靠", msg["reasoning_content"])
         self.assertFalse(sleep.called)
 
+    def test_short_json_tasks_parse_reasoning_content(self):
+        with patch(
+            "meowbot.llm.chat",
+            return_value={
+                "content": "",
+                "reasoning_content": '{"answer": true, "confidence": 0.8, "reason": "求助"}',
+            },
+        ):
+            gate = llm.classify_auto_question(self.config, "源播放失败怎么办")
+        self.assertTrue(gate["answer"])
+        self.assertEqual(gate["reason"], "求助")
+
+        with patch(
+            "meowbot.llm.chat",
+            return_value={
+                "content": "",
+                "reasoning_content": '{"topic": "源配置", "memory_candidates": []}',
+            },
+        ):
+            merged = llm.consolidate_session(self.config, "用户：源配置读不出来")
+        self.assertEqual(merged["topic"], "源配置")
+
+        with patch(
+            "meowbot.llm.chat",
+            return_value={
+                "content": "",
+                "reasoning_content": '{"title": "源配置讨论", "summary": "排查源读取"}',
+            },
+        ):
+            topic = llm.summarize_topic(self.config, "g1", [{"text": "排查源读取"}])
+        self.assertEqual(topic["title"], "源配置讨论")
+
+    def test_parse_json_prefers_required_key(self):
+        msg = {
+            "content": '示例 {"foo": 1}\n结果：{"answer": false, "confidence": 0.9, "reason": "闲聊"}'
+        }
+        data = llm._parse_json_object(msg, ("answer",))
+        self.assertFalse(data["answer"])
+        self.assertEqual(data["reason"], "闲聊")
+
     def test_judge_parses_json_from_reasoning_content(self):
         msg = {
             "content": "",

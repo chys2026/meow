@@ -903,9 +903,9 @@ code{{background:#0a1017;border:1px solid #212b37;border-radius:4px;padding:1px 
                         "budget_chars": status.settings.value("context_budget_chars")
                         if status.settings is not None else getattr(status.config, "context_budget_chars", 120000),
                         "agent_max_steps": status.settings.value("agent_max_steps")
-                        if status.settings is not None else getattr(status.config, "agent_max_steps", 12),
+                        if status.settings is not None else getattr(status.config, "agent_max_steps", 8),
                         "agent_max_calls": status.settings.value("agent_max_calls")
-                        if status.settings is not None else getattr(status.config, "agent_max_calls", 24),
+                        if status.settings is not None else getattr(status.config, "agent_max_calls", 12),
                         "group_limit": status.settings.value("group_context_limit")
                         if status.settings is not None else getattr(status.config, "group_context_limit", 120),
                     },

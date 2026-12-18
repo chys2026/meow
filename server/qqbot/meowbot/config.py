@@ -190,8 +190,8 @@ class Config:
     code_release_dir: Path = Path("/code/meow-release")
     code_release_repo: str = "upchr/meow"
     # --- 上下文预算 / Agent 循环（1M 模型可用大窗口，但不无脑灌满） ---
-    agent_max_calls: int = 24
-    agent_timeout_sec: int = 120
+    agent_max_calls: int = 12
+    agent_timeout_sec: int = 60
     history_keep: int = 40
     history_summary_msgs: int = 40
     history_summary_chars: int = 240
@@ -285,7 +285,7 @@ class Config:
             llm_timeout=_env_int("MEOW_LLM_TIMEOUT", 60),
             llm_max_tokens=_env_int("MEOW_LLM_MAX_TOKENS", 8000),
             agent_enabled=_env_bool("QQBOT_AGENT_ENABLED", True),
-            agent_max_steps=max(2, _env_int("QQBOT_AGENT_MAX_STEPS", 12)),
+            agent_max_steps=max(2, _env_int("QQBOT_AGENT_MAX_STEPS", 8)),
             admin_openids=admin_openids,
             code_roots=code_roots,
             code_search_public=_env_bool("QQBOT_CODE_SEARCH_PUBLIC", True),
@@ -397,8 +397,8 @@ class Config:
             sandbox_probe_timeout=max(15, _env_int("MEOW_SANDBOX_PROBE_TIMEOUT", 85)),
             code_release_dir=Path(_env("QQBOT_CODE_RELEASE_DIR") or "/code/meow-release"),
             code_release_repo=_env("QQBOT_CODE_RELEASE_REPO", "upchr/meow"),
-            agent_max_calls=max(4, _env_int("QQBOT_AGENT_MAX_CALLS", 24)),
-            agent_timeout_sec=max(15, _env_int("QQBOT_AGENT_TIMEOUT", 120)),
+            agent_max_calls=max(4, _env_int("QQBOT_AGENT_MAX_CALLS", 12)),
+            agent_timeout_sec=max(15, _env_int("QQBOT_AGENT_TIMEOUT", 60)),
             history_keep=max(4, _env_int("QQBOT_HISTORY_KEEP", 40)),
             history_summary_msgs=max(0, _env_int("QQBOT_HISTORY_SUMMARY_MSGS", 40)),
             history_summary_chars=max(80, _env_int("QQBOT_HISTORY_SUMMARY_CHARS", 240)),

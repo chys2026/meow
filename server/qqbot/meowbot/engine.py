@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from . import intents, llm, safety, sourcecheck
@@ -38,6 +39,31 @@ _CONTEXT_REF_RE = re.compile(
     r"(上面|上方|楼上|上一?条|刚才|刚刚|前面说的|前面那条|之前说的|之前那条|"
     r"这条问题|那条问题|这个报错|那个报错|这张图|那张图|这个图|那个图|截图里|他说的|她说的|继续刚才|接着刚才)"
 )
+_IMAGE_REF_RE = re.compile(r"(图|截图|照片|画面)")
+_TIME_QUERY_RE = re.compile(
+    r"(现在几点|现在时间|当前时间|当前日期|今天几号|今天几[月日]|今天日期|"
+    r"今天星期几|今天周几|现在星期几|现在周几|北京时间)"
+)
+
+
+def _tool_cache_key(name: str, raw_args: str) -> tuple[str, str]:
+    """同一轮内相同/近似查询共用缓存键：搜索类忽略空白和大小写差异。"""
+    raw = (raw_args or "").strip()
+    try:
+        parsed = json.loads(raw or "{}")
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and name in (
+        "search_docs", "search_faq", "search_known_issues", "search_code"
+    ):
+        query = parsed.get("query") or parsed.get("q") or parsed.get("keyword")
+        if query is not None:
+            qn = re.sub(r"\s+", "", str(query)).lower()
+            extra = ""
+            if name == "search_code":
+                extra = str(parsed.get("path") or parsed.get("language") or "")
+            return (name, f"q:{qn}|{extra}")
+    return (name, raw)
 
 # 答案缓存：只缓存独立问题（无图、非引用、非追问）。文档索引一变（sig 变化）整批失效。
 ANSWER_CACHE_TTL = 600.0
@@ -839,33 +865,39 @@ class Engine:
         step = 0
         max_steps = max(1, int(self._sv(
             "agent_max_steps", group_openid,
-            getattr(self.config, "agent_max_steps", 12),
-        ) or 12))
+            getattr(self.config, "agent_max_steps", 8),
+        ) or 8))
         if wants_script_reply(session_q):
             # 脚本请求走轻量流程：已有平台档案/文档时一轮查资料、下一轮直接出脚本。
             max_steps = min(max_steps, 2)
         max_calls = max(4, min(
             int(self._sv(
                 "agent_max_calls", group_openid,
-                getattr(self.config, "agent_max_calls", 24),
-            ) or 24),
+                getattr(self.config, "agent_max_calls", 12),
+            ) or 12),
             max_steps * 2,
         ))
         timeout_sec = float(self._sv(
             "agent_timeout_sec", group_openid,
-            getattr(self.config, "agent_timeout_sec", 120),
-        ) or 120)
+            getattr(self.config, "agent_timeout_sec", 60),
+        ) or 60)
         deadline = started + max(15.0, timeout_sec)
+        # 留出最后约 28% 时间给模型基于已有资料收束成最终回答。
+        tool_deadline = started + max(12.0, timeout_sec * 0.72)
         call_counts: dict[tuple[str, str], int] = {}
+        tool_cache: dict[tuple[str, str], ToolResult] = {}
+        seen_sources: set[str] = set()
+        seen_results: set[str] = set()
+        stale_steps = 0
         require_first_tool = (
             (not contexts) and (not images) and (not force_code) and (not hint)
         )
 
         for step in range(max_steps):
-            if step > 0 and time.monotonic() > deadline:
+            if step > 0 and time.monotonic() > tool_deadline:
                 log.info(
-                    "agent 达到单轮超时 %.0fs，提前收束 group=%s steps=%s",
-                    timeout_sec, group_openid, step,
+                    "agent 达到工具时间预算 %.0fs，提前收束 group=%s steps=%s",
+                    timeout_sec * 0.72, group_openid, step,
                 )
                 break
             messages = self._fit_messages(messages, budget_chars)
@@ -887,24 +919,49 @@ class Engine:
             if not batch:
                 break
             messages.append({"role": "assistant", "content": content, "tool_calls": batch})
-            for call in batch:
+            timed_out = False
+            batch_progress = False
+            for idx, call in enumerate(batch):
                 fn = call.get("function") or {}
                 name = str(fn.get("name") or "")
                 raw_args = str(fn.get("arguments") or "")
                 used_tools.append(name)
                 calls_total += 1
                 tool_started = time.monotonic()
+                if time.monotonic() > tool_deadline:
+                    timed_out = True
+                    for rest in batch[idx:]:
+                        rest_id = rest.get("id") or f"call_{calls_total}"
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": rest_id,
+                                "content": "系统提示：本轮工具时间预算已用完，停止调用工具，请基于已获得的资料直接给出最终回答。",
+                            }
+                        )
+                        trace.append(
+                            {
+                                "step": step + 1,
+                                "name": str((rest.get("function") or {}).get("name") or ""),
+                                "args": str((rest.get("function") or {}).get("arguments") or "")[:200],
+                                "ms": int((time.monotonic() - tool_started) * 1000),
+                                "ok": 0,
+                                "sources": [],
+                                "note": "timeout_skipped",
+                            }
+                        )
+                    break
                 call_key = (name, raw_args.strip())
                 call_counts[call_key] = call_counts.get(call_key, 0) + 1
-                if call_counts[call_key] > 2:
+                cache_key = _tool_cache_key(name, raw_args)
+                cached = tool_cache.get(cache_key)
+                if cached is not None:
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.get("id") or f"call_{calls_total}",
-                            "content": (
-                                "系统提示：相同工具和参数本轮已调用过 2 次，结果不会变化。"
-                                "请不要重复调用，换一种办法或基于已有资料直接回答。"
-                            ),
+                            "content": "系统提示：相同工具和参数本轮已调用过，直接复用缓存结果：\n"
+                            + cached.content,
                         }
                     )
                     trace.append(
@@ -913,9 +970,9 @@ class Engine:
                             "name": name,
                             "args": raw_args[:200],
                             "ms": int((time.monotonic() - tool_started) * 1000),
-                            "ok": 0,
+                            "ok": 1,
                             "sources": [],
-                            "note": "duplicate_skipped",
+                            "note": "duplicate_cached",
                         }
                     )
                     continue
@@ -1011,6 +1068,16 @@ class Engine:
                 except Exception as exc:
                     log.warning("agent tool %s 异常：%s", name, type(exc).__name__)
                     result = ToolResult(f"工具执行失败（{type(exc).__name__}）")
+                if name != "ask_user" and result.content and not result.content.startswith("工具执行失败"):
+                    tool_cache[cache_key] = result
+                for source, _title in result.sources:
+                    if source not in seen_sources:
+                        seen_sources.add(source)
+                        batch_progress = True
+                sig = f"{name}:{len(result.content)}:{result.content[:160]}"
+                if sig not in seen_results:
+                    seen_results.add(sig)
+                    batch_progress = True
                 messages.append(
                     {
                         "role": "tool",
@@ -1056,6 +1123,19 @@ class Engine:
                     [s for s, _ in result.sources[:3]], len(result.content),
                 )
 
+            if timed_out:
+                break
+            if batch_progress:
+                stale_steps = 0
+            else:
+                stale_steps += 1
+                if stale_steps >= 2:
+                    log.info(
+                        "agent 连续 %s 轮没有新增资料，提前收束 group=%s steps=%s",
+                        stale_steps, group_openid, step + 1,
+                    )
+                    break
+
         if not reply and any_response:
             messages.append(
                 {
@@ -1067,10 +1147,13 @@ class Engine:
                     ),
                 }
             )
-            if time.monotonic() <= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining >= 5:
                 messages = self._fit_messages(messages, budget_chars)
                 msg = self._agent_chat(
-                    messages, tools=None, tool_choice=None, task="image" if images else "chat"
+                    messages, tools=None, tool_choice=None,
+                    task="image" if images else "chat",
+                    timeout=min(35, max(8, int(remaining))),
                 )
                 reply = (msg or {}).get("content") or ""
             else:
@@ -1107,50 +1190,62 @@ class Engine:
         body, evidence = self._strip_evidence(raw_reply)
         citations = ""
         if evidence is not None:
-            matched, invalid = self._match_evidence(evidence, allowed)
-            if invalid and allowed:
-                # 引用错/编造了资料外来源：给模型一次纠错机会，只允许从本轮来源里选。
-                allowed_list = ", ".join(list(allowed.keys())[:15])
-                fix_messages = list(messages) + [
-                    {"role": "assistant", "content": raw_reply},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"你标注的依据不在本轮资料里：{', '.join(invalid[:5])}。"
-                            f"只能从这些来源路径选：{allowed_list}。"
-                            "请基于这些资料重写最终回答，保持简洁，最后一行只写「依据：路径1, 路径2」。"
-                            "不要提这段纠正说明。"
-                        ),
-                    },
-                ]
-                fix_msg = self._agent_chat(
-                    fix_messages, tools=None, tool_choice=None, task="chat"
-                )
-                fixed = ((fix_msg or {}).get("content") or "").strip()
-                meta["llm_ms"] = int((time.monotonic() - started) * 1000)
-                meta["citation_retry"] = 1
-                if fixed:
-                    new_body, new_evidence = self._strip_evidence(fixed)
-                    if new_evidence:
-                        raw_reply = fixed
-                        body = new_body
-                        evidence = new_evidence
-                        matched, invalid = self._match_evidence(evidence, allowed)
-            if evidence and not invalid and matched:
-                citations = self._citations_from_keys(matched, allowed)
-                meta["evidence"] = matched[:5]
-            elif matched:
-                citations = self._citations_from_keys(matched, allowed)
-                meta["evidence"] = matched[:5]
-                if invalid:
-                    meta["citation_dropped"] = invalid[:5]
+            if not evidence:
+                # 模型明确写「依据：无」：纯闲聊/常识/追问，不再拼检索到的无关参考文档。
+                meta["citation_state"] = "none"
             else:
-                meta["citation_unverified"] = 1
-                citations = (
-                    self._citations(contexts, anchors=anchors)
-                    if contexts
-                    else self._citations_pairs(sources[:2])
-                )
+                matched, invalid = self._match_evidence(evidence, allowed)
+                if invalid and allowed:
+                    # 引用错/编造了资料外来源：给模型一次纠错机会，只允许从本轮来源里选。
+                    allowed_list = ", ".join(list(allowed.keys())[:15])
+                    fix_messages = list(messages) + [
+                        {"role": "assistant", "content": raw_reply},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"你标注的依据不在本轮资料里：{', '.join(invalid[:5])}。"
+                                f"只能从这些来源路径选：{allowed_list}。"
+                                "请基于这些资料重写最终回答，保持简洁，最后一行只写「依据：路径1, 路径2」。"
+                                "不要提这段纠正说明。"
+                            ),
+                        },
+                    ]
+                    fix_msg = self._agent_chat(
+                        fix_messages, tools=None, tool_choice=None, task="chat"
+                    )
+                    fixed = ((fix_msg or {}).get("content") or "").strip()
+                    meta["llm_ms"] = int((time.monotonic() - started) * 1000)
+                    meta["citation_retry"] = 1
+                    if fixed:
+                        new_body, new_evidence = self._strip_evidence(fixed)
+                        if new_evidence is not None:
+                            raw_reply = fixed
+                            body = new_body
+                            evidence = new_evidence
+                            matched, invalid = (
+                                self._match_evidence(evidence, allowed)
+                                if evidence else ([], [])
+                            )
+                if not evidence:
+                    meta["citation_state"] = "none"
+                elif evidence and not invalid and matched:
+                    citations = self._citations_from_keys(matched, allowed)
+                    meta["evidence"] = matched[:5]
+                    meta["citation_state"] = "verified"
+                elif matched:
+                    citations = self._citations_from_keys(matched, allowed)
+                    meta["evidence"] = matched[:5]
+                    meta["citation_state"] = "verified"
+                    if invalid:
+                        meta["citation_dropped"] = invalid[:5]
+                else:
+                    meta["citation_unverified"] = 1
+                    meta["citation_state"] = "invalid"
+                    citations = (
+                        self._citations(contexts, anchors=anchors)
+                        if contexts
+                        else self._citations_pairs(sources[:2])
+                    )
         else:
             citations = (
                 self._citations(contexts, anchors=anchors)
@@ -1314,7 +1409,7 @@ class Engine:
         # question 可能带「（引用…）\n」上下文前缀供模型理解；意图/固定事实/
         # 缓存只看用户当前真正问的那句，避免被引用里的旧链接/旧文本带偏。
         focus_question = (current_question or "").strip() or question
-        images = images or []
+        images = list(images or [])
         meta = {"status": "empty", "hits": 0, "top": "", "llm_ms": 0, "images": len(images)}
 
         if not question:
@@ -1421,8 +1516,22 @@ class Engine:
                         since_minutes=60, limit_messages=30, include_images=True, max_images=8,
                     ) or {}
                     ctx_text = str(snap.get("text") or "").strip()
+                    notes = [str(x) for x in (snap.get("image_notes") or []) if str(x).strip()]
+                    snap_imgs = [str(x) for x in (snap.get("images") or []) if str(x).strip()]
+                    attached = 0
+                    if snap_imgs and not images and _IMAGE_REF_RE.search(focus_question):
+                        attached = min(2, len(snap_imgs))
+                        images.extend(snap_imgs[:attached])
+                        note_text = "；".join(notes[:attached])
+                        pre_notes.append(
+                            "用户在看群里的历史截图；系统已把最近 "
+                            + f"{attached} 张图直接附在本条消息中"
+                            + (f"（顺序对应：{note_text}）" if note_text else "")
+                            + "。请直接看图回答，无需再调用 read_group_context，也不要让用户重发。"
+                        )
+                        meta["auto_context_images"] = attached
+                        meta["images"] = len(images)
                     if ctx_text:
-                        notes = [str(x) for x in (snap.get("image_notes") or []) if str(x).strip()]
                         if notes:
                             ctx_text += "\n\n最近图片：" + "；".join(notes[:8])
                         pre_notes.append(
@@ -1434,6 +1543,19 @@ class Engine:
                         meta["auto_group_context"] = 1
                 except Exception as exc:
                     log.debug("自动读取群上下文失败：%s", type(exc).__name__)
+
+        # 时间/日期类问题只在此类轮次读取容器时钟，不做每轮系统提示注入；
+        # 避免同一问题有时报准、有时说“看不到实时时钟”。
+        if agent_ready and _TIME_QUERY_RE.search(focus_question):
+            now_bj = datetime.now(timezone(timedelta(hours=8)))
+            weekday = "一二三四五六日"[now_bj.weekday()]
+            pre_notes.append(
+                "用户在问当前时间/日期。系统已读取容器时钟：北京时间 "
+                f"{now_bj.strftime('%Y-%m-%d %H:%M')}（星期{weekday}，UTC+8）。"
+                "请直接用这个时间回答，不要调用工具，也不要回答“看不到时钟/报不准”；"
+                "最后一行只写「依据：无」。"
+            )
+            meta["time_precheck"] = 1
 
         self.store.maybe_refresh()
         key = session_key or self.session_key_for(group_openid, member_openid)

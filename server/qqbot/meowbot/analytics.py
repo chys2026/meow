@@ -86,10 +86,13 @@ def heuristic_reflect(question: str, answer: str, meta: dict | None = None) -> d
         citation_state = "invalid"
     else:
         citation_state = "none"
-    q_tokens = _tokens(question)
+    q_text = str(question or "").strip()
+    q_tokens = _tokens(q_text)
     a_tokens = set(_tokens(text))
     overlap = sum(1 for t in q_tokens if t in a_tokens)
-    if question and text and q_tokens and overlap == 0 and len(text) > 30:
+    # 短问题/闲聊（“现在几点了”“推荐源”“你是谁”）天然很难与回答逐词重合，
+    # 不作为答非所问的证据，避免启发式指标大量误报。
+    if q_text and text and q_tokens and overlap == 0 and len(text) > 30 and len(q_text) >= 12:
         issues.append("off_topic")
     passed = (
         bool(text)

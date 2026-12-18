@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import sys
 import tempfile
 import time
@@ -291,6 +292,69 @@ class ModelFirstTest(unittest.TestCase):
             answer = self.engine.answer("g", "u", "看一下上面问题")
         self.assertEqual(answer.meta.get("auto_group_context"), 1)
         self.assertIn("肥猫源站不能读取配置地址", captured["all"])
+
+    def test_explicit_no_evidence_skips_unrelated_citations(self):
+        with patch(
+            "meowbot.engine.llm.chat",
+            return_value={"content": "我是 MeowBot，群里帮大家看猫窝问题的助手。\n依据：无"},
+        ):
+            answer = self.engine.answer("g", "u", "你是谁")
+        self.assertNotIn("参考：", answer.text)
+        self.assertIsNone(answer.meta.get("citation_unverified"))
+        self.assertEqual(answer.meta.get("citation_state"), "none")
+
+    def test_time_question_gets_container_clock_note(self):
+        captured = {}
+
+        def fake_chat(config, messages, **kwargs):
+            captured["all"] = "\n".join(str(m.get("content") or "") for m in messages)
+            return {"content": "现在是北京时间 2026年12月18日 10:00（星期五）。\n依据：无"}
+
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat):
+            answer = self.engine.answer("g", "u", "当前时间")
+        self.assertEqual(answer.meta.get("time_precheck"), 1)
+        self.assertIn("容器时钟", captured["all"])
+        self.assertIn("北京时间", captured["all"])
+
+    def test_context_image_reference_attaches_recent_group_image(self):
+        captured = []
+        self.engine.toolbox.context_provider = lambda *a, **k: {
+            "text": "群友A：[图片]\n管理员：你看这个报错",
+            "images": ["https://example.com/shot.png"],
+            "image_notes": ["报错截图"],
+        }
+
+        def fake_chat(config, messages, **kwargs):
+            captured.append(messages)
+            return {"content": "看到了，截图里是 AppDrama2 被熔断禁用。\n依据：guide/quick-start.md"}
+
+        with patch("meowbot.engine.llm.chat", side_effect=fake_chat):
+            answer = self.engine.answer("g", "u", "看上面截图")
+        self.assertEqual(answer.meta.get("auto_context_images"), 1)
+        self.assertIn("https://example.com/shot.png", json.dumps(captured[-1], ensure_ascii=False))
+
+    def test_duplicate_tool_call_reuses_cached_result(self):
+        def fake_chat(config, messages, **kwargs):
+            return {"content": "电视端播放黑屏先检查线路和日志。\n依据：guide/quick-start.md"}
+
+        first = {
+            "content": "",
+            "tool_calls": [self._call("search_docs", '{"query":"播放黑屏"}', "c1")],
+        }
+        second = {
+            "content": "",
+            "tool_calls": [self._call("search_docs", '{"query":" 播放黑屏 "}', "c2")],
+        }
+        with patch("meowbot.engine.llm.chat", side_effect=[first, second, {"content": "电视端播放黑屏先检查线路和日志。\n依据：guide/quick-start.md"}]), \
+             patch.object(
+                 self.engine.toolbox,
+                 "run",
+                 return_value=ToolResult("播放黑屏排查", sources=[("guide/quick-start.md", "快速开始")]),
+             ) as run:
+            answer = self.engine.answer("g", "u", "为什么电视端播放黑屏")
+        self.assertEqual(run.call_count, 1)
+        trace = answer.meta.get("tool_trace") or []
+        self.assertTrue(any(x.get("note") == "duplicate_cached" for x in trace))
 
     def test_quick_answer_without_links_not_replaced_when_steps_present(self):
         paraphrase = (

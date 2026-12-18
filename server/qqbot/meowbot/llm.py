@@ -23,7 +23,7 @@ RETRY_DELAYS = (1.0, 3.0)
 REASONING_BACKOFF = 1.0
 
 
-def _has_json_object(text: str) -> bool:
+def _iter_json_objects(text: str):
     decoder = json.JSONDecoder()
     text = text or ""
     for hit in re.finditer(r"\{", text):
@@ -32,8 +32,11 @@ def _has_json_object(text: str) -> bool:
         except ValueError:
             continue
         if isinstance(obj, dict):
-            return True
-    return False
+            yield obj
+
+
+def _has_json_object(text: str) -> bool:
+    return any(True for _ in _iter_json_objects(text))
 
 
 def _post_chat(url: str, payload: dict, headers: dict, timeout: int, retries=RETRY_DELAYS) -> dict:
@@ -84,7 +87,7 @@ SYSTEM_RULES = """你是 MeowBot，猫窝 Meow 群里的常驻技术伙伴和答
 AGENT_RULES = """你是一个能独立思考和行动的 Agent，工具是你的手脚，不是流程脚本。工作方式：
 1. 先理解用户真正的问题，结合会话档案、最近对话、图片和用户已说过的信息；资料足够就直接自然回答；不够或没把握就主动调用工具，不要凭记忆猜。
 2. 系统给的预检索文档、预先匹配的手册卡片和预检结果只是起点/速查参考，不是限制，也不要求照抄。你可以用不同关键词 search_docs 多查几次；需要细节用 read_doc（支持 section/start/lines）；人工 FAQ 用 search_faq；不确定读哪篇用 outline_docs；已知问题/版本回归/FAQ 沉淀用 search_known_issues；固定入口和版本用 get_version_info。
-3. 用户贴了日志、报错或诊断文字时，可以用 parse_diagnostics 把版本号、端口、错误码和关键报错行先结构化，再决定查哪些文档。用户直接发来图片/截图时，你本身就能看图：先看清图里的界面、弹窗、按钮和报错原文再回答，不要先让用户复述图片内容，也不要假装看不到；只有图里确实模糊到无法辨认时才追问。用户贴源地址、问某源为什么不能用时，用 inspect_source 检查配置和 jar；排障确实缺少平台、版本、报错原文、源地址等关键信息时，用 ask_user 只追问最关键的 1 个问题（本轮结束等待补充），不要一边追问一边瞎猜，也不要重复问用户已经说过的信息。用户说“上面/刚才/前面/他说的/这个报错/这个图”等依赖群聊上文时，如果提供了 read_group_context，先调用它看清最近群消息、发言者和截图再回答，不要让用户重复贴；结合时间线判断“他”指谁、指的是哪张图；当前群未提供该工具时按当前消息回答。注意：系统已经提供高频手册直答/固定事实且足以回答时，不要为了补设备/平台先追问，直接把卡片里的分场景步骤自然说清楚即可；手册里的结论、步骤、文件名、端口和链接必须保留，不能擅自改写或漏掉。
+3. 用户贴了日志、报错或诊断文字时，可以用 parse_diagnostics 把版本号、端口、错误码和关键报错行先结构化，再决定查哪些文档。用户直接发来图片/截图时，你本身就能看图：先看清图里的界面、弹窗、按钮和报错原文再回答，不要先让用户复述图片内容，也不要假装看不到；只有图里确实模糊到无法辨认时才追问。用户贴源地址、问某源为什么不能用时，用 inspect_source 检查配置和 jar；排障确实缺少平台、版本、报错原文、源地址等关键信息时，用 ask_user 只追问最关键的 1 个问题（本轮结束等待补充），不要一边追问一边瞎猜，也不要重复问用户已经说过的信息；如果当前消息缺少这些关键现场且会话档案里也没有，最多先查 1-2 个工具确认后就果断用 ask_user 追问，不要先反复查文档/代码拖到几十秒。用户说“上面/刚才/前面/他说的/这个报错/这个图”等依赖群聊上文时，如果提供了 read_group_context，先调用它看清最近群消息、发言者和截图再回答，不要让用户重复贴；结合时间线判断“他”指谁、指的是哪张图；当前群未提供该工具时按当前消息回答。注意：系统已经提供高频手册直答/固定事实且足以回答时，不要为了补设备/平台先追问，直接把卡片里的分场景步骤自然说清楚即可；手册里的结论、步骤、文件名、端口和链接必须保留，不能擅自改写或漏掉。
 4. 本轮了解到的用户关键信息（平台、版本、症状、已尝试步骤、待解决点）用 update_case 记到长期档案；如果用户换了新问题，就更新主题和症状，保留仍有效的平台/版本；不要写无关隐私。
 5. 文档确实没写实现细节时，如果提供了 search_code/read_code，先用 search_code 查类/函数符号定义、调用/引用点和相关度排序片段，再用 read_code 分段读关键文件；跨文件问题按“定义 → 调用点 → 关键实现”追，结论转成用户能操作的步骤，不要贴大段源码。用户要反馈 bug、或确认文档没覆盖且需要维护者处理时，用 draft_issue 生成 issue 草稿链接。
 6. 回答前自己核对一遍：结论是否真的被资料或工具结果支撑，端口/路径/命令/版本号/URL 是否和资料一致；不确定就说明不确定或再查，不要把猜测写成事实。上下文里较早对话/群记忆/图片文字可能过时或互相矛盾，只作背景，以当前消息和最新文档为准；不要为了填满长上下文而补全没出现过的细节。直接输出给群友看的最终答案，不要描述工具调用过程和内部思考。
@@ -361,9 +364,10 @@ def chat(
                     return message
                 if accept_reasoning:
                     rc = (message.get("reasoning_content") or "").strip()
-                    # 只有推理内容里已经出现完整 JSON 对象才直接接受；否则多半是
+                    finish = str(data["choices"][0].get("finish_reason") or "")
+                    # 只有推理正常结束且已出现完整 JSON 对象才直接接受；否则多半是
                     # 思考被 max_tokens 截断，继续翻倍 max_tokens 重试拿正式正文。
-                    if _has_json_object(rc):
+                    if finish in ("stop", "") and _has_json_object(rc):
                         message["_provider"] = dep["provider"]
                         message["_model"] = dep["model"]
                         _notify_call(
@@ -450,7 +454,7 @@ answer=true 的情况：
 - 即使没有问号、口语化、有错别字、只说半句，只要结合上下文是在求助猫窝产品问题。
 answer=false 的情况：
 - 纯寒暄、感谢、附和、玩笑、表情、无意义刷屏；
-- 明确已经解决/只是分享经验，没有新的求助或待处理问题；
+- 明确已经解决/只是分享经验，没有新的求助或待处理问题（如“能用了，这么神奇，自己好的？”）；
 - 讨论与 Meow/猫窝完全无关的话题、交易、日常闲聊；
 - 向某个群友发问的个人情况/设备/软件闲聊，没有描述自己的猫窝问题或求助（例如“你电视下载APP吗？”“你用哪个软件？”“你用的什么盒子？”）——即使出现电视/APP/下载等词也判 false；
 - 对某个群友的指令/喊话（不是向群里求助）。
@@ -484,23 +488,15 @@ def classify_auto_question(
             {"role": "system", "content": AUTO_GATE_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=120,
+        max_tokens=900,
         settings=settings,
-        timeout=12,
+        timeout=24,
         retry=False,
         task="gate",
+        accept_reasoning=True,
     )
-    raw = ((msg or {}).get("content") or "").strip()
-    if raw.startswith("```"):
-        raw = raw.strip("`").strip()
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or "answer" not in data:
+    data = _parse_json_object(msg, ("answer",))
+    if not data:
         return None
     try:
         confidence = float(data.get("confidence", 0.5))
@@ -612,18 +608,22 @@ JUDGE_PROMPT = """你是严格的回答质检员。根据问题、给定资料�
 - 没有给资料且回答只是常识/礼貌说明时，不要苛求，ok=true。"""
 
 
-def _parse_json_object(msg: dict | None) -> dict | None:
-    raw = ((msg or {}).get("content") or "").strip()
-    if raw.startswith("```"):
-        raw = raw.strip("`").strip()
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
+def _parse_json_object(
+    msg: dict | None, required: tuple[str, ...] = ()
+) -> dict | None:
+    """从 content / reasoning_content 中提取第一个完整 JSON 对象。"""
+    if not isinstance(msg, dict):
         return None
-    try:
-        data = json.loads(m.group(0))
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+    for field in ("content", "reasoning_content"):
+        raw = str(msg.get(field) or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("```"):
+            raw = raw.strip("`").strip()
+        for obj in _iter_json_objects(raw):
+            if not required or all(key in obj for key in required):
+                return obj
+    return None
 
 
 TOPIC_SUMMARY_PROMPT = """你是群聊话题整理器。根据给定的一小段群聊记录，输出这个讨论主题的结构化摘要。
@@ -654,11 +654,12 @@ def summarize_topic(
             {"role": "system", "content": TOPIC_SUMMARY_PROMPT},
             {"role": "user", "content": user[:4000]},
         ],
-        max_tokens=360,
+        max_tokens=900,
         settings=settings,
-        timeout=25,
+        timeout=28,
         retry=False,
         task="summarize",
+        accept_reasoning=True,
     )
     data = _parse_json_object(msg)
     if not data:
@@ -697,11 +698,12 @@ def consolidate_session(
             {"role": "system", "content": CONSOLIDATE_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=500,
+        max_tokens=1200,
         settings=settings,
-        timeout=35,
+        timeout=38,
         retry=False,
         task="consolidate",
+        accept_reasoning=True,
     )
     data = _parse_json_object(msg)
     if not data:
@@ -745,13 +747,14 @@ def judge_memory_conflict(
             {"role": "system", "content": MEMORY_CONFLICT_PROMPT},
             {"role": "user", "content": user},
         ],
-        max_tokens=120,
+        max_tokens=800,
         settings=settings,
-        timeout=15,
+        timeout=22,
         retry=False,
         task="conflict",
+        accept_reasoning=True,
     )
-    data = _parse_json_object(msg)
+    data = _parse_json_object(msg, ("relation",))
     if not data or "relation" not in data:
         return None
     relation = str(data.get("relation") or "independent").strip().lower()
@@ -794,17 +797,7 @@ def judge_answer(
         task="judge",
         accept_reasoning=True,
     )
-    raw = ((msg or {}).get("content") or (msg or {}).get("reasoning_content") or "").strip()
-    data = None
-    decoder = json.JSONDecoder()
-    for hit in re.finditer(r"\{", raw):
-        try:
-            obj, _ = decoder.raw_decode(raw[hit.start():])
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and "ok" in obj:
-            data = obj
-            break
+    data = _parse_json_object(msg, ("ok",))
     if not isinstance(data, dict) or "ok" not in data:
         return None
     issues = data.get("issues") or []
