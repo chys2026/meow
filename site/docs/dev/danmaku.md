@@ -19,6 +19,13 @@
 - 直取成功时响应 `X-Danmaku-Source` 标 `spider` / `direct`；回退标题链后 `X-Danmaku-Params` 带 `fallback=1` 与查询参数。
 - 合法空 XML 与抓取失败的区分见 §三。
 
+**红果短剧按集直取（1.6.2）**：红果播放地址是内置门面的 `/hongguo/stream?...` 时，前端
+`hongguoDanmaku.ts` 直接把它改写成同参的 `/hongguo/danmaku?...`，并把这份派生的源自带弹幕
+排在通用 `play.danmaku` 之前，保证切集后不会拿上一集或按剧名错配。后端 `/hongguo/danmaku`
+只接受 `sid` + `vid`（可选 `duration`），返回 B 站式 XML 并带 `X-Danmaku-Total`；上游按时间窗
+采样，`X-Danmaku-Total` 为已返回条数而非上游全集累计计数。成功但不带弹幕的合法空 XML 与
+请求失败分开处理，失败再回退原有自动 / 手动弹幕链。
+
 ### 1.2 自动标题搜索链（四个来源）
 
 `DANMAKU_PRIORITY`（`server/host/src/shared/ApiServer.java`）里有四个值：

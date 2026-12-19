@@ -101,11 +101,12 @@ Meow ships no content sources; site configs, spider jars and tokens are prepared
 | 🎡 Park sources | `park:<key>`, top-level `parkSources` | drpy's built-in Park engine for standard-DOM plugins; `index.json` + per-file downloads | [twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park) |
 | 🧬 HGhubX packs | `hgx:<id>`, top-level `hgxSources` | drpy's built-in HGhubX v1 engine, whole-pack JSON (manifest + code) | [zxsos/HGhubX](https://github.com/zxsos/HGhubX) |
 | ⚡ HPP plugins | `hpp:<id>`, top-level `hppSources` | drpy's built-in HPP 1.0 engine, single-file ES modules, supports manifest / plugin directory | [Minireel/HGhub](https://github.com/Minireel/HGhub) (HGhub Plugin Protocol) |
+| 🐱 Cat source packs | `index.js.md5` entry (`index.js` / `index.config.js` + remote bundle alongside) | drpy's built-in Cat source engine in an isolated Node worker; expands into standard sites with home / category / search / detail / play / multi-quality; supported on PC / TV / mobile / fnOS / Docker / iOS (Node runtime required) | [qfw66/xiugou-tv](https://github.com/qfw66/xiugou-tv) (`.js.md5` entry format) |
 | 🍎 Apple CMS direct | `type: 1`, `api` points to a CMS endpoint (`/api.php/provide/vod`) | Backend calls `ac=list/detail` directly; no spider jar needed | [magicblack/maccms10](https://github.com/magicblack/maccms10) |
 | 📦 Multi-repo indexes & source services | `{"urls":[...]}`; static-directory source service | Reading probes every repo and lets you pick one to import; publish `config.all.json` + spider jars + `park-sources/` / `hgx-sources/` / `hpp-sources/`; `config.json` supports image-pack / Base64 wrapping | [Fongmi/TV](https://github.com/Fongmi/TV) `parseDepot` semantics |
 | 📺 Live sources | IPTV m3u / txt, site-aggregated live sources | Managed, refreshed and sorted in Settings | — |
 
-Import entry: `Settings → 搜索与源` (Search & Sources): enter the config URL → Read → Confirm import. For TV local execution, start the on-device gateway under `Settings → 本机执行` or use its quick-import section.
+Import entry: `Settings → 搜索与源` (Search & Sources): enter the config URL → Read → Confirm import. For TV local execution, start the on-device gateway under `Settings → 本机执行` or use its quick-import section. For Cat sources, enter the `.js.md5` URL directly as the config address; no source service is needed (do not enter `index.js`, which is the bootstrap script).
 
 More docs: [Import source pack](https://upchr.github.io/meow/guide/source-pack.html) · [Source pack & config format](https://upchr.github.io/meow/ecosystem/source-format.html) · [Source service](https://upchr.github.io/meow/ecosystem/source-service.html) · [`deploy/source-pack/`](deploy/source-pack/README.md)
 
@@ -196,6 +197,7 @@ The following projects are used only as protocol / contract / interaction refere
 | [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) | Three-level TV back-key semantics, long-press repeat, control-bar visibility |
 | [l429609201/misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server) | Danmaku service protocol comparison |
 | [motao123/webtv](https://github.com/motao123/webtv) | Android client source management, live TV and drpy support comparison |
+| [qfw66/xiugou-tv](https://github.com/qfw66/xiugou-tv) | Cat source `.js.md5` bundle entry format and play / config protocol reference |
 | [Nwflower/Reims-Go](https://github.com/Nwflower/Reims-Go) | macOS virtual build machine setup |
 | [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) | QQ group bot approach (deployed separately, not in this repo) |
 

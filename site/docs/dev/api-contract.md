@@ -226,9 +226,13 @@ Cache-Control: no-store, no-cache, must-revalidate
 - `pendingSites`（字段名不能叫 `pending`：`GET` 的同名字段是后台任务布尔）列出
   未生效站与原因；`jars` 给每条外部 jar 的装载结果；`hint` 在「导入成功但一个站
   都用不了」时给一句可行动的结论。
+- `url` 以 `.js.md5` 结尾时按猫源入口处理：后端调 Node 运行时 `POST /cat/import`
+  展开站点，响应额外带 `catSites`（展开出的猫源站点数），其余 `mode` / `onConflict` /
+  `dryRun` / diff / backup 语义完全一致；这类入口不是 JSON，`index.js` 不能当配置地址。
 
 `GET` 回最近一次摘要；从未导入 → `{"ok":true,"imported":false}`。
-坏 JSON / 缺 url / 非 http(s) → 400；拉取失败 / 非 JSON → 502。
+坏 JSON / 缺 url / 非 http(s) → 400；拉取失败 / 非 JSON → 502；猫源下载 / MD5 校验 /
+bundle 启动失败按同一错误信封返回可读原因（不会写入半截配置）。
 
 ### 2.8 `POST /api/config/depot`（多仓探测）与 `GET`（缓存）
 
@@ -432,6 +436,21 @@ spider 对象经 `normalizePlay` 的结果，**不是** `{ok,data}` 包装：
 `/` 开头 → `origin + uri`，相对路径 → 当前清单目录 + uri，分片基准用**最终** URL。
 `ads`/`rules` 默认关闭，`policy.filterAds=true` 才生效：`ads` 命中 host 丢弃；`rules`
 按条目删时长或正则替换；护栏是「分片清零或删掉超过 50% 时长 → 回退原清单」。
+
+### 5.2.1 `GET /api/cat/proxy`（猫源媒体代理）
+
+```
+/api/cat/proxy?url=http://127.0.0.1%3A<catPort>%2Fspider%2F...
+```
+
+猫源播放出的媒体地址可能指向 Worker 回环端口，本端点把请求转发给本机猫源引擎并透传
+`Range` / `If-Range` / `Accept` / `User-Agent` 与响应头，用于 MP4 拖动与 HLS 分片。
+只允许 `http://127.0.0.1:<port>/spider/...` 或 `http://localhost:<port>/spider/...`：
+其余 host / 协议 / 路径一律 **403**，缺 `url` 或非法 URL **400**，其他方法 **405**，
+猫源运行时未启动 **503**；响应可带 `Content-Range` / `Content-Length` / `Accept-Ranges` /
+`Content-Type` / `Cache-Control` / `ETag` / `Last-Modified`，并带 `Access-Control-Allow-Origin: *`。
+转发到 Node 侧 `/cat/proxy`，连接超时 4s、读超时 60s，不跟随重定向。注意它不是通用代理，
+公网/私网任意地址仍走 `/api/proxy/stream`。
 
 ### 5.3 `GET /api/proxy/image`
 
@@ -659,7 +678,7 @@ id 由我们自己的 `/list` 或 `/search` 生成，不依赖上游临时地址
 | 内容 | GET/POST/DELETE | `/api/lives` |
 | 内容 | POST | `/api/live`、`/api/live/playlist` |
 | 解析 | POST | `/api/parse` |
-| 代理 | GET | `/proxy`、`/api/proxy/stream`、`/api/proxy/image`、`/api/proxy/danmaku`、`/api/proxy/danmaku/search`、`/api/proxy/danmaku/list`、`/api/proxy/danmaku/xml` |
+| 代理 | GET | `/proxy`、`/api/proxy/stream`、`/api/proxy/image`、`/api/proxy/danmaku`、`/api/proxy/danmaku/search`、`/api/proxy/danmaku/list`、`/api/proxy/danmaku/xml`、`/api/cat/proxy` |
 | 代理 | POST | `/api/proxy/danmaku/prefetch`、`/api/proxy/test`（`{"url":"https://…"}`，只回出口类型/状态码/耗时，不回正文；目标限公网 http(s)） |
 | 状态 | GET/POST | `/api/state/progress` |
 | 状态 | GET/POST/PUT/DELETE | `/api/state/favorites` |

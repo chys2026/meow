@@ -28,7 +28,9 @@
   "hosts": [],
   "doh": [],
   "headers": [],
-  "parkSources": "https://example.com/packs/18no/park-sources/"
+  "parkSources": "https://example.com/packs/18no/park-sources/",
+  "hgxSources": "https://example.com/packs/18no/hgx-sources/",
+  "hppSources": "https://example.com/packs/18no/hpp-sources/"
 }
 ```
 
@@ -46,6 +48,8 @@
 | `doh` | | DNS over HTTPS |
 | `headers` | | 默认请求头（Web / PC 扁平表，TV / Fongmi 按 host） |
 | `parkSources` | 否 | 猫窝自定义：Park 源脚本目录（源服务的 `park-sources/`），导入时按目录里的 `index.json` 下载到本地；`park:` 开头的站点靠它取脚本 |
+| `hgxSources` | 否 | 猫窝自定义：HGhubX 源包目录，导入时按 `index.json` 下载并校验，`hgx:` 站点靠它取包 |
+| `hppSources` | 否 | 猫窝自定义：HPP 插件目录（单文件 ES 模块），`hpp:` 站点靠它取脚本 |
 
 ## `spider`
 
@@ -80,7 +84,7 @@
 |---|---|
 | `key` | **必须唯一**；同一个 jar 多个 ext 时要起不同 key（如 `Bili`、`Bili#2`） |
 | `name` | 展示名 |
-| `api` | `csp_XXX` 走 jar；脚本地址（`.js` / `.mjs`，可带 `?v=3`）走 drpy；`park:<key>` 走内置 Park 引擎（脚本由顶层 `parkSources` 提供）；其余 http(s) 当 CMS 直连 |
+| `api` | `csp_XXX` 走 jar；脚本地址（`.js` / `.mjs`，可带 `?v=3`）走 drpy；`.py` / `py:` 走 Python 运行时；`park:<key>` 走内置 Park 引擎；`hgx:<id>` 走 HGhubX 引擎；`hpp:<id>` 走 HPP 引擎；`cat:node` 为猫源导入后生成的站点形态；其余 http(s) 当 CMS 直连 |
 | `type` | CatVod 约定；`1` 表示 CMS 直连，`3` 表示 jar |
 | `ext` | 传给 spider 的扩展参数；drpy 的 `./json/xxx.json` 会按配置文件地址补成绝对 URL |
 | `searchable` | 是否参与聚合搜索 |
@@ -251,6 +255,36 @@ TV / Fongmi 读标准 `Header[]` 结构（按 host 匹配）：
 - `ac=detail` 返回里通常**没有** `vod_play_url` 数组那种结构，播放信息要看具体站实现
 - 多数站**静默忽略** `type_id`：请求分类后要校验返回条目的 `type_id` 是否等于请求值，
   不认就只提供「最新更新」
+
+## 猫源入口（`.js.md5`）
+
+**猫源**（猫爪 / 猫影视 / xiugou-tv 系 Node 整包配置源）不是一份 `config.all.json`，
+导入时直接把入口地址作为配置地址填进「设置 → 搜索与源」即可：
+
+```text
+https://example.com/cat/index.js.md5
+```
+
+入口 URL 必须以 `.js.md5` 结尾。1.6.2 起后端会按约定推导并校验同目录下的文件：
+
+| 地址 | 作用 |
+|---|---|
+| `index.js.md5` | 入口校验文件，内容是 `index.js` 的 MD5 |
+| `index.js` | 引导壳，下载后按 MD5 校验 |
+| `index.config.js.md5` | 配置校验文件，内容是 `index.config.js` 的 MD5 |
+| `index.config.js` | 引导配置，校验后启动猫源 bundle 并读取它的 `/config` |
+
+导入流程复用普通配置源的「读取预览 → 确认导入 → 合并/替换/冲突处理 → 备份」整条链路。
+后端会把猫源 `/config` 里的启用站点展开成标准的 `sites` 表（`api` 为 `cat:node`，
+`key` 自动带 `cat_<源哈希>_` 前缀避免多个猫源互相覆盖）。常见误解：
+
+- **填的是 `.js.md5`，不是 `index.js`**：`index.js` 是引导脚本本体，不是配置入口。
+- 猫源需要 **Node 运行时**（TV 装 Node 模块；PC 先装 Node 再装 drpy；Docker 用 drpy 容器；
+  iOS 走随包 Node payload），QuickJS 不能运行猫源。
+- 首次导入会下载校验索引文件、引导脚本、配置和远程真身 bundle，耗时取决于网络；
+  入口、引导文件或真身域名不可达/被 DNS 拦截时，导入会直接报错而不写入半截配置。
+- 猫源脚本由独立 Worker 加载执行，支持首页、分类、搜索、详情、播放与多清晰度；是否提供
+  弹幕取决于猫源本身，不保证每部片都有。
 
 ## 源服务：一个静态 nginx 目录
 

@@ -76,6 +76,7 @@
 |---|---|---|
 | `.js` / `.mjs` | 端内 Node 里的 drpy | `server/drpy/`（`server.js`/`host.js`/`worker.js`/`lib`）源码已在仓库 |
 | `.py` | 端内 CPython 里的 pyrt | 复用 `server/pyrt/pyrt.py` 的路由/分流/执行逻辑 |
+| 猫源 `.js.md5` | 端内 Node 里的 drpy 猫源引擎（`cat-engine.js` / `cat-worker.js`） | 随 drpy Node 载荷打包；`CATRT_DATA` 指到 `Documents/gateway/catnode`，需 Node 运行时，不能走 QuickJS |
 
 **为什么 iOS 用端内真 Node**：iOS 随包带 Node，直接跑仓库里的 drpy，最接近源站作者预期（`require`、npm 依赖、Buffer、定时器都原生支持）。TV 从 2026-12-11 起也有同一份 drpy（打进 Node 运行时模块的 `node-drpy` 载荷，19342），装模块后默认走 Node；QuickJS 保留为低内存/未装 Node 时的通道，不再是 TV 的唯一实现。两端差别只剩分发形态：iOS 随包，TV 按 ABI 装模块。
 

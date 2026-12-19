@@ -1,6 +1,6 @@
 # TV 运行时模块
 
-TV 端的 `.js` 源与弹幕聚合需要一个 Node 运行时；`.py` 源需要 Python 运行时。
+TV 端的 `.js` 源、猫源、内置红果短剧门面与弹幕聚合需要一个 Node 运行时；`.py` 源需要 Python 运行时。
 它们都**不是**塞进主包的 `.so`，而是独立安装的 APK，由宿主动态加载。
 
 ::: details 为什么必须是独立 APK（开发者）
@@ -26,7 +26,7 @@ new DexClassLoader(moduleApk, odexDir, moduleApk + "!/lib/" + abi, hostLoader)
 
 | 模块 | 作用 | 依赖 |
 |---|---|---|
-| Node 运行时 | 给 drpy 的 `.js` 源提供执行环境 | 无 |
+| Node 运行时 | 给 drpy 的 `.js` 源、猫源引擎与内置红果门面提供执行环境 | 无 |
 | Python 运行时 | 给 `.py` 源提供执行环境（CPython 3.10 + pyrt 载荷，Chaquopy 打包；PC 端 pyrt 才是 3.12） | 无 |
 | 弹幕聚合 | 弹幕源从 1 个变 20+ | Node 运行时 |
 
@@ -34,7 +34,7 @@ Node 模块跑在 `:node` 进程、Python 模块跑在 `:py` 进程（端内网�
 `NodeRuntimeApi` / `PythonRuntimeApi` 接口调用，
 接口只增不改：新增方法给默认实现，或走能力探测（`instanceof` 子接口）。
 
-Node 运行时同时承载弹幕、Park/HGhubX 与 drpy（`.js`）。装了它之后 `.js` 默认走
+Node 运行时同时承载弹幕、Park/HGhubX、猫源与 drpy（`.js`）。装了它之后 `.js` 默认走
 Node（与 PC 同一套 drpy，支持 `import` / npm 包）；设置 →「运行时模块」里会出现
 「`.js` 引擎」选项，可切 QuickJS 省内存，需要模块系统的源仍会自动用 Node。
 未装或未运行时 `.js` 走端内 QuickJS（能力较少，复杂源会提示装 Node）。

@@ -101,11 +101,12 @@
 | 🎡 Park 源 | `park:<key>`，顶层 `parkSources` | drpy 内置 Park 引擎，标准 DOM 插件；`index.json` + 逐文件下载 | [twobirdsfly/Hentai-Park](https://github.com/twobirdsfly/Hentai-Park) |
 | 🧬 HGhubX 源包 | `hgx:<id>`，顶层 `hgxSources` | drpy 内置 HGhubX v1 引擎，整包 JSON（manifest + code） | [zxsos/HGhubX](https://github.com/zxsos/HGhubX) |
 | ⚡ HPP 插件源 | `hpp:<id>`，顶层 `hppSources` | drpy 内置 HPP 1.0 引擎，单文件 ES 模块，支持 manifest / 插件目录 | [Minireel/HGhub](https://github.com/Minireel/HGhub)（HGhub Plugin Protocol） |
+| 🐱 猫源整包配置 | `index.js.md5` 入口（同目录 `index.js` / `index.config.js` + 远程真身 bundle） | drpy 内置猫源引擎，Node Worker 隔离执行；导入后展开为标准站点，支持首页 / 分类 / 搜索 / 详情 / 播放 / 多清晰度；电脑 / 电视 / 手机 / 飞牛 / Docker / iOS 全端适配（需 Node 运行时） | [qfw66/xiugou-tv](https://github.com/qfw66/xiugou-tv)（`.js.md5` 入口形态） |
 | 🍎 苹果CMS 直连 | `type: 1`，`api` 指向 CMS 接口（`/api.php/provide/vod`） | 后端按 `ac=list/detail` 直拉，不需要爬虫包 | [magicblack/maccms10](https://github.com/magicblack/maccms10) |
 | 📦 多仓索引与源服务 | `{"urls":[...]}`；静态目录源服务 | 读取时探测各仓、选一个导入；可发布 `config.all.json` + 爬虫包 + `park-sources/` / `hgx-sources/` / `hpp-sources/`；`config.json` 支持图片包 / Base64 伪装 | [Fongmi/TV](https://github.com/Fongmi/TV) 的 `parseDepot` 语义 |
 | 📺 直播源 | IPTV m3u / txt、站点聚合直播 | 设置页统一维护、刷新和排序 | — |
 
-导入入口：`设置 →「搜索与源」` 填配置地址 → 读取 → 确认导入；TV 本机执行先在 `设置 →「本机执行」` 启动本机网关或使用折叠的快捷导入。
+导入入口：`设置 →「搜索与源」` 填配置地址 → 读取 → 确认导入；TV 本机执行先在 `设置 →「本机执行」` 启动本机网关或使用折叠的快捷导入。猫源直接把 `.js.md5` 入口填在配置地址即可，不需要源服务；不要填 `index.js`（那是引导脚本）。
 
 更多文档：[导入源包](https://upchr.github.io/meow/guide/source-pack.html) · [源包与配置格式](https://upchr.github.io/meow/ecosystem/source-format.html) · [源服务镜像](https://upchr.github.io/meow/ecosystem/source-service.html) · [`deploy/source-pack/`](deploy/source-pack/README.md)
 
@@ -196,6 +197,7 @@ cd client && pnpm install && pnpm dev
 | [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) | TV 返回键三层语义、长按连发、控制条显隐 |
 | [l429609201/misaka_danmu_server](https://github.com/l429609201/misaka_danmu_server) | 弹幕服务协议差异对比 |
 | [motao123/webtv](https://github.com/motao123/webtv) | Android 客户端源管理、直播、drpy 支持机制对照 |
+| [qfw66/xiugou-tv](https://github.com/qfw66/xiugou-tv) | 猫源 `.js.md5` 整包配置入口形态与播放 / 配置协议参考 |
 | [Nwflower/Reims-Go](https://github.com/Nwflower/Reims-Go) | macOS 虚拟构建机方案 |
 | [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) | QQ 群答疑 bot 方案（bot 独立部署，不入库） |
 

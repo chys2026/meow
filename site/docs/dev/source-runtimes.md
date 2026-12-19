@@ -85,6 +85,9 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 
 ### 1.3 前缀：`hgx:`（HGhubX v1）与 `hpp:`（HPP）
 
+（1.6.2 起新增猫源形态：不占用顶层配置字段，也没有 `cat:` 前缀写在配置里；导入 `.js.md5`
+入口后由后端展开成 `api: cat:node` 的标准站点，详见 §十二。）
+
 `hgx:` = HGhubX v1 源包（`{schemaVersion,manifest,code}`，单包一源），引擎文件
 `hgx-engine.js` / `hgx-host.js`，源目录 `hgx-sources`，配置字段 `hgxSources`，
 移动端地址键 `hgxRuntimeAddr`。
@@ -107,12 +110,12 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 | 1  | 站点名命中 `NativeSources` | 宿主内置源（豆瓣等）                                                              |
 | 2  | Guard 加密源             | `Jars.forwardGuard` → companion 进程                                      |
 | 3  | `api` 是 http 且不是脚本    | `CmsSource`（苹果 CMS 直连）                                                  |
-| 4  | `isScriptApi(api)`    | `callScriptRuntime` → `jsRuntime` / `pyRuntimeAddr` / `parkRuntimeAddr` / `drpyRuntimeAddr` |
+| 4  | `isScriptApi(api)`    | `callScriptRuntime` → `jsRuntime` / `pyRuntimeAddr` / `parkRuntimeAddr` / `hgxRuntimeAddr` / `cat:`（Node 猫源引擎） |
 | 5  | 其余（`csp_XXX`）         | spider jar 反射 `crawler.Spider`                                          |
 
-`isScriptApi()` 已认 `.js/.mjs/js:/node:/py:/park:/hgx:`（后两个 2026-12-11 补齐），
-
-`hgx:` 必须加在同一处，否则会掉到第 5 步被当成站点名反射，报 `ClassNotFoundException`。
+`isScriptApi()` 已认 `.js/.mjs/js:/node:/py:/park:/hgx:/hpp:/cat:`（`hgx:` / `hpp:` 2026-12-11 补齐，
+`cat:` 2026-12-19 随 1.6.2 补齐）；`hgx:`、`hpp:`、`cat:` 必须留在同一处，否则会掉到第 5 步被当成
+站点名反射，报 `ClassNotFoundException`。
 
 ### 2.2 端 × 源类型
 
@@ -126,6 +129,7 @@ HGhubX 的源是**命令式 JS**（有分支、循环、二次请求、DOM、KV 
 | drpy 规则 `.js` | ✅ Node worker              | ✅ QuickJS / node 载荷 drpy（装 Node 后默认 Node） | ✅ Node payload          |
 | Park 源        | ✅ drpy 内置引擎                | ✅ node 载荷 `park-server`（19332） | ✅ 同载荷                   |
 | `.py` 源       | ✅ pyrt                     | ✅ tv-python 模块（19351+）         | ✅ 内嵌 CPython            |
+| 猫源 `.js.md5` | ✅ drpy 猫源引擎（Node Worker） | ✅ Node 载荷（x86_64 同包）+ 端内网关 | ✅ drpy 载荷（Node） |
 | HGhubX 源包     | ✅ drpy 第三引擎（`hgx-engine.js`） | ✅ node 载荷 19332（与 Park 同端口） | ✅ drpy 载荷               |
 
 > **TV 的 `.js` 有两条通道**（2026-12-11 起）：
@@ -592,7 +596,7 @@ node 模块）。
 | 层 | 文件 / 符号 | 说明 |
 | --- | --- | --- |
 | 上游内核 | `server/drpy/hongguo/**`（23 文件）+ `UPSTREAM.md` | 零第三方依赖，只用 Node 内置模块；无 `child_process`。补丁：`core/keystore.js` 的 `KEYS_FILE` 认 `HONGGUO_DATA_DIR`；`util/http.js` 新增流式下载 `downloadToFile`（不把整集缓冲进堆）；`core/mp4.js` 新增 `decryptTrackCoop` / 异步协作式 `stripEncryption`（分块拷贝 + 每 ~6ms 让出事件循环 + AbortSignal）；`service/stream.js` 接流式落盘、协作解密/减壳、abort 清理半成品 |
-| 门面 | `server/drpy/hongguo-cms.js`；`server.js` 在 POST 分发前调用 | `GET /hongguo/cms`（`ac=list/detail` + `wd`）、`GET /hongguo/stream?vid=&quality=`（Range/206/416）、`GET /hongguo/health`（轻量：不 ensureCore/不碰 keystore/不注册设备，只回报 `coreLoaded/version/busy`）；不校验 `DRPY_TOKEN`（只读、只收 `vid` 不收任意 URL，与 `/health` 同级公开面） |
+| 门面 | `server/drpy/hongguo-cms.js`；`server.js` 在 POST 分发前调用 | `GET /hongguo/cms`（`ac=list/detail` + `wd`）、`GET /hongguo/stream?vid=&quality=&sid=&duration=`（Range/206/416）、`GET /hongguo/danmaku?sid=&vid=&duration=`（1.6.2：B 站式 XML，`X-Danmaku-Total` 为已返回条数）、`GET /hongguo/health`（轻量：不 ensureCore/不碰 keystore/不注册设备，只回报 `coreLoaded/version/busy`）；不校验 `DRPY_TOKEN`（只读、只收 `vid` 不收任意 URL，与 `/health` 同级公开面） |
 | 流保护（P0） | `hongguo-cms.js` 顶部串流任务池 | 同 `vid|quality` 单飞共享任务；新任务按 `HONGGUO_STREAM_CONCURRENCY`（默认 1，1..4）限流；排队上限 `HONGGUO_STREAM_QUEUE_MAX`（默认 4，0..32），满则 503 + `Retry-After: 2`；同一任务全部等待者断开（换集/退出）才 Abort 上游下载/解密并清理半成品；落盘后 Range 只读盘 |
 | 后端路由 | `ApiServer.java`：`BUILTIN_CMS`（`红果→/hongguo/cms`）、`isBuiltinCmsSite()` / `builtinCmsBase()` | 无配置 override 时 `sitesJson` 输出 `api:"builtin:hongguo"`；`siteVisible/siteImplemented` 恒真；`callInner` 把 `directApi` 指到 Node 运行时，缺 Node 时回可操作提示；`sitesJson` 稳定排序 **豆瓣→内置源（红果）→其余**；前端 `stores/app.ts` `sortedSites` 同样把内置源固定紧跟豆瓣第二（导入多源/包排序后也不变） |
 | SSRF 与超时 | `ApiServer.java`：`isRuntimeOwnUrl()`、`handleStreamInner()`、`handleTranscode()`；`CmsSource.invoke(...,readMs)` + `READ_MS_OVERRIDE` | 仅对「scheme+host+port 精确等于运行时基址且路径以 `/hongguo/` 开头」的 URL 放行回环（不放行 drpy 其他回环端点）；运行时自有流首包等头 300s、正文 120s；`CmsSource.READ_MS` 恢复 6s，仅内置源经重载按调用传 `BUILTIN_CMS_READ_MS=15s`（不拖慢普通采集站） |
@@ -629,4 +633,58 @@ node 模块）。
 * TV 踩坑（已修）：启动预热 `siteKeysForWarmup` 把内置红果也拿去 `instance()`，
   导致 `/api/sites` 被标 `unsupported`（`cannot load spider 红果`）。现在
   `siteKeysForWarmup` / `warmInstance` / `computeUnsupportedReasons` 均跳过内置源。
-  iOS 真机尚未逐端验证。
+
+### 11.3 按集弹幕（1.6.2，2026-12-19）
+
+* 门面新增 `GET /hongguo/danmaku?sid=<seriesId>&vid=<videoId>&duration=<ms>`：校验 `sid`/`vid`
+  为 10–30 位数字，`duration` 缺省时按 `sid` 用 `Client.getEpisodes` 反查本集时长，再调
+  `Client.fetchAllDanmaku(sid, vid, durationMs)` 拼成 B 站式 XML；响应头 `X-Danmaku-Total`
+  写本次实际返回条数（上游时间窗只是采样页，不能把上游 `danmaku_count` 全集累计值当条数）。
+  缺参/参数非法 400，上游失败 502；成功但无弹幕返回合法空 XML（200）。
+* `detail` 拼出的 `/hongguo/stream` 地址追加 `sid` 与本集 `duration`（毫秒）；前端
+  `client/apps/web/src/utils/hongguoDanmaku.ts` 的 `hongguoDanmakuUrlFromPlayUrl` 只识别
+  `/hongguo/stream`（支持绝对 URL 与带 base 的相对 URL），同参改写成 `/hongguo/danmaku`；
+  `resolveDirectDanmakuTarget` 把红果派生目标排在通用 `play.danmaku` 之前，`PlayView.vue`
+  在切集/回看时按当前集重新派生，不会串集。
+* 前端单测 `client/apps/web/tests/hongguo-danmaku-url.test.ts` 覆盖 URL 派生与优先级（7 条用例）；
+  `server/drpy` 离线金标仍为 31 条（`npm test` 通过）。
+* `.76` / `.77` TV 真机：`/hongguo/danmaku?sid=...&vid=...` 返回 200 XML（第三测试剧目 105 条），
+  红果搜索/详情/播放无回归；iOS 真机尚未逐端验证。
+
+## 十二、猫源 `.js.md5` Node 整包配置源（1.6.2，2026-12-19）
+
+### 12.1 结论与边界
+
+猫源（Fongmi / 猫影视 / 猫爪 / xiugou-tv 系）不是一份 `config.all.json`，而是**单个
+`.js.md5` 入口**：`index.js.md5` → 校验 `index.js`（引导壳）→ 校验 `index.config.js`
+→ 引导壳启动远程真身 bundle → 读取 bundle 的 `/config` 展开站点。实现**不新增 sidecar、
+不加新端口**，作为 drpy 内置引擎（`cat-engine.js` + `cat-worker.js`）随现有 Node 运行时
+发布；入口复用「设置 → 搜索与源」配置地址，导入预览 / 合并 / 冲突 / 备份语义不变。
+
+### 12.2 落点
+
+| 层 | 文件 / 符号 | 说明 |
+| --- | --- | --- |
+| 引擎 | `server/drpy/cat-engine.js`、`server/drpy/cat-worker.js` | `importSource(url)` 下载校验并读 `/config`；每个源版本一个 `worker_threads` Worker，只监听 `127.0.0.1` 随机端口；`home/category/search/detail/play` 映射为 bundle HTTP 路由；profile 持久化在 `CATRT_DATA/sources/<id>/state/` |
+| 配置展开 | `cat-engine.js` `buildCatConfigDoc` / `ApiServer.java` | 站点 `api` 统一为 `cat:node`，`key` 前缀 `cat_<sha256(entryUrl)[:12]>_`；`ext` 携带 `{bundleUrl,md5,configMd5,route,siteExt}`；源没有配置页时附加 `@settings`「猫源配置中心」伪站点 |
+| 宿主分派 | `ApiServer.java` `isScriptApi()` / `callScriptRuntime()` / `catRuntimeAddr()` / `isCatSourceUrl()` / `handleCatProxy()` | `cat:` 走 Node 猫源运行时（优先 `drpyRuntimeAddr`，回落非 QuickJS 的 `jsRuntime` → `hgxRuntimeAddr` → `parkRuntimeAddr`）；`/api/config/import` 与探测端点识别 `.js.md5` 入口；`/api/cat/proxy` 只允许回环 `http://127.0.0.1:<port>/spider/...`，透传 Range / If-Range / Accept / User-Agent |
+| 导入/代理路由 | `server/drpy/server.js`、`park-server.js` | `POST /cat/import` 供后端预览/导入；`GET /cat/proxy` 同源转发媒体；drpy 不可用时回落到 19332 同载荷 |
+| 容量与超时 | `CATRT_DATA`（默认系统临时目录 `meow-catnode`，各端显式注入） | `CATRT_MAX_SOURCES` 默认 2（按最近使用淘汰，淘汰时 terminate Worker）；`CATRT_BOOT_TIMEOUT_MS` 90s、`CATRT_ACTION_TIMEOUT_MS` 6.5s、`CATRT_IMPORT_TIMEOUT_MS` 30s；脚本单文件上限 12 MiB、配置 4 MiB；bundle 单次响应上限 24 MiB |
+| 安全与隔离 | `cat-worker.js` | Worker 屏蔽 bundle 的 console 输出、强制其内部 `net.Server.listen` 只绑 `127.0.0.1` 随机端口；cwd/网卡按源 id 隔离；响应超限/非 JSON/HTTP 非 2xx 转可读错误，不会把半截配置写入 `config.sites.json` |
+| 各端打包 | `deploy/payloads/drpy.json`、`deploy/payloads/park.json`、`client/apps/tv/build-drpy-payload.ps1`、`build-park-payload.ps1`、`client/apps/ios/scripts/prepare-drpy-payload.sh`、`server/build-plugin-drpy.ps1`、`Dockerfile.drpy` | `*-engine.js` / `*-worker.js` 随 drpy 与 park 载荷打包（TV 与 iOS 的 Node 载荷均含 `cat-engine.js` + `cat-worker.js`）；`drpy.manifest.json` 0.2.3；PC 插件写 `CATRT_DATA={appData}/data/catnode` |
+| 数据目录 | 各端注入 `CATRT_DATA` | PC：`{appData}/data/catnode`；Docker：`/data/catnode`（compose 挂卷）；TV：`files/gateway/catnode`；iOS：`Documents/gateway/catnode` |
+| 测试与实测 | `server/drpy` 现有测试 + 1.6.2 真机验收 | 未单列猫源离线金标；`.76` MuMu TV（1.6.2 / Node 18.20.4.602）实测：预览 95 个猫源站点、合并导入 1.07s、总站点 44→139；`manjuhongguo` 搜索 5 条 / 详情 122 集 / 播放 5 个清晰度；`/api/cat/proxy` Range 206；TV WebView `readyState=4` 出画，升级 Node 602 后复验通过；原有 44 站与 `Douban` / `红果` 无回归 |
+
+### 12.3 实测注意事项
+
+* `.76` / `.77` 对测试猫源域名的 DNS 解析失败（`getaddrinfo ENOTFOUND`），主机可解析且
+  真实入口 4 个文件与同内容 HTTP 镜像 MD5 一致；这只说明设备 DNS/网络限制，不代表引擎绕过
+  了网络可达性要求。真实用户遇到时应检查网络 / DNS / 代理，失败时导入不会写入半截配置。
+* 猫源 `/config` 里未启用的站点会被跳过；多个猫源同时导入时 `cat_` 前缀避免站点 key 冲突。
+* 同一 Node 进程最多同时常驻 `CATRT_MAX_SOURCES` 个猫源版本，切站或搜索大量猫源时其余源按
+  LRU 退出，下次访问需重新启动 Worker（首次启动可能等待数百毫秒到数秒）。
+
+### 12.4 相邻文档
+
+* [配置系统](./config-system.md) · [API 契约](./api-contract.md) · [架构](./architecture.md)
+* [数据与状态](./data-state.md) · [Docker 部署](./docker.md) · [TV 接入](./tv-integration.md) · [iOS 运行时](./ios-runtime.md)

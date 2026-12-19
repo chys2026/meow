@@ -106,6 +106,16 @@ iPhone / iPad 的问题见 [iPhone / iPad 装不上 / 签名失败 / 打开黑�
 6. **加固版（加密源）版本不够**：带 `.so` 本地库的加固版从 **1.2.22** 起在电脑 / Docker / 飞牛 / 电视上能加载；
    iOS 从 **1.5.12** 起支持 AArch64 加固包（纯 ARM32 壳包、guard 站点转发仍不行）；旧版只有电视能用
 
+### 猫源导入失败 / 提示需要 Node 运行时
+
+先核对三件事：
+
+1. **地址填的是 `.js.md5` 入口**：例如 `https://example.com/cat/index.js.md5`，不是同目录的 `index.js`（那是引导脚本，按普通配置读取会失败）；
+2. **Node 运行时已安装并运行**：猫源引擎跑在 Node 里，QuickJS 不能替代；TV 去「设置 → 运行时模块」装 Node，PC 先装 Node 再装 drpy，Docker 用 drpy 容器；
+3. **运行环境能解析并访问猫源域名**：导入时会依次下载校验 `index.js.md5`、`index.js`、`index.config.js.md5`、`index.config.js` 以及远程真身 bundle；报 `getaddrinfo ENOTFOUND` / 超时说明当前网络或 DNS 解析不了入口，先检查设备网络、代理或安全 DNS 后重试。
+
+猫源脚本或 `.md5` 校验失败会拒绝导入，不会写入半截配置；猫源不提供弹幕是正常情况，可在播放页手动搜弹幕或回退自动弹幕。
+
 ### 报 `ClassNotFoundException` / `NoClassDefFoundError`
 
 看到这种英文报错不用懂细节，按两种情形处理：
@@ -375,7 +385,8 @@ NAS 防火墙可能拦了出站端口，见 [源返回空 / 直播黑屏](#源�
 ### 一直「正在加载」
 
 配置地址电视能不能访问；换手机热点验证一次。TV 本机执行只收 `csp_` + dex 的站点，
-`.js` 源装 Node 运行时后可本机跑（默认 Node，低内存可切 QuickJS），CMS 直连站要走后端。
+`.js` 源装 Node 运行时后可本机跑（默认 Node，低内存可切 QuickJS）；猫源 `.js.md5` 也要装
+Node 运行时；CMS 直连站要走后端。
 
 ### 能搜不能播
 

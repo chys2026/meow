@@ -281,7 +281,8 @@ A 组只在宿主生效（镜像 tag、端口、绑定地址），B 组会传进
 走会让**新机器 / 清过镜像的机器** `up` 时报 `manifest unknown`；老机器因本地已有旧镜像
 照常能跑，开发机上基本发现不了。默认值必须是远端真实存在的 tag；升级 drpy 要同时改
 compose 兜底与 `.env.example`。容器内的 `MEOW_DATA=/data`、`MEOW_PORT=9979`、
-`DANMU_API_PORT=9321`、`DRPY_PORT=9330` 是固定值，不暴露给 `.env`。
+`DANMU_API_PORT=9321`、`DRPY_PORT=9330` 是固定值，不暴露给 `.env`；drpy 容器另固定
+`CATRT_DATA=/data/catnode`（猫源 bundle 缓存与独立 profile）。
 
 ### 4.3 四种典型配置
 
@@ -294,7 +295,7 @@ apiserver danmu_api`。**D 只前端**：`MEOW_APISERVER` 指向远端后 `up -d
 
 | 宿主路径 | 容器路径 | 内容 | 删了会怎样 |
 |---|---|---|---|
-| `./data/` | `/data` | `policy.json`（弹幕/DNS/WebDAV/令牌）、`config.sites.json`、`jars/converted/`、缓存 | 设置全丢；配置由 ENTRYPOINT 重新播种成空壳 |
+| `./data/` | `/data` | `policy.json`（弹幕/DNS/WebDAV/令牌）、`config.sites.json`、`jars/converted/`、缓存、`catnode/` | 设置全丢；配置由 ENTRYPOINT 重新播种成空壳；猫源缓存可重新导入 |
 | `./data/danmu/` | `/app/config` | `.env`（首次由上游镜像生成） | 回到默认配置，UI 令牌重置 |
 
 两者都是 **bind mount**，容器重建不影响。备份 `tar czf meow-data-$(date +%F).tar.gz data/`；
@@ -310,6 +311,8 @@ apiserver danmu_api`。**D 只前端**：`MEOW_APISERVER` 指向远端后 `up -d
    勾选「用这份配置的顶层 spider 覆盖本地」（API 传 `replaceSpider:true`）。
 3. JVM 没有 `spiderJvm` 时，`Dex2Jvm` 在导入期把 dex 转成 class 并缓存到
    `/data/jars/converted/`。升级后旧配置里的 dex 站点需**重新导入一次**触发转换。
+4. 猫源入口（`.js.md5`）同样在「配置地址」里填写，不需要源服务；它由 drpy 容器的
+   Node 猫源引擎展开并缓存到 `/data/catnode/`，依赖 `MEOW_JS_RUNTIME` 可达。
 
 私有全量构建要内置 class jar：放到 `server/host/libs/spider.jar` 再 build，或用
 compose 里那段注释掉的 bind mount。**文件必须存在**——Docker 遇到不存在的 bind 源

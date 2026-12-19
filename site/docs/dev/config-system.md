@@ -55,6 +55,7 @@ data/
   park-sources/         Park 源脚本（导入期按 parkSources 下载）
   hgx-sources/          HGhubX 源包（导入期按 hgxSources 下载）
   hpp-sources/          HPP 插件（导入期按 hppSources 下载，单文件 ES 模块）
+  catnode/              猫源 bundle 缓存 / 独立 profile（`CATRT_DATA`，由各端显式指向，可重新下载）
 ```
 
 配置顶层的两个"源脚本跟源链走"字段（与 `sites` 同级）：
@@ -77,6 +78,12 @@ data/
 ```
 
 四端实际位置见 [数据与状态](./data-state.md)。
+
+猫源不是顶层 JSON 字段，而是一个以 `.js.md5` 结尾的配置入口地址：`POST /api/config/import`
+（以及读取预览）识别它后调用 Node 运行时 `POST /cat/import`，把 bundle 的 `/config` 展开成
+标准 `sites`（`api: cat:node`、`key` 前缀 `cat_<入口 sha256 前 12 位>_`、`ext` 保存来源与路由），
+再走现有预览 / 合并 / 冲突 / 备份流程；bundle 缓存与各源 profile 落在 `CATRT_DATA`（默认数据目录下的
+`catnode/`）。详见 [源运行时矩阵 · 第十二节](./source-runtimes.md#十二猫源-jsmd5-node-整包配置源-1622026-12-19)。
 
 ## 四、jar 加载：`spider` 与 `spiderJvm`
 
@@ -162,6 +169,9 @@ TV 端有 DexClassLoader 钩子，重复安装会把钩子顶掉，导致 jar �
 
 ## 五、站点分派：四条路，顺序即正确性
 
+> 猫源 `.js.md5` 入口在进入本表前先由导入器展开成 `api: cat:node` 的普通站点；
+> 运行时始终按 Node 猫源引擎执行，不会落到 QuickJS 或 CMS 分支。
+
 配置里每个站点的 `api` 决定走哪条路：
 
 | `api` 形态 | 走哪 | 实现位置 |
@@ -172,6 +182,7 @@ TV 端有 DexClassLoader 钩子，重复安装会把钩子顶掉，导致 jar �
 | `park:<key>` | drpy 内置 Park 引擎 | `parkRuntimeAddr`（移动端 19332），未配回落 `jsRuntime` |
 | `hgx:<manifest.id>` | drpy 内置 HGhubX 引擎 | `hgxRuntimeAddr`（移动端 19332），未配回落 `jsRuntime` |
 | `hpp:<meta.id>` | drpy 内置 HPP 引擎（HGhub Plugin Protocol） | 与 `hgx:` 同一份回落：`hgxRuntimeAddr`（19332）→ `drpyRuntimeAddr` → `jsRuntime` |
+| `cat:node` | 猫源引擎（`.js.md5` 展开的站点） | `catRuntimeAddr()`：`drpyRuntimeAddr` → 非 QuickJS `jsRuntime` → `hgxRuntimeAddr` → `parkRuntimeAddr`（均须 Node；不可回落 QuickJS） |
 | 以 `.py` 结尾、`py:` 开头 | 脚本运行时（PY） | 优先 `policy.json` 的 `pyRuntimeAddr`，未配才回落 `jsRuntime` |
 | 其余（`csp_XXX`） | spider jar（反射 `crawler.Spider`） | `call()` 的 jar 分支 |
 

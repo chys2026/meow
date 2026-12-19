@@ -82,7 +82,7 @@ Fongmi（客户端内 DexClassLoader）与 zyfun（客户端内解释适配器�
 └───────────────────────────┬───────────────────────────────────────┘
 ┌───────────────────────────┴───────────────────────────────────────┐
 │  L1 执行层（按 api 形态分派，顺序敏感）                                │
-│  Java jar(csp_*) │ drpy(.js/.py) │ 苹果CMS 直连 │ 宿主原生源          │
+│  Java jar(csp_*) │ drpy(.js/.py/内置引擎) │ 苹果CMS 直连 │ 宿主原生源 │
 └───────────────────────────────────────────────────────────────────┘
 ```
 
@@ -98,7 +98,7 @@ Fongmi（客户端内 DexClassLoader）与 zyfun（客户端内解释适配器�
 
 | 层 | 职责 | 实际实现 | 禁止 |
 |---|---|---|---|
-| **L1 执行层** | 把源站数据转成 CatVod JSON | jar 类（`csp_*`）、drpy（外部 Node）、`sources/CmsSource`、`sources/NativeSource` | 不碰 UI、不碰配置解析 |
+| **L1 执行层** | 把源站数据转成 CatVod JSON | jar 类（`csp_*`）、drpy（外部 Node，含 `.js`、`.py` 转发与 Park / HGhubX / HPP / 猫源引擎）、`sources/CmsSource`、`sources/NativeSource` | 不碰 UI、不碰配置解析 |
 | **L2 内核层** | 注册、分派、归一化、代理路由 | `ApiServer` + `routes/` + `core/` + `sources/` | 不直接拼 UI 形状 |
 | **L3 出口层** | 按消费者习惯转换形状 | `/config.json`、`/api/*`、`/api/state/*` | 不含业务逻辑 |
 | **L4 渲染层** | UI、播放器、交互 | TV / PC / Web 三套 | 不直连源站 |
@@ -217,7 +217,7 @@ SITES : key → 展示名     API : key → api（csp_Xxx / xxx.js / http 地址
 |---|---|---|---|
 | 1 | 站点名在 `NativeSources` | `NativeSources.invoke` | 同名站只能有一个实现者。放后面会被 `csp_Douban` 抢走（它没有 `detailContent`），详情页永远空 |
 | 2 | `API.get(site)` 以 `http` 开头 | `sources.CmsSource` | 苹果CMS 直连；放后面会撞 `ClassNotFoundException`，每站烧满超时还污染健康分 |
-| 3 | `isScriptApi`：`.js` / `js:` / `node:` / `.py` / `py:` | 外部 Node 运行时 | 放 `instance()` 前，否则先撞类找不到 |
+| 3 | `isScriptApi`：`.js` / `js:` / `node:` / `.py` / `py:` / `park:` / `hgx:` / `hpp:` / `cat:` | 外部运行时（`cat:` 只走 Node 猫源引擎，不回退 QuickJS） | 放 `instance()` 前，否则先撞类找不到 |
 | 4 | 其余 | jar 实例（`Bridge.loadClass`） | 默认路径 |
 
 原生源返回 `null` 表示「本源不实现这个 action」（目前只有 search）：有 jar 就继续往下，

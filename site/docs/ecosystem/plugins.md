@@ -18,7 +18,7 @@ PC 版安装包只有壳（约 6 MB）。后端、drpy、弹幕、Node 运行时
 |---|---|---|---|
 | `apiserver` | `backend` | 宿主后端：搜索 / 详情 / 播放 / 代理 | 是 |
 | `danmu-api` | `danmaku` | 弹幕多源聚合 | 否 |
-| `drpy` | `runtime` | Node 运行时，跑 `.js` / drpy 源 | 强烈建议 |
+| `drpy` | `runtime` | Node 运行时，跑 `.js` / drpy 源、内置红果门面与猫源引擎 | 强烈建议 |
 | `ffmpeg` | `tool` | FFmpeg 转码器（约 39 MB），装后写 `policy.json` 的 `ffmpegPath` | 否 |
 | `pyrt` | `runtime` | Python 源运行时（约 18 MB） | 否 |
 | `node` | `tool` | Node 可执行文件，弹幕聚合 / drpy 依赖它 | drpy / danmu-api 声明 `requires: ["node"]`，装它们时自动级联下载 |

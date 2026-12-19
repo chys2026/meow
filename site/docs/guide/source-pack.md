@@ -63,6 +63,15 @@ docker run -d --name meow-sources -p 18080:8080 \
 想做成同款镜像自己发（公开骨架 + 自己的源包，不依赖官方镜像）：
 [源服务镜像 · 用法三：自己做镜像](/ecosystem/source-service#用法三-自己做镜像)。
 
+### 猫源入口（`.js.md5`）
+
+如果拿到的是**猫源**地址（形态如 `https://example.com/cat/index.js.md5`），不需要自己搭
+源服务：直接把地址填到「设置 → 搜索与源」的配置地址，按同样的「读取 → 确认导入」流程导入。
+入口必须以 **`.js.md5`** 结尾，**不要填 `index.js`**（那是引导脚本本体）。
+1.6.2 起电脑、电视、手机、飞牛、Docker 与 iOS 均支持猫源，但依赖 Node 运行时（见下方
+「可以导入的源形态」与各端说明）。猫源会展开成它配置里的多个站点，详情与注意点见
+[源包与配置格式 · 猫源入口](/ecosystem/source-format#猫源入口-js-md5)。
+
 ## 导入步骤（所有端同一套）
 
 所有端都是 **填配置地址 → 读取 → 确认导入**，入口也相同：**设置 →「搜索与源」**。
@@ -88,7 +97,7 @@ docker run -d --name meow-sources -p 18080:8080 \
 ::: tip TV 的本机执行不是另一套导入
 TV 想脱离后端、自己跑 jar 时，先在 设置 →「本机执行」启动本机网关；启动后仍在「搜索与源」导入。
 「本机执行」里也有「配置地址 + 导入到本机」的折叠入口，是「启动网关 + 导入」的一步捷径。
-本机执行只收 `csp_` + dex jar 的站点；`.js` 源装了 Node 运行时后可本机跑（默认 Node，低内存可在「运行时模块」切 QuickJS），没装时走 QuickJS；CMS 直连站要连后端（Docker / PC）。
+本机执行只收能直接加载的站点：`csp_` + dex jar 可本机跑；`.js` 源装了 Node 运行时后可本机跑（默认 Node，低内存可在「运行时模块」切 QuickJS），没装时走 QuickJS；猫源（`.js.md5`）需要装 Node 运行时；CMS 直连站要连后端（Docker / PC）。
 TV 首启会自动装豆瓣 / 豆瓣预告 / 配置中心等内置兜底站；1.6.0 起后端列表固定前排还包含内置「红果短剧」（需 Node 运行时）。**看到这些站点不等于你的源包导入成功**，到设置里核对站点数与导入的站点是否出现。
 :::
 
@@ -117,7 +126,11 @@ TV 首启会自动装豆瓣 / 豆瓣预告 / 配置中心等内置兜底站；1.
 |---|---|---|
 | CatVod 爬虫包（`csp_`） | 站点 `api` 写 `csp_XXX` | 电脑后端 / TV 本机 |
 | drpy `.js` | 站点 `api` 以 `.js` 结尾 | drpy 运行时 |
+| Python `.py` | 站点 `api` 以 `.py` 结尾 | pyrt 运行时（TV 装 Python 运行时） |
 | Park 源 | 站点 `api` 写 `park:<key>`，脚本由配置顶层 `parkSources` 提供 | drpy 内置 Park 引擎 |
+| HGhubX 源包 | 站点 `api` 写 `hgx:<id>`，源包由顶层 `hgxSources` 提供 | drpy 内置 HGhubX 引擎 |
+| HPP 插件源 | 站点 `api` 写 `hpp:<id>`，源包由顶层 `hppSources` 提供 | drpy 内置 HPP 引擎 |
+| 猫源 `.js.md5` | 一个以 `.js.md5` 结尾的整包配置地址（不是 `config.all.json`） | drpy 内置猫源引擎（Node Worker） |
 | 苹果CMS 直连 | `type: 1`，`api` 是 CMS 接口 | 后端按 CMS 协议直接拉 |
 | 多仓索引 | `{"urls": [...]}` | 读取时选一个仓 |
 | CatVod 出口配置 | 标准 `config.all.json` 九字段 | 站点 / 直播 / 解析表 |

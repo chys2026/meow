@@ -55,7 +55,7 @@ adb shell getprop ro.product.cpu.abi   # arm64-v8a / armeabi-v7a / x86_64
 
 - 配置地址必须电视能访问到（不要写 `127.0.0.1`）
 - 源包要是**电视版**：导入后站点全红，多半拿到的是电脑版格式，换电视版，或在电脑上起后端后改用「方式二：连后端」
-- 本机执行只收电视能直接跑的源；`.js` 源装了 Node 运行时后可本机跑（默认 Node，低内存可在「运行时模块」切 QuickJS），没装时走 QuickJS；CMS 直连站要连「后端」
+- 本机执行只收电视能直接跑的源；`.js` 源装了 Node 运行时后可本机跑（默认 Node，低内存可在「运行时模块」切 QuickJS），没装时走 QuickJS；猫源（`.js.md5`）需要装 Node 运行时；CMS 直连站要连「后端」
 - 首启会自动装豆瓣 / 豆瓣预告 / 配置中心等内置兜底站，后端还会固定显示内置「红果短剧」（需装 Node 运行时）——**看到这些站点不等于你的源包导入成功**，核对导入的站点是否出现、站点数是否增加
 
 源包本身怎么准备见 [导入源包](/guide/source-pack)。
@@ -117,7 +117,7 @@ TV 的弹幕与脚本源走运行时模块（独立 APK：Node 跑在单独的 `
 
 <img src="/screenshots/tv-runtime-modules.png" alt="TV 设置页「运行时」：Node 运行时（约 60MB，按 CPU 架构单独安装）、Python 运行时（约 20MB）与弹幕组件（约 10MB）三项，各自有检查更新 / 重启 / 卸载" width="1533" height="863" loading="lazy" decoding="async">
 
-三个模块相互独立：Node 运行时给弹幕与 `.js` 源；Python 运行时给 `.py` 源；弹幕组件是业务载荷，
+三个模块相互独立：Node 运行时给弹幕、`.js` 源、猫源与内置红果门面；Python 运行时给 `.py` 源；弹幕组件是业务载荷，
 换载荷不用重装模块。下载时应用会按设备 ABI 自动匹配，装错架构会在安装阶段被拒。
 
 装了 Node 运行时后，`.js` 源默认走 Node（与 PC 同一套 drpy，兼容 `import` / npm 包）；
