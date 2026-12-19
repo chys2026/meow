@@ -114,6 +114,8 @@ import {
   decodeSeriesCandidateCache,
   decideDanmakuUpgrade,
   DM_UPGRADE_CHECKPOINTS,
+  dmPickSourceLabel,
+  dmPlatformLabel,
   dmPlatformOf,
   encodeSeriesCandidateCache,
   freshDanmakuUrl,
@@ -892,23 +894,12 @@ function decodeDmParams(raw: string): string {
   const prefer = kv.get('prefer')
   if (prefer) out.push(`优先 ${prefer}`)
   const via = kv.get('via')
-  if (via) out.push(via === 'spider' ? '源自带弹幕' : via === 'direct' ? '指定源直取' : `来源 ${via}`)
+  if (via) out.push(via === 'spider' ? '源自带弹幕' : via === 'direct' ? '手动直连' : via === 'aggregator' ? '聚合站' : `来源 ${via}`)
   const host = kv.get('host')
   if (host) out.push(host)
   if (kv.get('fallback') === '1') out.push('直取失败已回退标题搜索')
   if (raw.includes('fresh=1')) out.push('强制重抓')
   return out.join(' · ')
-}
-
-function dmStateLabel(state: string): string {
-  switch (state) {
-    case 'loading': return '加载中'
-    case 'retry': return '失败待重试'
-    case 'no-data': return '源站暂无弹幕'
-    case 'failed': return '加载失败'
-    case 'ready': return '正常'
-    default: return '空闲'
-  }
 }
 
 function dmReasonLabel(reason: string): string {
@@ -941,16 +932,6 @@ const dmReqCount = ref(0)
 const dmLastMs = ref<number | null>(null)
 const dmLastHttp = ref<number | null>(null)
 const dmLastAt = ref<number | null>(null)
-/** 首次弹幕加载超过 1.5 秒才提示，避免快速命中缓存/直取时闪一下 */
-const dmSlowLoading = ref(false)
-/** 用户点了当前空态/失败提示的「忽略」：直到切集或主动重试前不再弹出 */
-const dmNoticeDismissed = ref(false)
-let dmSlowTimer: number | undefined
-const dmFloatNotice = computed(() => {
-  if (!dmOn.value || dmNoticeDismissed.value) return false
-  if (dmLoading.value) return dmSlowLoading.value
-  return dmEmpty.value || dmNoData.value
-})
 let dmRetryTimer: number | undefined
 /** 快速换集防抖：只让最后一次停留的集发弹幕请求，避免连点切换打上游限流 */
 let dmLoadDebounceTimer: number | undefined
@@ -6936,6 +6917,9 @@ const dmOverrideUrl = ref('')
  * 「沿用此源」；找不到就回退自动（见 danmakuUrl watcher）。
  */
 const dmManualSource = ref('')
+/** 手选源的平台展示名与抓取通道（direct=手动直连 / aggregator=聚合站） */
+const dmManualLabel = ref('')
+const dmManualVia = ref('')
 interface DmSeriesPref {
   epKey: string
   url?: string
@@ -7060,7 +7044,7 @@ function saveDmOverride(url: string, source: string, label?: string, via?: strin
   try {
     sessionStorage.setItem(
       DM_OVERRIDE_PREFIX + dmOverrideEpKey,
-      JSON.stringify({ url, source }),
+      JSON.stringify({ url, source, label: label || '', via: via || '' }),
     )
   } catch {
     /* 隐私模式/存储满：持久化失败不影响本次播放 */
@@ -7083,13 +7067,25 @@ function restoreDmOverride(): boolean {
   try {
     const raw = sessionStorage.getItem(DM_OVERRIDE_PREFIX + key)
     if (raw) {
-      const o = JSON.parse(raw) as { url?: string; source?: string }
+      const o = JSON.parse(raw) as { url?: string; source?: string; label?: string; via?: string }
       if (o && o.url) {
+        const savedPref = dmSeriesPref.value?.url === o.url ? dmSeriesPref.value : null
+        const label = o.label || savedPref?.label || ''
+        const via = o.via || savedPref?.via || ''
         dmOverrideUrl.value = o.url
         dmManualSource.value = o.source || ''
+        dmManualLabel.value = label
+        dmManualVia.value = via
         dmOverrideEpKey = key
         if (o.source) {
-          writeDmSeriesPref({ epKey: key, url: o.url, source: o.source, label: o.source, at: Date.now() })
+          writeDmSeriesPref({
+            epKey: key,
+            url: o.url,
+            source: o.source,
+            label: label || o.source,
+            via: via || undefined,
+            at: savedPref?.at || Date.now(),
+          })
         }
         return true
       }
@@ -7104,6 +7100,8 @@ function restoreDmOverride(): boolean {
     if (pref.url && pref.epKey === key) {
       dmOverrideUrl.value = pref.url
       dmManualSource.value = pref.source
+      dmManualLabel.value = pref.label || ''
+      dmManualVia.value = pref.via || ''
       dmOverrideEpKey = key
       return true
     }
@@ -7188,6 +7186,11 @@ function sourceOf(item: { name: string; label?: string; source?: string }): stri
 /** API 直连（direct）还是 danmu_api 聚合（aggregator） */
 function viaOf(item: { via?: string }): 'direct' | 'aggregator' {
   return item.via === 'direct' ? 'direct' : 'aggregator'
+}
+
+/** 手选来源展示用的通道 key；老后端缺 via 时留空，交给自动来源映射兜底 */
+function dmCandidateVia(item: { via?: string }): string {
+  return item.via === 'aggregator' ? 'aggregator' : item.via === 'direct' ? 'direct' : ''
 }
 
 /**
@@ -7415,19 +7418,18 @@ function onSeekInputClick(ev: MouseEvent) {
 /** 选中某一条：加载它的弹幕，并从当前进度接着放 */
 async function pickDm(item: DanmakuCandidate) {
   dmOverrideUrl.value = item.url
-  dmNoticeDismissed.value = false
   // 记住平台（360 候选取 platform，其余取 source），切集时用于同源沿用
   dmManualSource.value = dmPlatformOf(item)
+  // 来源展示要带通道与平台名：手动直连 / 聚合站，不能只写笼统的「直取」
+  const label = item.label || sourceOf(item)
+  const via = dmCandidateVia(item)
+  dmManualLabel.value = label
+  dmManualVia.value = via
   // 把本次搜索结果按「站点|片」缓存：切下一集/重启 App 后直接命中同源同集，
   // 不必先加载自动源再等搜索回来切源。
   writeDmSeriesCands(dmResults.value)
   // 退出播放页/换线路再回来还要用它，否则手选源会丢
-  saveDmOverride(
-    item.url,
-    dmManualSource.value,
-    item.label || sourceOf(item),
-    item.via,
-  )
+  saveDmOverride(item.url, dmManualSource.value, label, via)
   clearDmUpgrade()
   showDmSearch.value = false
   // ★ 手选必须 fresh：普通路径先读 IndexedDB（key=URL），若这个 URL 的缓存
@@ -7442,7 +7444,8 @@ async function pickDm(item: DanmakuCandidate) {
 function clearDmOverride() {
   dmOverrideUrl.value = ''
   dmManualSource.value = ''
-  dmNoticeDismissed.value = false
+  dmManualLabel.value = ''
+  dmManualVia.value = ''
   clearStoredDmOverride()
   clearDmSeriesPref()
   clearDmUpgrade()
@@ -7471,13 +7474,12 @@ function applySameSourceCandidate(item: DanmakuCandidate, epKey: string, hint = 
   dmOverrideUrl.value = item.url
   dmOverrideEpKey = epKey
   dmManualSource.value = dmPlatformOf(item)
-  saveDmOverride(
-    item.url,
-    dmManualSource.value,
-    item.label || sourceOf(item),
-    item.via,
-  )
-  if (hint) showDmHint(`已沿用弹幕源 ${item.label || item.source || ''}`)
+  const label = item.label || sourceOf(item)
+  const via = dmCandidateVia(item)
+  dmManualLabel.value = label
+  dmManualVia.value = via
+  saveDmOverride(item.url, dmManualSource.value, label, via)
+  if (hint) showDmHint(`已沿用弹幕源 ${dmPickSourceLabel(label, via) || item.label || item.source || ''}`)
   void loadDanmaku(proxyDanmakuByUrl(item.url))
 }
 
@@ -7502,6 +7504,7 @@ function maybeLookupSeriesCandidate(
   const pref = prefOverride || dmSeriesPref.value
   if (!pref?.source) return
   const source = pref.source
+  const prefName = dmPickSourceLabel(pref.label, pref.via) || pref.label || source
   let loaded = false
   function loadAutoFallback() {
     if (loaded) return
@@ -7547,10 +7550,10 @@ function maybeLookupSeriesCandidate(
     }
     showDmHint(
       reason === 'timeout'
-        ? `本剧偏好的弹幕源「${pref.label || source}」检索较慢，已用自动源`
+        ? `本剧偏好的弹幕源「${prefName}」检索较慢，已用自动源`
         : reason === 'error'
-          ? `本剧偏好的弹幕源「${pref.label || source}」检索失败，已用自动源`
-          : `本剧偏好的弹幕源「${pref.label || source}」本集无结果，已用自动源`,
+          ? `本剧偏好的弹幕源「${prefName}」检索失败，已用自动源`
+          : `本剧偏好的弹幕源「${prefName}」本集无结果，已用自动源`,
     )
     loadAutoFallback()
   }
@@ -7577,11 +7580,6 @@ function clearDanmakuForSwitch() {
   dmLoadingUrl = ''
   clearDmUpgrade()
   clearDmRetry()
-  if (dmSlowTimer) {
-    window.clearTimeout(dmSlowTimer)
-    dmSlowTimer = undefined
-  }
-  dmSlowLoading.value = false
   dmLoading.value = false
   dmLocalCount.value = 0
   dmCount.value = 0
@@ -7599,7 +7597,6 @@ function clearDanmakuForSwitch() {
 
 /** 空态/失败提示的「立即重试」：强制绕过失败负缓存，不等 30 秒 */
 function retryDanmakuNow() {
-  dmNoticeDismissed.value = false
   if (dmOverrideUrl.value) {
     void loadDanmaku(proxyDanmakuByUrl(dmOverrideUrl.value), { fresh: true, pick: true })
     return
@@ -7607,12 +7604,7 @@ function retryDanmakuNow() {
   if (props.danmakuUrl) void loadDanmaku(props.danmakuUrl, { force: true })
 }
 
-function dismissDmNotice() {
-  dmNoticeDismissed.value = true
-}
-
 function openDmSearchFromNotice() {
-  dmNoticeDismissed.value = true
   openDmSearch()
 }
 
@@ -8416,17 +8408,25 @@ function onKeyUp(e: KeyboardEvent) {
 /**
  * 弹幕来源的中文名。与后端 DANMAKU_PRIORITY 的取值一一对应，
  * 另加 unknown（老缓存没记来源）与 none（全部失败）。
+ *
+ * <p>2026-12-19：手选源优先用候选记录的「通道 · 平台名」（手动直连 / 聚合站），
+ * 不再被后端直取响应头里的 `direct` 盖成笼统的「直取」；自动源的聚合统一叫「聚合站」。
  */
 const dmSourceLabel = computed(() => {
+  if (dmOverrideUrl.value) {
+    const manual = dmPickSourceLabel(dmManualLabel.value, dmManualVia.value)
+    if (manual) return manual
+  }
   const map: Record<string, string> = {
     iqiyi: '爱奇艺',
     tencent: '腾讯',
     '360': '360',
-    danmu_api: '弹幕聚合',
-    aggregator: '第三方站',
+    danmu_api: '聚合站',
+    aggregator: '聚合站',
     spider: '源自带',
-    direct: '直取',
+    direct: '手动直连',
     disk: '本地缓存',
+    local: '本地缓存',
     unknown: '未知来源',
     none: '所有源',
   }
@@ -8716,12 +8716,6 @@ async function loadDanmaku(
     } else {
       clearDmRetry()
     }
-    if (dmSlowTimer) window.clearTimeout(dmSlowTimer)
-    dmSlowLoading.value = false
-    dmSlowTimer = window.setTimeout(() => {
-      dmSlowTimer = undefined
-      if (dmLoading.value) dmSlowLoading.value = true
-    }, 1500)
   }
   const reqStart = typeof performance !== 'undefined' && performance.now
     ? performance.now()
@@ -8831,9 +8825,12 @@ async function loadDanmaku(
      */
     if (pick) {
       dmLocalCount.value = 0
-      // 手选走的是后端 url 直取分支；后端现在也会回 X-Danmaku-Source，
-      // 仍保留 dmManualSource 兜底（老后端没有这个头）。
+      // 手选走的是后端 url 直取分支；后端响应头统一回 direct，
+      // 来源展示由 dmSourceLabel 用手选时记录的「通道 · 平台名」优先，避免变成「直取」。
       dmSource.value = (src && src !== 'none' ? src : '') || dmManualSource.value
+      // 手选响应的参数只有直取标记（via=direct），留着会显示成「指定源直取」；
+      // 准确来源由 dmSourceLabel 按候选的通道 + 平台名给出。
+      dmDiag.value = ''
       applyDmList(list, totalHeader)
       dmEmpty.value = false
       dmNoData.value = list.length === 0 || empty
@@ -9014,11 +9011,6 @@ async function loadDanmaku(
     // pick 虽然带 fresh（绕过缓存），但它是用户点出来的请求，必须收掉 loading
     if ((!fresh || pick) && (!foreground || seq === dmLoadSeq)) {
       dmLoading.value = false
-      if (dmSlowTimer) {
-        window.clearTimeout(dmSlowTimer)
-        dmSlowTimer = undefined
-      }
-      dmSlowLoading.value = false
     }
   }
 }
@@ -9107,11 +9099,6 @@ function clearDmRetry() {
     window.clearTimeout(dmRetryTimer)
     dmRetryTimer = undefined
   }
-  if (dmSlowTimer) {
-    window.clearTimeout(dmSlowTimer)
-    dmSlowTimer = undefined
-  }
-  dmSlowLoading.value = false
   dmRetried = false
   dmEmpty.value = false
   dmRetryAt.value = null
@@ -10565,7 +10552,6 @@ watch(
   (v) => {
     clearDmUpgrade()
     dmLocalCount.value = 0
-    dmNoticeDismissed.value = false
     if (dmLoadDebounceTimer) {
       window.clearTimeout(dmLoadDebounceTimer)
       dmLoadDebounceTimer = undefined
@@ -10607,11 +10593,13 @@ watch(
         }
         dmOverrideUrl.value = ''
         dmManualSource.value = ''
+        dmManualLabel.value = ''
+        dmManualVia.value = ''
         clearStoredDmOverride()
         autoUrl = withDmPrefer(v || '', prefer)
         showDmHint(
           prefer
-            ? `已沿用弹幕平台 ${prefer}，其余回退自动`
+            ? `已沿用弹幕平台 ${dmPlatformLabel(dmPlatformOf({ source: prefer })) || prefer}，其余回退自动`
             : '手动弹幕源仅对当前集有效，已恢复自动',
         )
         if (prefer && series?.source) lookupPref = series
@@ -10938,73 +10926,6 @@ defineExpose({
           class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent ring-2 ring-black/50"
         />
       </button>
-    </div>
-
-
-    <!--
-      弹幕加载/空态轻提示（控制栏收起时显示；展开后由顶栏承接操作）。
-      非 TV 可直接操作；TV 保持不可聚焦，避免抢走遥控器初始焦点。
-    -->
-    <div
-      v-if="dmFloatNotice && !showCtrl && !errorMsg && !locked"
-      class="pointer-events-none absolute left-1/2 top-[calc(env(safe-area-inset-top)+0.75rem)] z-40 -translate-x-1/2 sm:top-4"
-    >
-      <div
-        class="flex items-center gap-2 rounded-full border border-white/10 bg-black/70 px-3 py-1.5 text-[11px] text-ink shadow-xl"
-        :class="isTvEnv() ? 'pointer-events-none' : 'pointer-events-auto'"
-        @click.stop
-      >
-        <template v-if="dmLoading && dmSlowLoading">
-          <span class="inline-block h-3 w-3 animate-spin rounded-full border border-white/30 border-t-white/80" />
-          <span>弹幕加载中…</span>
-          <button
-            v-if="!isTvEnv()"
-            class="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
-            @click.stop="openDmSearchFromNotice()"
-          >搜索弹幕</button>
-          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
-        </template>
-        <template v-else-if="dmEmpty">
-          <span class="text-amber-300">弹幕加载失败</span>
-          <button
-            v-if="!isTvEnv()"
-            class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
-            @click.stop="retryDanmakuNow()"
-          >立即重试</button>
-          <button
-            v-if="!isTvEnv()"
-            class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
-            @click.stop="openDmSearchFromNotice()"
-          >搜索弹幕</button>
-          <button
-            v-if="!isTvEnv()"
-            class="text-[10px] text-ink-3 hover:text-ink"
-            @click.stop="dismissDmNotice()"
-          >忽略</button>
-          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
-        </template>
-        <template v-else-if="dmNoData">
-          <span :class="dmEmptyKind === 'failed' ? 'text-amber-300' : 'text-ink-2'">
-            {{ dmEmptyKind === 'failed' ? '弹幕加载失败，可手动搜索' : '本集暂无弹幕' }}
-          </span>
-          <button
-            v-if="!isTvEnv() && dmEmptyKind === 'failed'"
-            class="rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/20"
-            @click.stop="retryDanmakuNow()"
-          >重试</button>
-          <button
-            v-if="!isTvEnv()"
-            class="rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-ink-2 transition hover:bg-white/16"
-            @click.stop="openDmSearchFromNotice()"
-          >搜索弹幕</button>
-          <button
-            v-if="!isTvEnv()"
-            class="text-[10px] text-ink-3 hover:text-ink"
-            @click.stop="dismissDmNotice()"
-          >忽略</button>
-          <span v-else class="text-[10px] text-ink-3">按 OK 打开操作</span>
-        </template>
-      </div>
     </div>
 
     <!-- 缓冲中：只转圈，不挡点击 -->
@@ -11447,9 +11368,6 @@ defineExpose({
             <span v-if="debugSnapshot.biz.traceId" class="text-ink-3">
               trace {{ debugSnapshot.biz.traceId.slice(0, 8) }}
             </span>
-            <span v-if="debugSnapshot.biz.prefetch" class="text-ink-3">
-              预取 {{ debugSnapshot.biz.prefetch }}
-            </span>
           </div>
           <!--
             弹幕质量（2026-11-20）：来源 / 覆盖片长 / 时间轴校准。
@@ -11457,84 +11375,18 @@ defineExpose({
             滚/顶/底 三段计数和密度档已去掉（恒为 0 / 与设置项重复）。
           -->
           <div class="flex flex-wrap gap-x-3 text-ink-3">
-            <span :class="debugSnapshot.biz.danmaku.state === 'failed' || debugSnapshot.biz.danmaku.state === 'retry' ? 'text-hot' : (debugSnapshot.biz.danmaku.state === 'ready' || debugSnapshot.biz.danmaku.state === 'no-data' ? '' : 'text-warn')">
-              状态 {{ dmStateLabel(debugSnapshot.biz.danmaku.state) }}
-            </span>
             <span>
               弹幕 {{ debugSnapshot.biz.danmaku.count }} 条 ·
               在场 {{ debugSnapshot.biz.danmaku.onScreen }}/{{ debugSnapshot.biz.danmaku.lanes }}轨
             </span>
             <span>来源 {{ debugSnapshot.biz.danmaku.source }}</span>
-            <span v-if="debugSnapshot.biz.danmaku.sourceKey && debugSnapshot.biz.danmaku.sourceKey !== debugSnapshot.biz.danmaku.sourceLabel" class="text-ink-3">
-              key {{ debugSnapshot.biz.danmaku.sourceKey }}
-            </span>
             <!-- 滚/顶/底 分段数：排查"弹幕只出滚动、顶部/底部全丢" -->
             <span>滚 {{ debugSnapshot.biz.danmaku.scroll }} / 顶 {{ debugSnapshot.biz.danmaku.top }} / 底 {{ debugSnapshot.biz.danmaku.bottom }}</span>
             <span :class="debugSnapshot.biz.danmaku.cover > 0 && debugSnapshot.biz.danmaku.cover < 0.8 ? 'text-warn' : ''">
               覆盖 {{ pct(debugSnapshot.biz.danmaku.cover) }}
             </span>
-            <span v-if="debugSnapshot.biz.danmaku.total > debugSnapshot.biz.danmaku.count">
-              总数 {{ debugSnapshot.biz.danmaku.total }}<template v-if="debugSnapshot.biz.danmaku.truncated">+</template>
-            </span>
-            <span v-if="debugSnapshot.biz.danmaku.localCount > 0">本地命中 {{ debugSnapshot.biz.danmaku.localCount }}</span>
-            <span v-if="debugSnapshot.biz.danmaku.requests > 0">请求 {{ debugSnapshot.biz.danmaku.requests }} 次</span>
-            <span v-if="debugSnapshot.biz.danmaku.lastMs != null">
-              最近 {{ debugSnapshot.biz.danmaku.lastMs }}ms
-              <template v-if="debugSnapshot.biz.danmaku.lastHttp != null"> · HTTP {{ debugSnapshot.biz.danmaku.lastHttp }}</template>
-            </span>
-            <span v-if="debugSnapshot.biz.danmaku.retryInMs != null" class="text-warn">
-              重试倒计时 {{ Math.ceil(debugSnapshot.biz.danmaku.retryInMs / 1000) }}s
-            </span>
-            <span v-if="debugSnapshot.biz.danmaku.emptyKind" :class="debugSnapshot.biz.danmaku.emptyKind === 'no-data' ? '' : 'text-warn'">
-              空态 {{ debugSnapshot.biz.danmaku.emptyKind === 'no-data' ? '合法空（源站无弹幕）' : '抓取失败' }}
-            </span>
-            <span v-if="debugSnapshot.biz.danmaku.hasOverride" class="text-player">
-              手选 {{ debugSnapshot.biz.danmaku.overrideSource || '源' }}
-            </span>
             <span v-if="debugSnapshot.biz.danmaku.warn" class="text-warn">⚠ {{ debugSnapshot.biz.danmaku.warn }}</span>
-            <span v-if="debugSnapshot.biz.danmaku.sampled > 0" class="text-warn">
-              洪峰采样 {{ debugSnapshot.biz.danmaku.sampled }}（{{ debugSnapshot.biz.danmaku.bursts }} 次）
-            </span>
             <span>校准 {{ debugSnapshot.biz.danmaku.offset > 0 ? '+' : '' }}{{ debugSnapshot.biz.danmaku.offset.toFixed(1) }}s</span>
-          </div>
-          <div v-if="debugSnapshot.biz.danmaku.reason" class="break-all text-warn">
-            原因 {{ dmReasonLabel(debugSnapshot.biz.danmaku.reason) }}（{{ debugSnapshot.biz.danmaku.reason }}）
-          </div>
-          <div v-if="debugSnapshot.biz.danmaku.diag" class="break-all text-ink-3">
-            参数 {{ debugSnapshot.biz.danmaku.diag }}
-          </div>
-          <!-- TV 原生播放器最近一次弹幕诊断（解析/过滤/规则/轨道/字号等），返回 Web 后可见 -->
-          <div
-            v-if="debugSnapshot.biz.nativeDanmaku"
-            class="mt-0.5 flex flex-wrap gap-x-3 text-ink-3"
-          >
-            <span>原生弹幕</span>
-            <template v-if="debugSnapshot.biz.nativeDanmaku.ok === false">
-              <span class="text-warn">失败 {{ debugSnapshot.biz.nativeDanmaku.error || 'unknown' }}</span>
-            </template>
-            <template v-else>
-              <span>
-                raw {{ debugSnapshot.biz.nativeDanmaku.raw ?? '—' }} →
-                filtered {{ debugSnapshot.biz.nativeDanmaku.filtered ?? '—' }} →
-                kept {{ debugSnapshot.biz.nativeDanmaku.kept ?? '—' }}
-              </span>
-              <span>
-                规则 {{ debugSnapshot.biz.nativeDanmaku.rules ?? 0 }} ·
-                偏移 {{ debugSnapshot.biz.nativeDanmaku.offsetMs ?? 0 }}ms
-              </span>
-              <span v-if="debugSnapshot.biz.nativeDanmaku.overlay">
-                轨 {{ debugSnapshot.biz.nativeDanmaku.overlay.lanes ?? '—' }} ·
-                字号 {{ debugSnapshot.biz.nativeDanmaku.overlay.text ?? '—' }} ·
-                区域 {{ debugSnapshot.biz.nativeDanmaku.overlay.area ?? '—' }} ·
-                透明 {{ debugSnapshot.biz.nativeDanmaku.overlay.opacity ?? '—' }} ·
-                fit {{ debugSnapshot.biz.nativeDanmaku.overlay.autoFit ? 1 : 0 }}
-              </span>
-              <span v-if="debugSnapshot.biz.nativeDanmaku.overlay">
-                在场 {{ debugSnapshot.biz.nativeDanmaku.overlay.active ?? 0 }}/{{ debugSnapshot.biz.nativeDanmaku.overlay.items ?? 0 }} ·
-                上屏 {{ debugSnapshot.biz.nativeDanmaku.overlay.spawned ?? 0 }} ·
-                移除 {{ debugSnapshot.biz.nativeDanmaku.overlay.removed ?? 0 }}
-              </span>
-            </template>
           </div>
         </div>
 
@@ -12949,7 +12801,7 @@ defineExpose({
 
         <p v-if="dmSearchError" class="mt-2 text-[11px] text-warn">{{ dmSearchError }}</p>
 
-        <!-- 来源筛选胶囊：固定 6 个 + 额外抓到的；直连=青色，danmu_api=紫色 -->
+        <!-- 来源筛选胶囊：固定 6 个 + 额外抓到的；手动直连=青色，聚合站=紫色 -->
         <!--
           ★ data-tv-hrow：左右键只在这排胶囊里走（2026-12-13 投影仪实测）。
           胶囊 `flex-wrap` 会换两三行，而它下面 12px 就是通栏的结果列表；
@@ -12982,7 +12834,7 @@ defineExpose({
               深色背景上几乎看不出区别，用户报"非直连胶囊选中样式有误"。
               现在未选中是低透明度底 + 细边框，选中是实心 + 2px 高亮描边 + 勾号。
             -->
-            <!-- API 直连：青色 -->
+            <!-- 手动直连：青色 -->
             <button
               v-if="s.direct > 0"
               class="relative rounded-full px-2.5 py-1 text-[11px] transition"
@@ -12991,7 +12843,7 @@ defineExpose({
                   ? 'border border-transparent bg-accent font-semibold text-on-accent ring-2 ring-accent ring-offset-1 ring-offset-black/40'
                   : 'border border-accent/40 bg-accent/12 text-accent hover:bg-accent/20'
               "
-              :title="`${s.label} · API 直连`"
+              :title="`${s.label} · 手动直连`"
               @click="dmSourceFilter = { label: s.label, via: 'direct' }"
             >
               <span
@@ -12999,7 +12851,7 @@ defineExpose({
                 class="mr-0.5"
               >✓</span>{{ s.label }} {{ s.direct }}
             </button>
-            <!-- danmu_api：紫色 -->
+            <!-- 聚合站：紫色 -->
             <button
               v-if="s.aggregator > 0"
               class="relative rounded-full px-2.5 py-1 text-[11px] transition"
@@ -13008,7 +12860,7 @@ defineExpose({
                   ? 'border border-transparent bg-violet-400 font-semibold text-black ring-2 ring-violet-300 ring-offset-1 ring-offset-black/40'
                   : 'border border-violet-400/40 bg-violet-400/12 text-violet-300 hover:bg-violet-400/20'
               "
-              :title="`${s.label} · danmu_api`"
+              :title="`${s.label} · 聚合站`"
               @click="dmSourceFilter = { label: s.label, via: 'aggregator' }"
             >
               <span
@@ -13057,7 +12909,7 @@ defineExpose({
                   : 'bg-violet-400/15 text-violet-300'
               "
             >
-              {{ viaOf(r) === 'direct' ? '直连' : 'danmu_api' }}
+              {{ viaOf(r) === 'direct' ? '手动直连' : '聚合站' }}
             </span>
             <!--
               标题：原来整条 `{{ r.name }}` 一把 truncate，而 danmu_api 返回的

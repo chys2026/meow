@@ -28,12 +28,11 @@ const mk = (time: number, text: string): Danmu => ({
 describe('空态/失败反馈与立即重试', () => {
   const player = read('src/components/player/VideoPlayer.vue')
 
-  it('慢加载 1.5 秒提示、浮层不抢 TV 焦点、顶栏/浮层有重试和搜索入口', () => {
-    expect(player).toContain('const dmSlowLoading = ref(false)')
-    expect(player).toContain('}, 1500)')
-    expect(player).toContain('const dmFloatNotice = computed')
-    expect(player).toContain('v-if="dmFloatNotice && !showCtrl && !errorMsg && !locked"')
-    expect(player).toContain("isTvEnv() ? 'pointer-events-none' : 'pointer-events-auto'")
+  it('顶部居中悬浮条已移除，顶栏保留失败/空态文案与重试/搜索入口', () => {
+    expect(player).not.toContain('dmFloatNotice')
+    expect(player).not.toContain('dmSlowLoading')
+    expect(player).not.toContain('按 OK 打开操作')
+    expect(player).toContain('弹幕加载失败，30 秒后自动重试')
     expect(player).toContain('@click.stop="retryDanmakuNow()"')
     expect(player).toContain('@click.stop="openDmSearchFromNotice()"')
     expect(player).toContain("dmEmptyKind === 'failed' ? '弹幕仍加载失败，可手动搜索' : '本集暂无弹幕'")

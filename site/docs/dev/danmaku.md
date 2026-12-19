@@ -138,13 +138,23 @@ iqiyi / tencent / danmu_api / aggregator
 
 - 等距抽样保留整段洪峰的分布；最多 1/4 名额给高权重弹幕（权重 ≥ 1.15× 才替换），
   同一时刻（≤50 ms）权重高者先入场；其余计入 `sampled`（仍计入 `dropped`）。
-- 正常到期条数 ≤ 预算时完全走旧路径；`debugState()` 与播放信息面板暴露 `sampled` / `bursts`。
+- 正常到期条数 ≤ 预算时完全走旧路径；`debugState()` 与 `window.__playerDebug` 暴露 `sampled` / `bursts`（播放信息面板只保留上一版的弹幕指标，不再陈列这些新增调试字段）。
 
 ### 5.3 预取
 
 预取：`min(片尾标记, 时长) - danmakuPrefetchLead 秒`（默认 180，`PlayView.vue` 的 `prefetchLead`）
 请求下一集；后端立刻返回，抓取在后台，和主请求走同一套链路、幂等；
 `policy.danmakuPrefetch` 可关（默认开）。
+
+### 5.4 来源展示与手动搜索来源（2026-12-19）
+
+- 手选来源展示统一走 `dmUpgrade.ts` 的 `dmPickSourceLabel(label, via)`：
+  `via=direct` → `手动直连 · 平台名`，`via=aggregator` → `聚合站 · 平台名`（`label` 为聚合/聚合站等泛词时只显示通道）。
+  控制栏左上角、弹幕面板「来源」、调试快照 `source`、沿用/偏好提示共用同一文案；后端直取的 `X-Danmaku-Source: direct` 不再把来源盖成「直取」。
+- 手选的 `label` + `via` 随 sessionStorage 当前集覆盖项与本剧长期偏好一起持久化；恢复/切集沿用同源候选时原样还原。
+- 自动源标签映射：`danmu_api` / `aggregator` →「聚合站」，`direct` →「手动直连」，`spider` →「源自带」，`disk`/`local` →「本地缓存」。
+- 手动搜索列表行徽标与筛选胶囊标题同步改为「手动直连 / 聚合站」。
+- 顶部居中悬浮条（加载/空态轻提示）已移除；空态/失败操作只在控制栏顶栏与弹幕面板提供。
 
 ## 六、原生诊断与跨端 golden
 
@@ -156,8 +166,8 @@ iqiyi / tencent / danmu_api / aggregator
 - `NativePlayerActivity` 把原生解析结果与 overlay 指标落盘到 `meow_native_danmaku.xml` 的 `last`
   （`source/at/ok/host/raw/filtered/kept/rules/offsetMs/block/autoFit/opacity/scale/duration/area/overlay{...}`）；
   `TvBridge.nativeDanmakuStats()` 返回该 JSON；Web `nativeBridge.ts` 的 `syncNativeDanmakuStats()` 同步并缓存，
-  `PlayView.vue` 在 `syncProgressFromNative()` 写客户端 `danmaku` 日志；`VideoPlayer.vue` 的播放信息面板展示
-  `原生弹幕 raw → filtered → kept / 规则 / 偏移 / 轨 / 字号 / 区域 / 透明 / fit / 在场 / 上屏 / 移除`。
+  `PlayView.vue` 在 `syncProgressFromNative()` 写客户端 `danmaku` 日志；`VideoPlayer.vue` 的 `window.__playerDebug`
+  快照保留 `nativeDanmaku` 供自动化/AI 诊断读取，播放信息面板本身只保留上一版的精简弹幕指标（条数/在场/来源/滚顶底/覆盖/warn/校准）。
 
 ## 七、渲染参数
 

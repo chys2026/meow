@@ -145,7 +145,7 @@ describe('11) 预取体验收尾', () => {
     expect(PLAY).toContain(':prefetch-info="prefetchState"')
     expect(PLAYER).toContain('prefetchInfo?: string')
     expect(PLAYER).toContain('prefetch: props.prefetchInfo || \'\'')
-    expect(PLAYER).toContain('预取 {{ debugSnapshot.biz.prefetch }}')
+    expect(PLAYER).not.toContain('预取 {{ debugSnapshot.biz.prefetch }}')
     expect(PLAYER).toContain('预取 {{ prefetchInfo }}')
   })
 

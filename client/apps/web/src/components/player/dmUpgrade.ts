@@ -34,6 +34,49 @@ export function dmPlatformOf(c: DanmakuCandidateLike): string {
 }
 
 /**
+ * 手选弹幕源的展示名：抓取通道 + 平台名。
+ *
+ * <p>2026-12-19 用户反馈：手动搜索加载后来源只剩通用的「直取」，看不出是
+ * 手动直连还是聚合站，也丢了平台名。这里把通道固定成「手动直连 / 聚合站」，
+ * 平台名不重复、不丢；自动源继续走 `dmSourceLabel` 的短标签。
+ */
+export function dmPickSourceLabel(label?: string, via?: string): string {
+  const kind = via === 'aggregator' ? '聚合站' : via === 'direct' ? '手动直连' : ''
+  const lb = (label || '').trim()
+  if (!kind) return lb
+  if (
+    !lb ||
+    lb === kind ||
+    lb === '聚合' ||
+    lb === '聚合站' ||
+    lb === '弹幕聚合' ||
+    lb === '直取' ||
+    lb === '手动直连' ||
+    lb === 'direct' ||
+    lb === 'aggregator'
+  ) {
+    return kind
+  }
+  return `${kind} · ${lb}`
+}
+
+/** 平台 key 的展示名（用于提示里不直接露 iqiyi / tencent 这种原始 key）。 */
+export function dmPlatformLabel(platform?: string): string {
+  const s = (platform || '').toLowerCase()
+  const map: Record<string, string> = {
+    iqiyi: '爱奇艺',
+    tencent: '腾讯',
+    mango: '芒果',
+    bilibili: 'B站',
+    youku: '优酷',
+    '360': '360',
+    danmu_api: '聚合站',
+    aggregator: '聚合站',
+  }
+  return map[s] || platform || ''
+}
+
+/**
  * 新结果是否「明显更全」。
  *
  * <p>阈值 1.2 倍与后端 `tellLaterIfBetter` 一致：几百条的差异不值得
