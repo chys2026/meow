@@ -26,6 +26,7 @@ RUN test -f server.js && test -f host.js && test -f worker.js \
     && test -f park-engine.js && test -f park-host.js \
     && test -f hgx-engine.js && test -f hgx-host.js \
     && test -f hpp-engine.js && test -f hpp-host.js \
+    && test -f cat-engine.js && test -f cat-worker.js \
     && test -f hongguo-cms.js && test -f hongguo/server/config/config.json
 # Park / HGhubX / 红果门面文件已由上面的整目录 COPY 一并带入。
 
@@ -43,6 +44,8 @@ ENV HGXRT_STATE=/data/hgx-state
 ENV HPPRT_STATE=/data/hpp-state
 # 红果门面数据目录（device_id/keystore 与列表缓存）；compose 把 /data/hongguo 挂到宿主持久卷
 ENV HONGGUO_DATA_DIR=/data/hongguo
+# 猫源（猫爪/猫影视 Node 整包）缓存与状态目录
+ENV CATRT_DATA=/data/catnode
 
 EXPOSE 9330
 

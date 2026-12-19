@@ -2443,6 +2443,10 @@ public class ApiServer {
                 handleDanmaku(ex);
                 return;
             }
+            if ("/api/cat/proxy".equals(path)) {
+                handleCatProxy(ex);
+                return;
+            }
             if ("/api/proxy/test".equals(path)) {
                 handleProxyTest(ex);
                 return;
@@ -5506,6 +5510,11 @@ public class ApiServer {
      * "导入能成功、检查说不是 JSON"的假阴性（2026-12-03 肥猫首页实测）。
      */
     private static JSONObject fetchSourceDoc(String url) throws Exception {
+        if (isCatSourceUrl(url)) {
+            JSONObject cr = catImportRemote(url);
+            JSONObject doc = buildCatConfigDoc(url, cr);
+            return new JSONObject().put("doc", doc).put("url", url);
+        }
         String[] smart = fetchConfigSmart(url, null);
         String raw = smart[0];
         String base = smart[1];
@@ -6744,7 +6753,9 @@ public class ApiServer {
                 // HGhubX v1 源包（drpy 内置 HGhubX 引擎）：`hgx:<manifest.id>`
                 || a.startsWith("hgx:")
                 // HPP 插件（HGhub Plugin Protocol，drpy 内置 HPP 引擎）：`hpp:<meta.id>`
-                || a.startsWith("hpp:");
+                || a.startsWith("hpp:")
+                // 猫源（猫爪 / 猫影视 / xiugou-tv `.js.md5` Node 整包源）：`cat:node`
+                || a.startsWith("cat:");
     }
 
     /**
@@ -7356,6 +7367,36 @@ public class ApiServer {
     }
 
     /**
+     * 猫源引擎（drpy 内置 `cat-engine.js`）的 Node 运行时地址。
+     *
+     * <p>优先 drpyRuntimeAddr（移动端 19342 / iOS 19330 / Docker jsRuntime），
+     * 其次 jsRuntime（PC 插件/容器），再回落移动端 Park 服务（19332，也挂了猫源引擎）。
+     * 只有 QuickJS 时返回空串 —— 猫源是 Node 整包，QuickJS 跑不了，需给出可读提示。
+     */
+    private static String catRuntimeAddr() {
+        String d = drpyRuntimeAddr();
+        if (!d.isEmpty()) return d;
+        String js = "";
+        boolean quick = false;
+        try {
+            JSONObject p = loadPolicy();
+            js = p.optString("jsRuntime", "").trim();
+            quick = "quickjs".equalsIgnoreCase(p.optString("jsRuntimeKind", ""));
+        } catch (Throwable ignored) {
+            /* policy 读失败按未配置处理 */
+        }
+        if (js.isEmpty()) js = System.getenv().getOrDefault("MEOW_JS_RUNTIME", "").trim();
+        js = js.replaceAll("/$", "");
+        if (isLocalQuickJsBase(js)) quick = true;
+        if (!js.isEmpty() && !quick) return js;
+        String hgx = hgxRuntimeAddr();
+        if (!hgx.isEmpty()) return hgx;
+        String park = parkRuntimeAddr();
+        if (!park.isEmpty()) return park;
+        return "";
+    }
+
+    /**
      * 这个地址是否正好指向「本机的 Node 运行时」（drpy / 端内 node 模块）。
      *
      * <p>只给内置红果门面用（/hongguo/stream 在 127.0.0.1:<runtime port>，Docker
@@ -7581,7 +7622,9 @@ public class ApiServer {
         }
         String pyBase = isPyApi(api) ? pyRuntimeAddr() : "";
         boolean usePy = !pyBase.isEmpty();
-        boolean isJs = !isPark && !isHgx && !isPyApi(api);
+        boolean isCat = api != null && api.trim().toLowerCase().startsWith("cat:");
+        String catBase = isCat ? catRuntimeAddr() : "";
+        boolean isJs = !isPark && !isHgx && !isCat && !isPyApi(api);
         /*
          * `.js` 引擎选择（policy.jsRuntimePrefer）：
          * - node（默认）：有 drpy 地址就发 node，连不上回落 jsRuntime
@@ -7599,7 +7642,8 @@ public class ApiServer {
         boolean drpyFirst = isJs && !drpyBase.isEmpty() && !sameRuntime(drpyBase, jsBase)
                 && (jsBase.isEmpty() || !preferQuickJs);
         String jsTarget = drpyFirst ? drpyBase : jsBase;
-        String base = isPark ? parkBase : (isHgx ? hgxBase : (usePy ? pyBase : jsTarget));
+        String base = isCat ? catBase
+                : (isPark ? parkBase : (isHgx ? hgxBase : (usePy ? pyBase : jsTarget)));
         /*
          * TV 的 jsRuntime 是 QuickJS（policy.jsRuntimeKind=quickjs），它跑不了
          * park:/hgx:（两者都依赖 Node 载荷里的引擎）。没装 Node 时原来会回落到
@@ -7619,7 +7663,10 @@ public class ApiServer {
             return "{\"code\":-1,\"msg\":\"该源需要 Node 运行时（HGhubX 引擎）；请到 设置→本机插件 安装并启动 Node 运行时\"}";
         }
         if (base.isEmpty()) {
-            // park:/hgx: 缺的是 Node 引擎，别让用户去翻 jsRuntime 配置
+            // park:/hgx:/cat: 缺的是 Node 引擎，别让用户去翻 jsRuntime 配置
+            if (isCat) {
+                return "{\"code\":-1,\"msg\":\"该源需要 Node 运行时（猫源引擎）；请到 设置→本机插件 安装并启动 Node 运行时\"}";
+            }
             return (isPark || isHgx)
                     ? "{\"code\":-1,\"msg\":\"该源需要 Node 运行时（Park/HGhubX 引擎）；请先启动 Node 运行时\"}"
                     : "{\"code\":-1,\"msg\":\"jsRuntime 未配置：该源是 drpy 脚本，需要先启动 JS 运行时插件\"}";
@@ -7628,7 +7675,7 @@ public class ApiServer {
         if (!usePy && isPyApi(api) && !runtimeSupportsPy()) {
             return "{\"code\":-1,\"msg\":\"jsRuntime 只支持 .js：.py 源需要 pyrt 或内嵌 CPython（当前运行时 /health 报告 py=false）\"}";
         }
-        String kind = isPark ? "park runtime" : (isHgx ? "hgx runtime" : (usePy ? "py runtime" : "js runtime"));
+        String kind = isCat ? "cat runtime" : (isPark ? "park runtime" : (isHgx ? "hgx runtime" : (usePy ? "py runtime" : "js runtime")));
         try {
             String out = postToScriptRuntime(base, site, api, action, body);
             /*
@@ -7711,6 +7758,20 @@ public class ApiServer {
                             + "}";
                 }
             }
+            if (isCat) {
+                // 移动端/Park fallback：状态文件里 drpy 端口过期时，19332 的 park-server
+                // 也挂了同一个 cat-engine，可以兜住；再不行才报 Connection refused。
+                for (String altRaw : new String[]{hgxRuntimeAddr(), parkRuntimeAddr(), jsBase}) {
+                    String alt = altRaw == null ? "" : altRaw.trim().replaceAll("/$", "");
+                    if (alt.isEmpty() || isLocalQuickJsBase(alt) || sameRuntime(alt, base)) continue;
+                    try {
+                        return postToScriptRuntime(alt, site, api, action, body);
+                    } catch (java.net.ConnectException ignored) {
+                        /* 继续试下一个 Node 运行时 */
+                    }
+                }
+                if (!drpyBase.isEmpty() && sameRuntime(base, drpyBase)) clearDrpyRuntimeState();
+            }
             return "{\"code\":-1,\"msg\":"
                     + JSONObject.quote(kind + " Connection refused: " + String.valueOf(ce.getMessage()))
                     + "}";
@@ -7750,7 +7811,12 @@ public class ApiServer {
             // 由运行时按自己的方式解析——两个地方各猜一次一定会不一致。
             c.setRequestProperty("X-DRPY-Api", URLEncoder.encode(api, "UTF-8"));
             String ext = EXT.getOrDefault(site, "");
-            if (!ext.isEmpty()) c.setRequestProperty("X-DRPY-Ext", URLEncoder.encode(ext, "UTF-8"));
+            // URLEncoder 会把空格编成 '+'，drpy 侧只做 decodeURIComponent 不会还原；
+            // 统一用 %20，保证猫源 ext JSON 里带空格的字段原样保留。
+            if (!ext.isEmpty()) {
+                c.setRequestProperty("X-DRPY-Ext",
+                        URLEncoder.encode(ext, "UTF-8").replace("+", "%20"));
+            }
             c.getOutputStream().write((body == null ? "{}" : body).getBytes(StandardCharsets.UTF_8));
             int code = c.getResponseCode();
             InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
@@ -20606,21 +20672,31 @@ public class ApiServer {
             return;
         }
         final List<String> proxies = proxiesFromBody(in);
-        String[] smart = fetchConfigSmart(url, proxies);
-        String raw = smart[0];
-        String base = smart[1];
-        if (raw == null || raw.trim().isEmpty()) {
-            sendJson(ex, 502, "{\"code\":-1,\"msg\":\"fetch failed: " + url + "\"}");
-            return;
-        }
         JSONObject doc;
-        try {
-            doc = parseJsonLoose(raw, base);
-        } catch (Exception e) {
-            // 同上：JSONException 的 message 可能带整段二进制响应体
-            sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
-                    friendlyProbeError(e)) + "}");
-            return;
+        if (isCatSourceUrl(url)) {
+            try {
+                doc = buildCatConfigDoc(url, catImportRemote(url));
+            } catch (Exception e) {
+                sendJson(ex, 502, "{\"code\":-1,\"msg\":" + JSONObject.quote(
+                        "猫源导入失败：" + String.valueOf(e.getMessage())) + "}");
+                return;
+            }
+        } else {
+            String[] smart = fetchConfigSmart(url, proxies);
+            String raw = smart[0];
+            String base = smart[1];
+            if (raw == null || raw.trim().isEmpty()) {
+                sendJson(ex, 502, "{\"code\":-1,\"msg\":\"fetch failed: " + url + "\"}");
+                return;
+            }
+            try {
+                doc = parseJsonLoose(raw, base);
+            } catch (Exception e) {
+                // 同上：JSONException 的 message 可能带整段二进制响应体
+                sendJson(ex, 400, "{\"code\":-1,\"msg\":" + JSONObject.quote(
+                        friendlyProbeError(e)) + "}");
+                return;
+            }
         }
         JSONArray urls = doc.optJSONArray("urls");
         if (urls == null || urls.length() == 0) {
@@ -21377,17 +21453,27 @@ public class ApiServer {
             }
             JSONObject doc = preloaded;
             if (doc == null) {
-                String[] smart = fetchConfigSmart(url, proxies);
-                String raw = smart[0];
-                if (raw == null || raw.trim().isEmpty()) {
-                    o.put("ok", false).put("error", "连不上这个仓（可能已失效或被网络拦截）");
-                    return o;
+                if (isCatSourceUrl(url)) {
+                    try {
+                        JSONObject cr = catImportRemote(url);
+                        doc = buildCatConfigDoc(url, cr);
+                    } catch (Exception e) {
+                        o.put("ok", false).put("error", "猫源导入失败：" + String.valueOf(e.getMessage()));
+                        return o;
+                    }
+                } else {
+                    String[] smart = fetchConfigSmart(url, proxies);
+                    String raw = smart[0];
+                    if (raw == null || raw.trim().isEmpty()) {
+                        o.put("ok", false).put("error", "连不上这个仓（可能已失效或被网络拦截）");
+                        return o;
+                    }
+                    if (looksLikeHtml(raw)) {
+                        o.put("ok", false).put("error", HTML_CONFIG_ERROR);
+                        return o;
+                    }
+                    doc = parseJsonLoose(raw, smart[1]);
                 }
-                if (looksLikeHtml(raw)) {
-                    o.put("ok", false).put("error", HTML_CONFIG_ERROR);
-                    return o;
-                }
-                doc = parseJsonLoose(raw, smart[1]);
             }
             /*
              * 再套一层：仓里也可能又是多仓（嵌套索引）。这里只跟一层，
@@ -21434,7 +21520,7 @@ public class ApiServer {
                     || !doc.optString("spiderJvm", "").trim().isEmpty();
             o.put("ownSpider", ownSpider);
             java.util.Set<String> known = jarSpiderClasses();
-            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0;
+            int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0, cat = 0;
             for (int i = 0; i < sites.length(); i++) {
                 JSONObject s = sites.optJSONObject(i);
                 if (s == null) continue;
@@ -21458,6 +21544,10 @@ public class ApiServer {
                 }
                 if (apiLow.startsWith("hpp:")) {
                     hpp++;
+                    continue;
+                }
+                if (apiLow.startsWith("cat:")) {
+                    cat++;
                     continue;
                 }
                 if (apiLow.endsWith(".py")) {
@@ -21507,6 +21597,7 @@ public class ApiServer {
             o.put("park", park);
             o.put("hgx", hgx);
             o.put("hpp", hpp);
+            o.put("cat", cat);
             /*
              * 本端能不能解加密源包：iOS 恒 false（见 Jars.guardSupported）。
              * 前端/文案据此把「本端不支持」和「源包坏了」分开说。
@@ -21531,12 +21622,12 @@ public class ApiServer {
              * park:/hgx:/hpp: 只认 Node 引擎（判据见 nodeEngineUsable）。
              * 以前这两类根本没进统计，摊上"四个桶全 0"就被读成"仓坏了"。
              */
-            boolean engineUp = (park > 0 || hgx > 0 || hpp > 0) && nodeEngineUsable();
+            boolean engineUp = (park > 0 || hgx > 0 || hpp > 0 || cat > 0) && nodeEngineUsable();
             o.put("runtime", rtUp ? "up" : (script > 0 ? "down" : "na"));
             o.put("runtimePy", rtUp ? (rtPy ? "yes" : "no") : "unknown");
-            o.put("nodeEngine", (park + hgx + hpp) > 0 ? (engineUp ? "up" : "down") : "na");
+            o.put("nodeEngine", (park + hgx + hpp + cat) > 0 ? (engineUp ? "up" : "down") : "na");
             int scriptUsable = rtUp ? (script - scriptPy) + (rtPy ? scriptPy : 0) : 0;
-            int engineUsable = engineUp ? park + hgx + hpp : 0;
+            int engineUsable = engineUp ? park + hgx + hpp + cat : 0;
             int usable = inJar + dir + scriptUsable + engineUsable;
             /*
              * 给人看的一句话。用户不需要知道 csp_ 是什么，只需要知道
@@ -21548,7 +21639,7 @@ public class ApiServer {
              *   hintDetail = 长解释，留给 title
              */
             o.put("usable", usable);
-            int needNode = (engineUp ? 0 : park + hgx + hpp) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
+            int needNode = (engineUp ? 0 : park + hgx + hpp + cat) + ((!rtUp && script > scriptPy) ? (script - scriptPy) : 0);
             int needPy = rtUp ? (rtPy ? 0 : scriptPy) : scriptPy;
             /*
              * 本机现用 jar 覆盖不到的类：切到这个仓会换成它自带的源包。
@@ -21576,7 +21667,7 @@ public class ApiServer {
             if (needNode > 0) gaps.add(needNode + " 站缺 Node 运行时");
             if (needPy > 0) gaps.add(needPy + " 站缺 Python 运行时");
             boolean nothingKnown = known == null && csp > 0
-                    && dir == 0 && script == 0 && park == 0 && hgx == 0 && hpp == 0;
+                    && dir == 0 && script == 0 && park == 0 && hgx == 0 && hpp == 0 && cat == 0;
             if (nothingKnown) {
                 // 本机没有内置 jar，也没有任何能直接判定的站：老实说"不知道"
                 o.put("hint", "判断不了（缺源包）");
@@ -22098,6 +22189,7 @@ public class ApiServer {
         final boolean isMerge = "merge".equals(mode);
         final String conflictMode = onConflict;
         final boolean preview = dryRun;
+        final boolean catSource = isCatSourceUrl(url);
         final List<String> proxies = proxiesParsed;
         // 配置 JSON 抓取用 proxies（fetchTextAccel）；jar 下载也要用同一套候选，
         // 否则 spider 指向 raw.githubusercontent 时"配置能拉、jar 拉不下来"。
@@ -22117,17 +22209,31 @@ public class ApiServer {
             }
         }
         if (raw == null) {
-            /*
-             * 粘的是站点首页、不是配置文件时，自动补一次 `/tv` 再试
-             * （2026-11-24 真机：用户填 `http://肥猫.net`，首页是 HTML，
-             * 配置在 `/tv`）。只在「URL 没有路径 + 内容确实是网页」时补，
-             * 有路径的地址（用户已指明）一律不动。
-             */
-            String[] smart = fetchConfigSmart(url, proxies);
-            raw = smart[0];
-            if (!url.equals(smart[1])) {
-                url = smart[1];
-                configBase = smart[1];
+            if (catSource) {
+                // 猫源 `.js.md5` 不是 JSON 配置：交给 drpy 猫源引擎下载壳+真身并展开站点，
+                // 再合成一份标准 sites JSON，复用预览/diff/写入/多包快照整条链路。
+                try {
+                    JSONObject catRes = catImportRemote(url);
+                    raw = buildCatConfigDoc(url, catRes).toString();
+                    configBase = url;
+                } catch (Exception e) {
+                    sendJson(ex, 502, "{\"code\":-1,\"msg\":" + JSONObject.quote(
+                            "猫源导入失败：" + String.valueOf(e.getMessage())) + "}");
+                    return;
+                }
+            } else {
+                /*
+                 * 粘的是站点首页、不是配置文件时，自动补一次 `/tv` 再试
+                 * （2026-11-24 真机：用户填 `http://肥猫.net`，首页是 HTML，
+                 * 配置在 `/tv`）。只在「URL 没有路径 + 内容确实是网页」时补，
+                 * 有路径的地址（用户已指明）一律不动。
+                 */
+                String[] smart = fetchConfigSmart(url, proxies);
+                raw = smart[0];
+                if (!url.equals(smart[1])) {
+                    url = smart[1];
+                    configBase = smart[1];
+                }
             }
         }
         if (raw == null || raw.trim().isEmpty()) {
@@ -22301,7 +22407,7 @@ public class ApiServer {
                 //   hgx: 同理（它是包 id，源包由 syncHgxSources 落到 hgx-sources）；
                 //   hpp: 同理（插件 id，插件由 hpp-sources 落盘）。
                 if (!api.startsWith("http") && !api.startsWith("js:") && !api.startsWith("park:")
-                        && !api.startsWith("hgx:") && !api.startsWith("hpp:")) {
+                        && !api.startsWith("hgx:") && !api.startsWith("hpp:") && !api.startsWith("cat:")) {
                     api = resolveUrl(configBase, api);
                 }
             } else if (api.startsWith("node:")) {
@@ -22478,6 +22584,7 @@ public class ApiServer {
             int parkSites = 0;
             int hgxSites = 0;
             int hppSites = 0;
+            int catSites = 0;
             for (int i = 0; i < kept.length(); i++) {
                 JSONObject s = kept.optJSONObject(i);
                 if (s == null) continue;
@@ -22485,6 +22592,7 @@ public class ApiServer {
                 if (api.startsWith("park:")) parkSites++;
                 else if (api.startsWith("hgx:")) hgxSites++;
                 else if (api.startsWith("hpp:")) hppSites++;
+                else if (api.startsWith("cat:")) catSites++;
                 else if (api.endsWith(".py")) pySites++;
                 else if (api.endsWith(".js") || api.contains(".js?")) jsSites++;
             }
@@ -22508,6 +22616,7 @@ public class ApiServer {
                     .put("parkSites", parkSites)
                     .put("hgxSites", hgxSites)
                     .put("hppSites", hppSites)
+                    .put("catSites", catSites)
                     // 引擎源页：这次导入会不会顺带拉脚本/插件（预览里先让用户看见）
                     .put("parkSources", absolutizeSpec(doc.optString("parkSources", "").trim(), url))
                     .put("hgxSources", absolutizeSpec(doc.optString("hgxSources", "").trim(), url))
@@ -22823,6 +22932,239 @@ public class ApiServer {
                 + " -> " + okCount + " sites, " + skipped.length() + " skipped, table now "
                 + SITES.size());
         sendJson(ex, 200, res.toString());
+    }
+
+    /** 猫源入口：Fongmi / 猫影视 / 猫爪的 Node 整包源入口是 `.js.md5`（MD5 校验文件）。 */
+    private static boolean isCatSourceUrl(String url) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase();
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        int h = u.indexOf('#');
+        if (h >= 0) u = u.substring(0, h);
+        return u.endsWith(".js.md5");
+    }
+
+    private static String catSha256Hex(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    /**
+     * 调 drpy 内置猫源引擎的 `/cat/import`：下载并校验引导壳 / 配置 / 真身 bundle，
+     * 启动 Worker 后拿回展开的站点列表。等首启下载+校验，超时给足 120 秒。
+     */
+    private static JSONObject catImportRemote(String url) throws Exception {
+        String base = catRuntimeAddr();
+        if (base.isEmpty()) {
+            throw new IOException("需要 Node 运行时（猫源引擎）；请到 设置→本机插件 安装并启动 Node 运行时");
+        }
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                base.replaceAll("/$", "") + "/cat/import").openConnection();
+        try {
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(4_000);
+            c.setReadTimeout(120_000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            byte[] payload = ("{\"url\":" + JSONObject.quote(url) + "}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            c.getOutputStream().write(payload);
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String text = read(in);
+            if (code >= 400) {
+                throw new IOException("猫源引擎 HTTP " + code
+                        + (text == null || text.trim().isEmpty() ? "" : "：" + firstLine(text)));
+            }
+            if (text == null || text.trim().isEmpty()) {
+                throw new IOException("猫源引擎返回空响应");
+            }
+            JSONObject obj;
+            try {
+                obj = new JSONObject(text);
+            } catch (Exception pe) {
+                throw new IOException("猫源引擎返回非 JSON：" + firstLine(text));
+            }
+            if (!obj.optBoolean("ok", false)) {
+                String err = obj.optString("error", "猫源配置导入失败");
+                throw new IOException(err);
+            }
+            JSONArray sites = obj.optJSONArray("sites");
+            if (sites == null || sites.length() == 0) {
+                throw new IOException("猫源配置里没有启用的站点");
+            }
+            return obj;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /**
+     * 把猫源引擎返回的站点列表合成标准 Meow 配置 JSON（与 Fongmi/xiugou 的
+     * `catnode` ext 约定对齐）：api=`cat:node`，ext 为
+     * `{bundleUrl, md5, configMd5, route, siteExt}`，key 带源哈希前缀避免多猫源冲突。
+     * 之后完整的预览 / diff / 写入 / 多包快照链路直接复用。
+     */
+    private static JSONObject buildCatConfigDoc(String url, JSONObject res) throws Exception {
+        String bundleUrl = res.optString("url", "").trim();
+        if (bundleUrl.isEmpty()) bundleUrl = url;
+        String md5 = res.optString("md5", "");
+        String configMd5 = res.optString("configMd5", "");
+        JSONArray sitesIn = res.optJSONArray("sites");
+        String prefix = "cat_" + catSha256Hex(url).substring(0, 12) + "_";
+        java.util.Set<String> used = new java.util.HashSet<>();
+        boolean hasSettings = false;
+        for (int i = 0; i < sitesIn.length(); i++) {
+            JSONObject s = sitesIn.optJSONObject(i);
+            if (s == null) continue;
+            String route = s.optString("api", "").trim().toLowerCase();
+            String name = s.optString("name", "");
+            if (route.contains("baseset") || route.contains("settings") || name.contains("配置")) {
+                hasSettings = true;
+                break;
+            }
+        }
+        JSONArray outSites = new JSONArray();
+        if (!hasSettings) {
+            JSONObject ext = new JSONObject()
+                    .put("bundleUrl", bundleUrl).put("md5", md5)
+                    .put("configMd5", configMd5).put("route", "@settings");
+            JSONObject s = new JSONObject()
+                    .put("key", prefix + "settings")
+                    .put("name", "猫源配置中心")
+                    .put("type", 3)
+                    .put("api", "cat:node")
+                    .put("ext", ext.toString())
+                    .put("searchable", 0);
+            outSites.put(s);
+            used.add(prefix + "settings");
+        }
+        for (int i = 0; i < sitesIn.length(); i++) {
+            JSONObject s = sitesIn.optJSONObject(i);
+            if (s == null) continue;
+            String route = s.optString("api", "").trim();
+            if (route.isEmpty()) continue;
+            String rawKey = s.optString("key", "").trim();
+            if (rawKey.isEmpty()) rawKey = route;
+            String key = prefix + rawKey;
+            int dup = 1;
+            while (used.contains(key)) key = prefix + rawKey + "_" + (dup++);
+            used.add(key);
+            JSONObject ext = new JSONObject()
+                    .put("bundleUrl", bundleUrl).put("md5", md5)
+                    .put("configMd5", configMd5).put("route", route);
+            Object siteExt = s.opt("ext");
+            if (siteExt != null && siteExt != JSONObject.NULL) ext.put("siteExt", siteExt);
+            JSONObject o = new JSONObject()
+                    .put("key", key)
+                    .put("name", s.optString("name", rawKey))
+                    .put("type", s.optInt("type", 3))
+                    .put("api", "cat:node")
+                    .put("ext", ext.toString());
+            for (String k : new String[]{"searchable", "filterable", "changeable",
+                    "playerType", "timeout", "style"}) {
+                Object v = s.opt(k);
+                if (v != null && v != JSONObject.NULL) o.put(k, v);
+            }
+            outSites.put(o);
+        }
+        JSONObject doc = new JSONObject();
+        doc.put("sites", outSites);
+        return doc;
+    }
+
+    /**
+     * 猫源本机播放代理：`/api/cat/proxy?url=http://127.0.0.1:<catPort>/spider/...`
+     * 转发到 Node 猫源引擎的同名端点，保留 Range 等请求头用于 MP4 拖动 / HLS 分片。
+     * 仅允许回环 worker 的 `/spider/` 路径，避免被当成通用代理。
+     */
+    private static void handleCatProxy(HttpExchange ex) throws Exception {
+        ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        ex.getResponseHeaders().set("Access-Control-Expose-Headers",
+                "Content-Range, Content-Length, Accept-Ranges, Content-Type, ETag");
+        String method = ex.getRequestMethod();
+        if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+            sendJson(ex, 405, "{\"code\":-1,\"msg\":\"method not allowed\"}");
+            return;
+        }
+        Map<String, String> q = query(ex);
+        String target = q.get("url");
+        if (target == null) target = "";
+        target = target.trim();
+        java.net.URL tu;
+        try {
+            tu = new java.net.URL(target);
+        } catch (Exception e) {
+            sendJson(ex, 400, "{\"code\":-1,\"msg\":\"bad url\"}");
+            return;
+        }
+        String th = tu.getHost() == null ? "" : tu.getHost().toLowerCase();
+        String tp = tu.getPath() == null ? "" : tu.getPath();
+        if (!"http".equalsIgnoreCase(tu.getProtocol())
+                || (!th.equals("127.0.0.1") && !th.equals("localhost"))
+                || !tp.startsWith("/spider/")) {
+            sendJson(ex, 403, "{\"code\":-1,\"msg\":\"cat proxy target not allowed\"}");
+            return;
+        }
+        String base = catRuntimeAddr();
+        if (base.isEmpty()) {
+            sendJson(ex, 503, "{\"code\":-1,\"msg\":\"猫源运行时未启动\"}");
+            return;
+        }
+        HttpURLConnection c = null;
+        try {
+            String proxyUrl = base.replaceAll("/$", "") + "/cat/proxy?url="
+                    + URLEncoder.encode(target, "UTF-8");
+            c = (HttpURLConnection) new URL(proxyUrl).openConnection();
+            c.setRequestMethod(method);
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(4_000);
+            c.setReadTimeout(60_000);
+            for (String h : new String[]{"Range", "If-Range", "Accept", "User-Agent"}) {
+                String v = ex.getRequestHeaders().getFirst(h);
+                if (v != null && !v.isEmpty()) c.setRequestProperty(h, v);
+            }
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            Headers oh = ex.getResponseHeaders();
+            for (String h : new String[]{"Content-Type", "Content-Range", "Accept-Ranges",
+                    "Cache-Control", "ETag", "Last-Modified"}) {
+                String v = c.getHeaderField(h);
+                if (v != null && !v.isEmpty()) oh.set(h, v);
+            }
+            long len = c.getContentLengthLong();
+            boolean isHead = "HEAD".equalsIgnoreCase(method);
+            if (isHead || code == 204 || code == 304) {
+                ex.sendResponseHeaders(code, -1);
+            } else if (len >= 0) {
+                ex.sendResponseHeaders(code, len);
+            } else {
+                ex.sendResponseHeaders(code, 0);
+            }
+            if (!isHead && in != null) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) ex.getResponseBody().write(buf, 0, n);
+            }
+            try { ex.getResponseBody().flush(); } catch (Exception ignored) { /* client gone */ }
+        } catch (Exception e) {
+            try {
+                sendJson(ex, 502, "{\"code\":-1,\"msg\":" + JSONObject.quote(
+                        "猫源播放代理失败：" + String.valueOf(e.getMessage())) + "}");
+            } catch (Exception ignored) {
+                /* 已发响应头（流式传输中失败）时无法再改状态码 */
+            }
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     /**

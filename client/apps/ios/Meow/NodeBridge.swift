@@ -157,6 +157,13 @@ enum NodeBridge {
             let hongguoData = docs.appendingPathComponent("gateway/hongguo")
             try? FileManager.default.createDirectory(at: hongguoData, withIntermediateDirectories: true)
             setenv("HONGGUO_DATA_DIR", hongguoData.path, 1)
+            /*
+             * 猫源（猫爪/猫影视 Node 整包）：bundle 缓存与 profile 状态落
+             * Documents/gateway/catnode，升级载荷不丢。
+             */
+            let catData = docs.appendingPathComponent("gateway/catnode")
+            try? FileManager.default.createDirectory(at: catData, withIntermediateDirectories: true)
+            setenv("CATRT_DATA", catData.path, 1)
         }
         let script = dir.appendingPathComponent("danmu_api/server.js").path
         guard FileManager.default.fileExists(atPath: script) else {

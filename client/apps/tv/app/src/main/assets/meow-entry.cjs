@@ -59,6 +59,7 @@ envDefault('PARKRT_CACHE', path.join(GATEWAY_DIR, 'cache', 'park'))
 envDefault('HGXRT_CACHE', path.join(GATEWAY_DIR, 'cache', 'hgx'))
 envDefault('HPPRT_CACHE', path.join(GATEWAY_DIR, 'cache', 'hpp'))
 envDefault('HONGGUO_DATA_DIR', path.join(GATEWAY_DIR, 'hongguo'))
+envDefault('CATRT_DATA', path.join(GATEWAY_DIR, 'catnode'))
 envDefault('MEOW_DRPY_STATE', path.join(GATEWAY_DIR, 'drpy-runtime.json'))
 
 /** 把关键失败同步到 App 的跨进程日志（投影仪没有 logcat，只能靠这个看现场）。 */

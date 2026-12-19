@@ -151,12 +151,14 @@ services:
       - ../../data/park-sources:/data/park-sources:ro
       # 红果门面 device_id/keystore 与列表缓存（升级/重建容器不丢设备身份）。
       - ../../data/hongguo:/data/hongguo
+      - ../../data/catnode:/data/catnode
     environment:
       <<: *meow-proxy-env
       DRPY_PORT: "9330"
       DRPY_STRIP_REMOTE: "1"
       PARKRT_SOURCES: /data/park-sources
       HONGGUO_DATA_DIR: /data/hongguo
+      CATRT_DATA: /data/catnode
       # 容器间互信：apiserver / pyrt 从 docker 网桥（172.x）过来，源地址永远不是回环。
       # ★ 安全性依赖上面的端口只绑 127.0.0.1 —— 否则 DNAT 会让局域网请求也显示成
       #   网桥地址（172.x.0.1），私有网段判定就变成"谁都能执行脚本"。

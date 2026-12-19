@@ -2376,6 +2376,7 @@ export interface ConfigImportResult {
   /** 这份配置里 py / js 站点各多少（预览时提示运行时缺口） */
   pySites?: number
   jsSites?: number
+  catSites?: number
   /** 这份配置自带的顶层 spider（dex jar），空 = 没有 */
   importedSpider?: string
   /** 本地当前的顶层 spider */
