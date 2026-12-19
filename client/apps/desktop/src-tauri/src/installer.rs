@@ -886,6 +886,18 @@ impl Installer {
         format!("{base}{rel}")
     }
 
+    /// 清空当前下载槽；若还挂着子进程则先杀掉再等回收，避免留下孤儿 curl
+    /// （try_wait 异常等提前返回路径会走到这里）。
+    fn clear_active(&self) {
+        let mut g = self.active.lock().unwrap();
+        if let Some(mut a) = g.take() {
+            if let Some(mut c) = a.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     /// 取消当前任务。
     pub fn cancel(&self) {
         let mut g = self.active.lock().unwrap();
@@ -1227,6 +1239,12 @@ impl Installer {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.active.lock().unwrap();
+            // 同一时间只允许一个下载（对齐 appupdate.rs）。并发进入会互相覆盖
+            // Active：先结束的那个把槽清成 None，另一个的等待循环就永远读到
+            // None → 同样表现为「卡 99%、取消无效」。
+            if g.is_some() {
+                return Err("已有下载在进行，请等待完成后再试".into());
+            }
             *g = Some(Active {
                 cancel: cancel.clone(),
                 child: None,
@@ -1245,10 +1263,12 @@ impl Installer {
                 total: entry.size,
                 message: "从本地复制".into(),
             });
-            std::fs::copy(local, &out).map_err(|e| format!("复制本地插件包失败: {e}"))?;
-            let mut g = self.active.lock().unwrap();
-            *g = None;
-            drop(g);
+            if let Err(e) = std::fs::copy(local, &out) {
+                // 失败也要清槽：否则残留 Some 会让后续下载被「已有下载在进行」挡住
+                self.clear_active();
+                return Err(format!("复制本地插件包失败: {e}"));
+            }
+            self.clear_active();
             return Ok(out);
         }
 
@@ -1257,7 +1277,7 @@ impl Installer {
         for (i, u) in urls.iter().enumerate() {
             // 候选间没有子进程在跑；用户此时点「取消」也要立刻退出，别开下一条。
             if cancel.load(Ordering::SeqCst) {
-                *self.active.lock().unwrap() = None;
+                self.clear_active();
                 return Err("已取消".into());
             }
             if i > 0 {
@@ -1278,7 +1298,14 @@ impl Installer {
             {
                 let mut g = self.active.lock().unwrap();
                 match g.as_mut() {
-                    Some(a) => a.child = None,
+                    Some(a) => {
+                        // 正常失败时 child 已在 download_one 里清空；try_wait 异常等
+                        // 提前返回会留下句柄，杀掉再丢，避免孤儿 curl 继续写同一个文件
+                        if let Some(mut c) = a.child.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
                     None => {
                         *g = Some(Active {
                             cancel: cancel.clone(),
@@ -1289,17 +1316,17 @@ impl Installer {
             }
             match self.download_one(id, u, &out, entry, &cancel) {
                 Ok(()) => {
-                    *self.active.lock().unwrap() = None;
+                    self.clear_active();
                     return Ok(out);
                 }
                 Err(e) if e == "已取消" => {
-                    *self.active.lock().unwrap() = None;
+                    self.clear_active();
                     return Err(e);
                 }
                 Err(e) => last_err = e,
             }
         }
-        *self.active.lock().unwrap() = None;
+        self.clear_active();
         let msg = if last_err.is_empty() {
             "没有可用的下载地址".to_string()
         } else {
@@ -1489,6 +1516,28 @@ impl Installer {
                     return Err(msg);
                 }
                 break;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                // 取消可能发生在子进程登记之前（那一刻 cancel() 没 child 可杀）；
+                // 等待循环里补杀一次，否则要等 curl 自己下完/超时才响应取消。
+                let child = {
+                    let mut g = self.active.lock().unwrap();
+                    g.as_mut().and_then(|a| a.child.take())
+                };
+                if let Some(mut c) = child {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let _ = std::fs::remove_file(out);
+                self.set_progress(Progress {
+                    id: id.to_string(),
+                    stage: "cancelled".into(),
+                    percent: 0.0,
+                    received: 0,
+                    total: entry.size,
+                    message: "已取消".into(),
+                });
+                return Err("已取消".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
