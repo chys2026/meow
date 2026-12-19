@@ -178,12 +178,14 @@ describe('播放诊断面板弹幕指标', () => {
     expect(player).toContain('diag: dmDiag.value')
   })
 
-  it('播放信息面板保留上一版弹幕指标，去掉新增冗长调试字段', () => {
-    expect(player).toContain('弹幕 {{ debugSnapshot.biz.danmaku.count }} 条')
+  it('播放信息面板保留上一版弹幕指标并只补充关键诊断项', () => {
+    expect(player).toContain('弹幕 {{ debugSnapshot.biz.danmaku.count }}')
     expect(player).toContain('来源 {{ debugSnapshot.biz.danmaku.source }}')
     expect(player).toContain('覆盖 {{ pct(debugSnapshot.biz.danmaku.cover) }}')
-    expect(player).not.toContain('dmStateLabel(debugSnapshot.biz.danmaku.state)')
-    expect(player).not.toContain('重试倒计时')
+    expect(player).toContain('dmStateLabel(debugSnapshot.biz.danmaku.state)')
+    expect(player).toContain('重试倒计时')
+    expect(player).toContain('dmReasonLabel(debugSnapshot.biz.danmaku.reason)')
+    expect(player).toContain('洪峰采样')
     expect(player).not.toContain('debugSnapshot.biz.nativeDanmaku')
     expect(player).not.toContain('参数 {{ debugSnapshot.biz.danmaku.diag }}')
     expect(player).not.toContain('预取 {{ debugSnapshot.biz.prefetch }}')

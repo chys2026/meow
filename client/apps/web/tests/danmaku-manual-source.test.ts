@@ -39,12 +39,12 @@ describe('手选来源展示名', () => {
 describe('VideoPlayer 来源显示与持久化', () => {
   const player = read('src/components/player/VideoPlayer.vue')
 
-  it('左上角/面板来源优先用手选通道与平台名，不再被 direct 盖成笼统的直取', () => {
+  it('左上角/面板来源优先用手选通道与平台名；非手选的 direct 仍按上一版显示「直取」', () => {
     expect(player).toContain('const manual = dmPickSourceLabel(dmManualLabel.value, dmManualVia.value)')
-    expect(player).toContain("direct: '手动直连'")
+    expect(player).toContain("direct: '直取'")
     expect(player).toContain("danmu_api: '聚合站'")
     expect(player).toContain("aggregator: '聚合站'")
-    expect(player).not.toContain("direct: '直取'")
+    expect(player).not.toContain("direct: '手动直连'")
   })
 
   it('手选/沿用/恢复都记录并还原 label + via', () => {

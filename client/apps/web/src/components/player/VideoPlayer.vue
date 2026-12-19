@@ -894,12 +894,23 @@ function decodeDmParams(raw: string): string {
   const prefer = kv.get('prefer')
   if (prefer) out.push(`优先 ${prefer}`)
   const via = kv.get('via')
-  if (via) out.push(via === 'spider' ? '源自带弹幕' : via === 'direct' ? '手动直连' : via === 'aggregator' ? '聚合站' : `来源 ${via}`)
+  if (via) out.push(via === 'spider' ? '源自带弹幕' : via === 'direct' ? '指定源直取' : via === 'aggregator' ? '聚合站' : `来源 ${via}`)
   const host = kv.get('host')
   if (host) out.push(host)
   if (kv.get('fallback') === '1') out.push('直取失败已回退标题搜索')
   if (raw.includes('fresh=1')) out.push('强制重抓')
   return out.join(' · ')
+}
+
+function dmStateLabel(state: string): string {
+  switch (state) {
+    case 'loading': return '加载中'
+    case 'retry': return '失败待重试'
+    case 'no-data': return '源站暂无弹幕'
+    case 'failed': return '加载失败'
+    case 'ready': return '正常'
+    default: return '空闲'
+  }
 }
 
 function dmReasonLabel(reason: string): string {
@@ -8410,7 +8421,8 @@ function onKeyUp(e: KeyboardEvent) {
  * 另加 unknown（老缓存没记来源）与 none（全部失败）。
  *
  * <p>2026-12-19：手选源优先用候选记录的「通道 · 平台名」（手动直连 / 聚合站），
- * 不再被后端直取响应头里的 `direct` 盖成笼统的「直取」；自动源的聚合统一叫「聚合站」。
+ * 不再被后端直取响应头里的 `direct` 盖成笼统的「直取」；非手选的直取仍按上一版显示「直取」，
+ * 自动源的聚合统一叫「聚合站」。
  */
 const dmSourceLabel = computed(() => {
   if (dmOverrideUrl.value) {
@@ -8424,7 +8436,7 @@ const dmSourceLabel = computed(() => {
     danmu_api: '聚合站',
     aggregator: '聚合站',
     spider: '源自带',
-    direct: '手动直连',
+    direct: '直取',
     disk: '本地缓存',
     local: '本地缓存',
     unknown: '未知来源',
@@ -11375,8 +11387,11 @@ defineExpose({
             滚/顶/底 三段计数和密度档已去掉（恒为 0 / 与设置项重复）。
           -->
           <div class="flex flex-wrap gap-x-3 text-ink-3">
+            <span :class="debugSnapshot.biz.danmaku.state === 'failed' || debugSnapshot.biz.danmaku.state === 'retry' ? 'text-hot' : (debugSnapshot.biz.danmaku.state === 'ready' || debugSnapshot.biz.danmaku.state === 'no-data' ? '' : 'text-warn')">
+              状态 {{ dmStateLabel(debugSnapshot.biz.danmaku.state) }}
+            </span>
             <span>
-              弹幕 {{ debugSnapshot.biz.danmaku.count }} 条 ·
+              弹幕 {{ debugSnapshot.biz.danmaku.count }}<template v-if="debugSnapshot.biz.danmaku.total > debugSnapshot.biz.danmaku.count"> / {{ debugSnapshot.biz.danmaku.total }}{{ debugSnapshot.biz.danmaku.truncated ? '+' : '' }}</template> 条 ·
               在场 {{ debugSnapshot.biz.danmaku.onScreen }}/{{ debugSnapshot.biz.danmaku.lanes }}轨
             </span>
             <span>来源 {{ debugSnapshot.biz.danmaku.source }}</span>
@@ -11385,8 +11400,21 @@ defineExpose({
             <span :class="debugSnapshot.biz.danmaku.cover > 0 && debugSnapshot.biz.danmaku.cover < 0.8 ? 'text-warn' : ''">
               覆盖 {{ pct(debugSnapshot.biz.danmaku.cover) }}
             </span>
+            <span v-if="debugSnapshot.biz.danmaku.localCount > 0">本地命中 {{ debugSnapshot.biz.danmaku.localCount }}</span>
+            <span v-if="debugSnapshot.biz.danmaku.requests > 0">
+              请求 {{ debugSnapshot.biz.danmaku.requests }} 次<template v-if="debugSnapshot.biz.danmaku.lastMs != null"> · 最近 {{ debugSnapshot.biz.danmaku.lastMs }}ms<template v-if="debugSnapshot.biz.danmaku.lastHttp != null"> · HTTP {{ debugSnapshot.biz.danmaku.lastHttp }}</template></template>
+            </span>
+            <span v-if="debugSnapshot.biz.danmaku.retryInMs != null" class="text-warn">
+              重试倒计时 {{ Math.ceil(debugSnapshot.biz.danmaku.retryInMs / 1000) }}s
+            </span>
             <span v-if="debugSnapshot.biz.danmaku.warn" class="text-warn">⚠ {{ debugSnapshot.biz.danmaku.warn }}</span>
+            <span v-if="debugSnapshot.biz.danmaku.sampled > 0" class="text-warn">
+              洪峰采样 {{ debugSnapshot.biz.danmaku.sampled }}（{{ debugSnapshot.biz.danmaku.bursts }} 次）
+            </span>
             <span>校准 {{ debugSnapshot.biz.danmaku.offset > 0 ? '+' : '' }}{{ debugSnapshot.biz.danmaku.offset.toFixed(1) }}s</span>
+          </div>
+          <div v-if="debugSnapshot.biz.danmaku.reason" class="break-all text-warn">
+            原因 {{ dmReasonLabel(debugSnapshot.biz.danmaku.reason) }}（{{ debugSnapshot.biz.danmaku.reason }}）
           </div>
         </div>
 

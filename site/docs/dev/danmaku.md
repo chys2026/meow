@@ -152,7 +152,7 @@ iqiyi / tencent / danmu_api / aggregator
   `via=direct` → `手动直连 · 平台名`，`via=aggregator` → `聚合站 · 平台名`（`label` 为聚合/聚合站等泛词时只显示通道）。
   控制栏左上角、弹幕面板「来源」、调试快照 `source`、沿用/偏好提示共用同一文案；后端直取的 `X-Danmaku-Source: direct` 不再把来源盖成「直取」。
 - 手选的 `label` + `via` 随 sessionStorage 当前集覆盖项与本剧长期偏好一起持久化；恢复/切集沿用同源候选时原样还原。
-- 自动源标签映射：`danmu_api` / `aggregator` →「聚合站」，`direct` →「手动直连」，`spider` →「源自带」，`disk`/`local` →「本地缓存」。
+- 自动源标签映射：`danmu_api` / `aggregator` →「聚合站」，`direct` →「直取」（非手选直取保持上一版文案），`spider` →「源自带」，`disk`/`local` →「本地缓存」。
 - 手动搜索列表行徽标与筛选胶囊标题同步改为「手动直连 / 聚合站」。
 - 顶部居中悬浮条（加载/空态轻提示）已移除；空态/失败操作只在控制栏顶栏与弹幕面板提供。
 
@@ -167,7 +167,8 @@ iqiyi / tencent / danmu_api / aggregator
   （`source/at/ok/host/raw/filtered/kept/rules/offsetMs/block/autoFit/opacity/scale/duration/area/overlay{...}`）；
   `TvBridge.nativeDanmakuStats()` 返回该 JSON；Web `nativeBridge.ts` 的 `syncNativeDanmakuStats()` 同步并缓存，
   `PlayView.vue` 在 `syncProgressFromNative()` 写客户端 `danmaku` 日志；`VideoPlayer.vue` 的 `window.__playerDebug`
-  快照保留 `nativeDanmaku` 供自动化/AI 诊断读取，播放信息面板本身只保留上一版的精简弹幕指标（条数/在场/来源/滚顶底/覆盖/warn/校准）。
+  快照保留 `nativeDanmaku` 供自动化/AI 诊断读取。播放信息面板保留上一版的弹幕指标（条数/在场/来源/滚顶底/覆盖/warn/校准），
+  并只补充排障必需项：状态、失败/空态原因、重试倒计时、本地命中、请求次数/最近耗时/HTTP、洪峰采样（条件显示）。
 
 ## 七、渲染参数
 
