@@ -429,6 +429,57 @@ class AutoAnswerTest(unittest.IsolatedAsyncioTestCase):
         kwargs = mocked.call_args.kwargs
         self.assertIn("源站不能读取", kwargs.get("context") or "")
 
+    async def test_semantic_gate_uncertain_followup_clarifies_with_bot_context(self):
+        auto = self.make()
+        auto.context_provider = lambda group, user, **kwargs: {
+            "text": "- 10:06 MeowBot：猫窝 v1.6.1 已发布"
+        }
+        result = {"answer": False, "confidence": 0.4, "reason": "对象不明", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "怎么用呀"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("刚才", self.sent[0]["text"])
+        sent = [x for x in self.decisions.recent(10) if x["action"] == "sent"]
+        self.assertEqual(sent[0]["reason"], "clarify")
+
+    async def test_semantic_gate_uncertain_without_bot_context_still_filters(self):
+        auto = self.make()
+        auto.context_provider = lambda group, user, **kwargs: {
+            "text": "- 10:05 群友A：今天吃什么"
+        }
+        result = {"answer": False, "confidence": 0.4, "reason": "对象不明", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "怎么用呀"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.sent, [])
+        filtered = [x for x in self.decisions.recent(10) if x["action"] == "filtered"]
+        self.assertTrue(any(x["reason"] == "semantic_non_question" for x in filtered))
+
+    async def test_semantic_gate_confident_non_question_with_bot_context_filters(self):
+        auto = self.make()
+        auto.context_provider = lambda group, user, **kwargs: {
+            "text": "- 10:06 MeowBot：猫窝 v1.6.1 已发布"
+        }
+        result = {"answer": False, "confidence": 0.95, "reason": "无关闲聊", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "怎么用呀"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.sent, [])
+
+    async def test_semantic_gate_uncertain_followup_shadow_only_records(self):
+        auto = self.make(mode="shadow")
+        auto.context_provider = lambda group, user, **kwargs: {
+            "text": "- 10:06 MeowBot：猫窝 v1.6.1 已发布"
+        }
+        result = {"answer": False, "confidence": 0.4, "reason": "对象不明", "model": "m"}
+        with mock.patch("meowbot.autoanswer.llm.classify_auto_question", return_value=result):
+            auto.consider("g1", msg("m1", "怎么用呀"))
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.sent, [])
+        shadow = [x for x in self.decisions.recent(10) if x["action"] == "shadow"]
+        self.assertTrue(any(x["reason"] == "would_clarify" for x in shadow))
+
     async def test_plain_chat_not_considered(self):
         auto = self.make()
         auto.consider("g1", msg("m1", "点开看看"))

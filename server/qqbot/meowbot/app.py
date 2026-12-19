@@ -780,6 +780,18 @@ class MeowClient(botpy.Client):
 
     async def _send_active(self, group_openid: str, content: str):
         await self.api.post_group_message(group_openid=group_openid, msg_type=0, content=content)
+        if getattr(self, "recent", None) is not None and str(content or "").strip():
+            try:
+                self.recent.put(
+                    group_openid,
+                    f"bot-active-{time.time_ns()}",
+                    "bot",
+                    str(content or ""),
+                    (),
+                    "",
+                )
+            except Exception as exc:
+                log.debug("记录主动消息失败：%s", type(exc).__name__)
 
     def context_snapshot(
         self,

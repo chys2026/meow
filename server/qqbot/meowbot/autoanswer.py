@@ -71,6 +71,16 @@ HEDGE_WORDS = (
     "文档没写", "文档里没", "无法回答", "模型暂时不可用", "稍后再试",
 )
 INSTRUCTION_TAIL = re.compile(r"(一下|看看|试试|试试看)$")
+# 语义门卫不确定时的兜底：仅当消息像追问且上下文里有机器人刚发的消息，才补一句引导。
+_FOLLOWUP_HINT_RE = re.compile(
+    r"(怎么|咋|如何|为什么|为啥|什么|啥|哪|谁|能不能|可不可以|可以吗|"
+    r"行不行|是不是|有没有|吗|呢|？|\?)"
+)
+_BOT_CONTEXT_RE = re.compile(r"(?:^|\n)- \d{1,2}:\d{2} MeowBot：")
+CLARIFY_TEXT = (
+    "你是在问刚才 Meow 相关的内容吗？可以说下具体想了解哪一步"
+    "（比如更新、安装或某个功能），或者直接 @我，我按你的端帮你查。"
+)
 
 def _clean(text) -> str:
     # @ 提及在正文里是 <@openid>，不进问题文本，避免 32 位 id 进检索/日志。
@@ -851,9 +861,18 @@ class AutoAnswerer:
         if isinstance(result, dict) and "answer" in result:
             note = result.get("reason") or ""
             model = result.get("model") or ""
+            confidence = float(result.get("confidence") or 0.0)
             if not result.get("answer"):
+                clarify = (
+                    confidence < 0.65
+                    and bool(_FOLLOWUP_HINT_RE.search(candidate.content or ""))
+                    and bool(_BOT_CONTEXT_RE.search(context or ""))
+                    and not self._personal_chitchat(candidate)
+                )
                 return {
                     "answer": False,
+                    "clarify": clarify,
+                    "confidence": confidence,
                     "reason": "semantic_non_question",
                     "note": note,
                     "model": model,
@@ -878,6 +897,55 @@ class AutoAnswerer:
             "note": "模型不可用，规则兜底",
             "model": "",
         }
+
+    async def _send_clarify(self, candidate: Candidate, mode: str, gate: dict) -> None:
+        """门卫不确定但像在追问机器人上一条消息时，发一句引导而不是静默。"""
+        group = candidate.group
+        if mode == "on":
+            reason = self._cap_reason(group, candidate.user)
+            if reason:
+                self.decisions.record(
+                    group=group, user=candidate.user, question=candidate.content,
+                    action="blocked", reason=reason, delay=candidate.delay,
+                    admin=candidate.admin,
+                )
+                return
+        text = CLARIFY_TEXT
+        if mode == "shadow":
+            self.decisions.record(
+                group=group, user=candidate.user, question=candidate.content,
+                action="shadow", reason="would_clarify", delay=candidate.delay,
+                admin=candidate.admin, answer=text,
+            )
+            return
+        delivery, sent_meta = await self._deliver(
+            candidate.raw, text, candidate.content, "auto"
+        )
+        ok = delivery not in ("failed", "")
+        reply_id = str(sent_meta.get("reply_id") or "")
+        card_path = str(sent_meta.get("card_path") or "")
+        interaction_id = 0
+        if ok and self.interactions:
+            interaction_id = self.interactions.record(
+                group=group, user=candidate.user, question=candidate.content,
+                status="auto", tools="", hits=0, top="", llm_ms=0, total_ms=0,
+                reply_len=len(text), delivery=delivery, note="clarify", answer=text,
+                reply_id=reply_id, card_path=card_path, top_score=0, docs=0,
+                reason="clarify",
+            )
+        self.decisions.record(
+            group=group, user=candidate.user, question=candidate.content,
+            action="sent" if ok else "skipped",
+            reason="clarify" if ok else "send_failed",
+            delay=candidate.delay, admin=candidate.admin,
+            note=(str(gate.get("note") or ""))[:200], answer=text,
+            reply_id=reply_id, delivery=delivery, card_path=card_path,
+            interaction_id=interaction_id or 0,
+        )
+        log.info(
+            "自动答门卫不确定，已引导 group=%s delivery=%s",
+            group, delivery,
+        )
 
     @staticmethod
     def _personal_chitchat(candidate: Candidate) -> bool:
@@ -921,6 +989,9 @@ class AutoAnswerer:
             return
         gate = await asyncio.to_thread(self._gate_question, candidate)
         if not gate.get("answer"):
+            if gate.get("clarify"):
+                await self._send_clarify(candidate, mode, gate)
+                return
             self.decisions.record(
                 group=group,
                 user=candidate.user,

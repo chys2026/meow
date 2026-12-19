@@ -179,6 +179,30 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.engine.last_question, "看一下上面问题")
         self.assertEqual(client.engine.last_images, [])
 
+    async def test_send_active_records_bot_message_for_context(self):
+        client = MeowClient.__new__(MeowClient)
+        client.config = FakeConfig()
+        client.recent = RecentMessages()
+        client.images = None
+        client.members = None
+        calls = []
+
+        class FakeApi:
+            async def post_group_message(self, **kwargs):
+                calls.append(kwargs)
+
+        client.api = FakeApi()
+        await client._send_active("g1", "猫窝 v1.6.1 已发布")
+        self.assertEqual(len(calls), 1)
+        timeline = client.recent.timeline("g1")
+        self.assertEqual(timeline[0].author, "bot")
+        self.assertIn("v1.6.1", timeline[0].content)
+        snap = client.context_snapshot(
+            "g1", "u1", exclude_mid="m_cur", since_minutes=10, limit_messages=12,
+        )
+        self.assertIn("MeowBot：", snap["text"])
+        self.assertIn("v1.6.1", snap["text"])
+
     def test_context_snapshot_returns_messages_and_up_to_requested_images(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
