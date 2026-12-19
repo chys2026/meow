@@ -28,7 +28,9 @@
     "HPPRT_SOURCES": "{appData}/data/hpp-sources",
     "HPPRT_STATE": "{appData}/data/hpp-state",
     "_hongguo_why": "红果短剧门面（/hongguo/*）的持久化目录：存上游 device_id/keystore 与列表缓存。必须放可写且升级不丢的目录，否则每次重新注册设备（上游有频控）。",
-    "HONGGUO_DATA_DIR": "{appData}/data/hongguo"
+    "HONGGUO_DATA_DIR": "{appData}/data/hongguo",
+    "_catrt_why": "猫源（猫爪/猫影视 Node 整包）缓存与配置状态目录：下载的壳/真身 bundle、cache 与 host-profile 都落这里，升级要保留。",
+    "CATRT_DATA": "{appData}/data/catnode"
   },
   "inject": {
     "target": "{appData}/data/policy.json",

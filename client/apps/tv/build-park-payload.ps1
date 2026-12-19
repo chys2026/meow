@@ -24,11 +24,12 @@ $tmp = Join-Path $repo 'build\.tmp\park-payload'
 if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
-# ★ 不再手写完整的引擎清单：*-engine.js / *-host.js / sync-http*.js 全量带上。
+# ★ 不再手写完整的引擎清单：*-engine.js / *-worker.js / *-host.js / sync-http*.js 全量带上。
 #   新增引擎或 host 不需要改这里；新增“其它共享模块”会被 deploy/payloads/park.json
 #   的未归属审计拦住，必须明确决定进不进 Park 载荷。
 $files = @('park-server.js')
 $files += (Get-ChildItem $drpy -File -Filter '*-engine.js' | ForEach-Object Name)
+$files += (Get-ChildItem $drpy -File -Filter '*-worker.js' | ForEach-Object Name)
 $files += (Get-ChildItem $drpy -File -Filter '*-host.js' | ForEach-Object Name)
 $files += (Get-ChildItem $drpy -File -Filter 'sync-http*.js' | ForEach-Object Name)
 $files = @($files | Sort-Object -Unique)

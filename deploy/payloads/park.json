@@ -10,6 +10,7 @@
   "include": [
     "park-server.js",
     "*-engine.js",
+    "*-worker.js",
     "*-host.js",
     "sync-http*.js",
     "package.json",
@@ -35,6 +36,8 @@
     "hgx-host.js",
     "hpp-engine.js",
     "hpp-host.js",
+    "cat-engine.js",
+    "cat-worker.js",
     "sync-http.js",
     "sync-http-worker.js"
   ],
@@ -46,6 +49,8 @@
     "hgx-host.js",
     "hpp-engine.js",
     "hpp-host.js",
+    "cat-engine.js",
+    "cat-worker.js",
     "sync-http.js",
     "sync-http-worker.js",
     "package.json"

@@ -894,9 +894,10 @@ const playableSrc = computed(() => {
   // 不能再套 proxyStream（会包成 127.0.0.1 回环并被 SSRF 拦截）。
   const selfProxy = typeof url === 'string' ? selfProxySrc(url) : ''
   if (selfProxy) return selfProxy
-  // 自家的 /api 路径（转码产物、缓存清单）已经是"本机可播地址"，再套 proxyStream
-  // 只会得到一层 url= 编码，播放器解析不到相对分片。
-  if (url.startsWith('/api/')) return url
+  // 自家的 /api 路径（猫源代理、转码产物、缓存清单）已经是宿主接口，再套 proxyStream
+  // 只会多包一层 url=。桌面/iOS/TV 的 WebView 页面不一定同源，要补上 apiBase，
+  // 否则会解析成 file:///api/... 或漏掉 fnOS 的 /app/meow 前缀。
+  if (url.startsWith('/api/')) return `${apiBase().replace(/\/+$/, '')}${url}`
   /*
    * 自家后端的**绝对**地址（转码产物 /api/transcode/...）也不能套代理：
    * 包一层会变成 /api/proxy/stream?url=http://127.0.0.1:9979/... → 回环地址
@@ -1105,6 +1106,9 @@ async function ensurePlaylist() {
 function needsParse(r: PlayResult): boolean {
   if (r.parse === 1) return true
   const url = typeof r.url === 'string' ? r.url : ''
+  // 自家 `/api/...` 代理地址（如猫源 `/api/cat/proxy`、转码产物）不是加密串，
+  // 别误送 `/api/parse`；playbackUrl 已按同源绝对 URL 处理。
+  if (url.startsWith('/api/')) return false
   return !!url && !/^https?:/i.test(url)
 }
 
@@ -2102,8 +2106,9 @@ async function copyFailureDiagnostics() {
 const canUseNative = computed(() => {
   const raw = play.value?.url
   const u = typeof raw === 'string' ? raw : ''
-  // TV 有 ExoPlayer 桥，iOS 有端内 VLCKit：两者都算"能用原生播"
-  return (hasNativePlayer() || hasIosNativePlayer()) && !!u && /^https?:/i.test(u)
+  // 猫源等自家 /api 代理地址经 apiBase 补全后也是可播 http(s)，允许走原生解码
+  return (hasNativePlayer() || hasIosNativePlayer()) && !!u
+    && (/^https?:/i.test(u) || u.startsWith('/api/'))
 })
 
 /** 当前应从哪里开始播：有续播记录就用它，否则从头 */
@@ -2167,6 +2172,8 @@ function buildNativeMeta(): string {
  * 永远直连——包一层会变成"后端再访问自己"，回环还会被 SSRF 防线拒。
  */
 function nativePlayUrl(raw: string): string {
+  // 猫源/转码等自家 /api 路径：原生播放器只认绝对 http(s)，补上 apiBase。
+  if (raw.startsWith('/api/')) return absoluteApi(raw)
   if (!playViaProxy.value || !/^https?:/i.test(raw)) return raw
   if (raw.includes('/api/proxy/stream?')) return raw
   try {

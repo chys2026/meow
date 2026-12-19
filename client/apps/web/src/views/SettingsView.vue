@@ -3394,6 +3394,7 @@ const cfgPreview = ref<{
   /** 这份配置里 py / js 站点数（提示 pyrt / drpy 运行时） */
   pySites: number
   jsSites: number
+  catSites: number
   /** 配置自带的顶层 spider 与本地是否相同（空串 = 没有） */
   importedSpider: string
   localSpider: string
@@ -4319,6 +4320,7 @@ async function doPreviewImport(urlOverride?: string) {
       builtin: r.builtinSites || 0,
       pySites: r.pySites || 0,
       jsSites: r.jsSites || 0,
+      catSites: r.catSites || 0,
       importedSpider: r.importedSpider || '',
       localSpider: r.localSpider || '',
       spiderSame: !!r.spiderSame,
@@ -9384,8 +9386,8 @@ onBeforeUnmount(() => {
             </span>
           </template>
           <template v-else>这个源没带程序包（继续用现在的）</template>
-          <template v-if="cfgPreview.pySites || cfgPreview.jsSites">
-            ；其中 <span class="text-ink-2">{{ cfgPreview.pySites + cfgPreview.jsSites }} 个站</span>
+          <template v-if="cfgPreview.pySites || cfgPreview.jsSites || cfgPreview.catSites">
+            ；其中 <span class="text-ink-2">{{ cfgPreview.pySites + cfgPreview.jsSites + cfgPreview.catSites }} 个站</span>
             需要先装对应的「Python / Node 运行时」组件
           </template>
         </p>

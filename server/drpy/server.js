@@ -314,6 +314,47 @@ const hgxEngine = require('./hgx-engine')
 const hppEngine = require('./hpp-engine')
 // 红果短剧门面（/hongguo/cms|stream|health）：内置源，复用本进程的 Node 能力
 const hongguoCms = require('./hongguo-cms')
+// 猫源（猫爪 / 猫影视 / xiugou-tv `.js.md5` Node 整包源）：独立 Worker 承载
+const catEngine = require('./cat-engine')
+
+function catProxy(req, res, url) {
+  if (!authorized(req)) return sendJson(res, 403, { code: -1, msg: 'drpy: unauthorized' })
+  const target = url.searchParams.get('url') || ''
+  let u
+  try { u = new URL(target) } catch (_) {
+    return sendJson(res, 400, { code: -1, msg: 'bad cat proxy url' })
+  }
+  if (u.protocol !== 'http:' || !/^(127\.0\.0\.1|localhost)$/i.test(u.hostname)
+      || !u.pathname.startsWith('/spider/') || !catEngine.hasPort(u.port)) {
+    return sendJson(res, 403, { code: -1, msg: 'cat proxy target not allowed' })
+  }
+  catEngine.touchPort(u.port)
+  const headers = {}
+  for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
+    if (req.headers[k]) headers[k] = req.headers[k]
+  }
+  const upstream = http.request({
+    host: '127.0.0.1',
+    port: Number(u.port),
+    path: u.pathname + u.search,
+    method: req.method,
+    headers,
+  }, (r) => {
+    const h = {}
+    for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag', 'cache-control']) {
+      if (r.headers[k]) h[k] = r.headers[k]
+    }
+    res.writeHead(r.statusCode || 502, h)
+    if (req.method === 'HEAD') { r.resume(); return res.end() }
+    r.pipe(res)
+  })
+  upstream.on('error', (e) => {
+    if (!res.headersSent) return sendJson(res, 502, { code: -1, msg: 'cat proxy: ' + String((e && e.message) || e) })
+    try { res.destroy() } catch (_) { /* ignore */ }
+  })
+  req.on('aborted', () => { try { upstream.destroy() } catch (_) { /* ignore */ } })
+  upstream.end()
+}
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now()
@@ -335,6 +376,33 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return sendJson(res, 200, `{"code":-1,"msg":"live m3u: ${e.message}"}`)
     }
+  }
+
+  // 猫源导入：POST /cat/import {url}（宿主在预览/导入 .js.md5 配置时调用）
+  if (url.pathname === '/cat/import') {
+    if (req.method !== 'POST') return sendJson(res, 405, { code: -1, msg: 'use POST /cat/import' })
+    if (!authorized(req)) return sendJson(res, 403, { code: -1, msg: 'drpy: unauthorized' })
+    try {
+      const raw = await readBody(req)
+      let inObj = {}
+      try { inObj = raw && raw.trim() ? JSON.parse(raw) : {} } catch (_) {
+        return sendJson(res, 200, { ok: false, error: 'bad json body' })
+      }
+      const targetUrl = String(inObj.url || '').trim()
+      if (!targetUrl) return sendJson(res, 200, { ok: false, error: 'missing url' })
+      const out = await catEngine.importSource(targetUrl)
+      if (process.env.DRPY_DEBUG === '1') {
+        console.log(`[drpy] cat import ${targetUrl} -> ${out.count} sites`)
+      }
+      return sendJson(res, 200, out)
+    } catch (e) {
+      return sendJson(res, 200, { ok: false, error: String((e && e.message) || e) })
+    }
+  }
+
+  // 猫源本机代理转发：GET/HEAD /cat/proxy?url=http://127.0.0.1:<catPort>/...
+  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/cat/proxy') {
+    return catProxy(req, res, url)
   }
 
   if (url.pathname === '/health' || url.pathname === '/') {
@@ -448,6 +516,25 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         stat.failed++
         send(res, 200, JSON.stringify({ code: -1, msg: String((e && e.message) || e) }))
+      }
+      return
+    }
+    /*
+     * cat: 前缀 = 猫源（猫爪 / 猫影视 / xiugou-tv `.js.md5` Node 整包源）。
+     * 具体 bundle 地址/校验值/路由在 ext 里；引擎用独立 Worker 承载 bundle。
+     */
+    if (api.startsWith('cat:')) {
+      try {
+        const out = await catEngine.handle(api.slice(4), ext, action, body)
+        text = typeof out === 'string' ? out : JSON.stringify(out)
+        stat.ok++
+        if (process.env.DRPY_DEBUG === '1') {
+          console.log(`[drpy] cat ${site}/${action} -> ${String(text).length}B`)
+        }
+        send(res, 200, text || '{}')
+      } catch (e) {
+        stat.failed++
+        sendJson(res, 200, { code: -1, msg: String((e && e.message) || e) })
       }
       return
     }

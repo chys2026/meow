@@ -15,6 +15,7 @@ const http = require('http')
 const parkEngine = require('./park-engine')
 const hgxEngine = require('./hgx-engine')
 const hppEngine = require('./hpp-engine')
+const catEngine = require('./cat-engine')
 
 const PORT = Number(process.env.PARK_PORT || 19332)
 const BIND = process.env.PARK_BIND || '127.0.0.1'
@@ -40,6 +41,49 @@ function withTimeout(promise, ms, label) {
   })
 }
 
+function decodeHeader(req, name) {
+  const v = req.headers[name] || ''
+  try { return v ? decodeURIComponent(v) : '' } catch (_) { return v }
+}
+
+function catProxy(req, res, url) {
+  const target = url.searchParams.get('url') || ''
+  let u
+  try { u = new URL(target) } catch (_) {
+    return sendJson(res, 400, { code: -1, msg: 'bad cat proxy url' })
+  }
+  if (u.protocol !== 'http:' || !/^(127\.0\.0\.1|localhost)$/i.test(u.hostname)
+      || !u.pathname.startsWith('/spider/') || !catEngine.hasPort(u.port)) {
+    return sendJson(res, 403, { code: -1, msg: 'cat proxy target not allowed' })
+  }
+  catEngine.touchPort(u.port)
+  const headers = {}
+  for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
+    if (req.headers[k]) headers[k] = req.headers[k]
+  }
+  const upstream = http.request({
+    host: '127.0.0.1',
+    port: Number(u.port),
+    path: u.pathname + u.search,
+    method: req.method,
+    headers,
+  }, (r) => {
+    const h = {}
+    for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag', 'cache-control']) {
+      if (r.headers[k]) h[k] = r.headers[k]
+    }
+    res.writeHead(r.statusCode || 502, h)
+    if (req.method === 'HEAD') { r.resume(); return res.end() }
+    r.pipe(res)
+  })
+  upstream.on('error', (e) => {
+    if (!res.headersSent) return sendJson(res, 502, { code: -1, msg: 'cat proxy: ' + String((e && e.message) || e) })
+    try { res.destroy() } catch (_) { /* ignore */ }
+  })
+  req.on('aborted', () => { try { upstream.destroy() } catch (_) { /* ignore */ } })
+  upstream.end()
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
 
@@ -63,12 +107,35 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // 猫源导入（移动端 fallback：宿主默认走 19342 的 drpy，没起来时才会落到这里）
+  if (url.pathname === '/cat/import') {
+    if (req.method !== 'POST') return sendJson(res, 405, { code: -1, msg: 'use POST /cat/import' })
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    let inObj = {}
+    try { inObj = raw && raw.trim() ? JSON.parse(raw) : {} } catch (_) {
+      return sendJson(res, 200, { ok: false, error: 'bad json body' })
+    }
+    const targetUrl = String(inObj.url || '').trim()
+    if (!targetUrl) return sendJson(res, 200, { ok: false, error: 'missing url' })
+    try {
+      return sendJson(res, 200, await catEngine.importSource(targetUrl))
+    } catch (e) {
+      return sendJson(res, 200, { ok: false, error: String((e && e.message) || e) })
+    }
+  }
+
+  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/cat/proxy') {
+    return catProxy(req, res, url)
+  }
+
   if (req.method !== 'POST') return sendJson(res, 405, { code: -1, msg: 'method not allowed' })
 
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
   if (parts.length !== 2) return sendJson(res, 404, { code: -1, msg: 'use POST /{site}/{action}' })
   const [site, action] = parts
   const api = decodeURIComponent(req.headers['x-drpy-api'] || '')
+  const ext = decodeHeader(req, 'x-drpy-ext')
   /*
    * 同一个端口服务三个引擎：
    *   park:<key>  → Park 源脚本（park-sources/<key>.js）
@@ -79,7 +146,9 @@ const server = http.createServer(async (req, res) => {
    */
   const isHgx = api.startsWith('hgx:')
   const isHpp = api.startsWith('hpp:')
-  const key = api.startsWith('park:') ? api.slice(5) : (isHgx ? api.slice(4) : (isHpp ? api.slice(4) : site))
+  const isCat = api.startsWith('cat:')
+  const key = api.startsWith('park:') ? api.slice(5)
+    : (isHgx ? api.slice(4) : (isHpp ? api.slice(4) : (isCat ? api.slice(4) : site)))
 
   let raw = ''
   for await (const chunk of req) raw += chunk
@@ -91,6 +160,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (isCat) {
+      const out = await catEngine.handle(key, ext, action, body)
+      if (typeof out === 'string') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(out || ''),
+          'Access-Control-Allow-Origin': '*',
+        })
+        return res.end(out || '')
+      }
+      return sendJson(res, 200, out)
+    }
     if (isHgx) {
       // 引擎内部有 7s 动作超时（见 hgx-engine），这里不再包一层，避免双重超时文案
       const out = hgxEngine.handle(key, action, body)
