@@ -292,6 +292,14 @@ const props = withDefaults(defineProps<{
    */
   noAudioFallback?: boolean
   /**
+   * 直连源允许做「有音无画」检测并 emit no-video。
+   *
+   * <p>Android WebView 老内核（如投影仪 Chrome 66）不支持 HEVC 视频轨时，
+   * `<video>` 会把 AAC 音轨正常播出来、但 videoWidth/Height 恒 0，画面全黑
+   * 且不报 MediaError。父组件据此给出原生播放出口。
+   */
+  noVideoFallback?: boolean
+  /**
    * 起播看门狗预算（毫秒）。0/缺省 = 20s。
    *
    * <p>父组件按线路健康传短值（#16）：从没播成功过的线路用 10s，
@@ -365,6 +373,11 @@ const emit = defineEmits<{
    * （AC3/E-AC3/DTS…），画面正常但永远无声。父组件据此落转码兜底。
    */
   (e: 'no-audio'): void
+  /**
+   * 音频正常播放但视频轨完全出不来（videoWidth/Height 恒 0，且播放进度在走）：
+   * 典型是 WebView 不支持 HEVC 等视频编码，黑屏但有声且不报错。
+   */
+  (e: 'no-video'): void
   /**
    * 端内原生播放拿到了片源分辨率（VLC videoSize）。
    * 父组件的「更多」面板据此显示「原生 1920×1080」。
@@ -1893,6 +1906,73 @@ function armNoAudioWatch() {
   scheduleNoAudio()
 }
 
+// ---------------------------------------------------------------- 有音无画检测
+//
+// 老 Android WebView（投影仪实报 Chrome 66）对 HEVC mp4：AAC 音轨正常出声、
+// currentTime 一直在走，但视频轨解不出来，videoWidth/videoHeight 恒 0，
+// 而且**不触发 MediaError**。用户看到的就是黑屏但有声。
+//
+// 判据：原生渐进 src 播放中，进度连续两拍在涨、currentTime 已过 1.5s，
+// 但 videoWidth/videoHeight 仍为 0 → emit('no-video')。只给 TV 壳打开
+// （noVideoFallback），由父组件给「用原生播放」出口。
+let noVideoFired = false
+let noVideoTimer: number | undefined
+let noVideoStreak = 0
+let noVideoLastCt = 0
+
+function clearNoVideoWatch() {
+  if (noVideoTimer) {
+    window.clearTimeout(noVideoTimer)
+    noVideoTimer = undefined
+  }
+  noVideoFired = false
+  noVideoStreak = 0
+  noVideoLastCt = 0
+}
+
+function armNoVideoWatch() {
+  if (!props.noVideoFallback || noVideoFired || noVideoTimer) return
+  if (hls.value || dash.value) return
+  const scheduleNoVideo = () => {
+    if (noVideoFired || noVideoTimer || !props.noVideoFallback) return
+    noVideoTimer = window.setTimeout(step, 1200)
+  }
+  const step = () => {
+    noVideoTimer = undefined
+    const v = video.value
+    if (!v || !props.noVideoFallback || noVideoFired) return
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      noVideoFired = true // 视频帧正常，收工不再采样
+      return
+    }
+    if (v.paused || v.ended || v.readyState < 2) {
+      noVideoStreak = 0
+      noVideoLastCt = 0
+      scheduleNoVideo()
+      return
+    }
+    const ct = v.currentTime || 0
+    if (ct < 1.5) {
+      noVideoLastCt = ct
+      scheduleNoVideo()
+      return
+    }
+    if (noVideoLastCt > 0 && ct > noVideoLastCt + 0.35) {
+      noVideoStreak += 1
+    } else {
+      noVideoStreak = 0
+    }
+    noVideoLastCt = ct
+    if (noVideoStreak >= 2) {
+      noVideoFired = true
+      emit('no-video')
+      return
+    }
+    scheduleNoVideo()
+  }
+  noVideoTimer = window.setTimeout(step, 1500)
+}
+
 /**
  * 跳过片尾 —— **直接当作本集播完**，而不是 seek 到 `duration - 1` 等它自然结束。
  *
@@ -3240,6 +3320,8 @@ function setupSource(url: string) {
   clearSkipTimer('outro')
   // 无声检测也跟着新源重来（见 armNoAudioWatch 的注释）
   clearNoAudioWatch()
+  // 有音无画检测同样按源重置（见 armNoVideoWatch 的注释）
+  clearNoVideoWatch()
 
   // 元素音量按"有没有系统音量桥"落值（TV 上固定 1，见 applyElementVolume）
   applyElementVolume(v)
@@ -5559,6 +5641,8 @@ function onLoaded() {
   // 直连源的「音频零解码」检测挂在这里：metadata 已到、hls/dash 有没有走
   // 已确定，起播后再按采样点判（见 armNoAudioWatch 的注释）
   armNoAudioWatch()
+  // 有音无画检测（HEVC 等视频轨内核解不了）：只在 TV 原生渐进 src 上跑
+  armNoVideoWatch()
   /*
    * 刷新/重试的续播（用户口径 2026-11-18：⟳ 应该续播）。
    * 父组件 applyResume 有一次性守卫（resumeApplied），第二次 loaded 不会 seek，
@@ -9891,6 +9975,7 @@ onBeforeUnmount(() => {
   flushProgress(true)
   clearStartupWatchdog()
   clearNoAudioWatch()
+  clearNoVideoWatch()
   // 锁定提示的 1.6s 定时器跟着组件走，别在卸载后再写 ref
   clearTimeout(lockHintTimer)
   // WebAudio 探测通道随组件销毁（不关的话每进一次播放页泄漏一个 AudioContext）

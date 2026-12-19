@@ -1767,7 +1767,15 @@ public class MainActivity extends Activity {
      * 视频由原生层渲染（设备解码 AC3/DTS/H265），网页整层被盖住；
      * 返回键 / 桥 embedClose 收起并回调网页。
      */
-    public boolean embedShow(String url, String headers, long posMs, String metaJson) {
+    public boolean embedShow(final String url, final String headers, final long posMs, final String metaJson) {
+        // @JavascriptInterface 回调在 WebView 的 JavaBridge 后台线程：内嵌宿主
+        // 要 inflate 布局、创建 ExoPlayer 并 addContentView，必须在主线程执行，
+        // 否则直接抛 Java 异常（投影仪实测：用原生播放按钮无反应/整页异常）。
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (web == null) return false;
+            runOnUiThread(() -> embedShow(url, headers, posMs, metaJson));
+            return true;
+        }
         if (web == null) return false;
         if (embed == null) {
             embed = new EmbedPlayerHost(this);
@@ -1779,6 +1787,11 @@ public class MainActivity extends Activity {
     }
 
     public boolean embedHide() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (embed == null) return false;
+            runOnUiThread(this::embedHide);
+            return true;
+        }
         if (embed == null) return false;
         embed.close();
         return true;

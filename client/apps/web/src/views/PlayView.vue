@@ -2840,6 +2840,23 @@ async function tryLibraryTranscode(lib: string, file: string, copy = false, repa
 }
 
 /**
+ * 「有音无画」出口：WebView 内核不支持片源视频编码（投影仪 Chrome 66 对 HEVC：
+ * AAC 音轨正常出声、currentTime 在走，但 videoWidth/Height 恒 0、无 MediaError）。
+ * 按既有约定不自动切原生，给常驻提示条和「用原生播放」按钮，由用户确认。
+ */
+function onNoVideo() {
+  dbg('noVideo', 'native=' + canUseNative.value)
+  if (!canUseNative.value) {
+    showSilentHint('当前线路有声音但画面无法解码，建议换一条线路', false, false, { dismissOnPlay: true })
+    return
+  }
+  showSilentHint('当前线路有声音但无法显示画面（WebView 不支持该视频编码），请用原生播放', true, false, {
+    rememberNative: false,
+    dismissOnPlay: false,
+  })
+}
+
+/**
  * 直连「有画面、零音频」——音轨编码是内核没有解码器的（AC3/E-AC3/DTS）。
  *
  * <p>错误兜底接不到这种情况：起播全程无 MediaError，播放器一切正常，
@@ -5638,7 +5655,7 @@ onBeforeUnmount(() => {
           {{ lineAttempts.length }} 条线路都失败了：稍后再试，或换个源
         </p>
         <details v-if="failure?.detail" class="mx-auto mt-3 max-w-md text-left text-xs text-ink-3">
-          <summary class="cursor-pointer select-none">技术详情</summary>
+          <summary tabindex="0" class="cursor-pointer select-none">技术详情</summary>
           <pre class="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-white/[0.04] p-2 font-mono text-[11px]">{{ failure.detail }}</pre>
         </details>
         <!--
@@ -5759,7 +5776,9 @@ onBeforeUnmount(() => {
       :subs="playSubs"
       :dm-block-words="dmBlockWords"
       :no-audio-fallback="isLibraryPlay"
+      :no-video-fallback="isTvShell() && canUseNative"
       @no-audio="onNoAudio(true)"
+      @no-video="onNoVideo"
       @started="onPlayStarted"
       @high-drop="onHighDrop"
       @downshift="onDownshift"

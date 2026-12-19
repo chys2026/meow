@@ -67,7 +67,7 @@ public class EmbedPlayerHost extends FrameLayout {
     private Runnable onClosed;
     /** 最近一次原生播放错误（回传网页进统一失败/日志链路） */
     private String lastErrorCode = "", lastErrorMessage = "";
-    private boolean showing = false;
+    private volatile boolean showing = false;
     /** 进度回传坐标（meta 解析而来；缺了就不回传，照抄原生页的静默语义）。 */
     private String pSite = "", pVod = "", pEp = "", pFlag = "", pEpUrl = "", pApiBase = "";
     private double lastReportedPos = 0;
