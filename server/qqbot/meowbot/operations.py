@@ -29,6 +29,32 @@ def skip_semantic_judge(question: str) -> bool:
     return bool(_NON_DOC_QUESTION_RE.match(str(question or "")))
 
 
+# 定时复核只把“刚产生的回答”计入实时质量口径；积压较久的回答按历史回填处理，
+# 避免重启/夜间补跑把旧回答算进实时异常率并触发告警。
+JUDGE_LIVE_MAX_AGE_SEC = 2 * 3600
+# 实时复核是低样本趋势指标：至少 8 条、异常率 >= 50%，且近 6 小时仍有新复核才告警。
+JUDGE_ALERT_MIN_SAMPLES = 8
+JUDGE_ALERT_ISSUE_RATE = 0.5
+JUDGE_ALERT_FRESH_SEC = 6 * 3600
+
+
+def judge_bad_alert_text(dash: dict, now: float | None = None) -> str:
+    """返回语义复核异常告警文案；不满足样本量/新鲜度阈值时返回空串。"""
+    total = int((dash or {}).get("judge_live_total") or 0)
+    rate = float((dash or {}).get("judge_live_issue_rate") or 0)
+    last_ts = float((dash or {}).get("judge_live_last_ts") or 0)
+    if total < JUDGE_ALERT_MIN_SAMPLES or rate < JUDGE_ALERT_ISSUE_RATE:
+        return ""
+    current = time.time() if now is None else now
+    if not last_ts or current - last_ts > JUDGE_ALERT_FRESH_SEC:
+        return ""
+    pct = round(rate * 100)
+    return (
+        f"⚠️ MeowBot 语义复核异常率偏高（{pct}%，近 24h 实时复核 {total} 条），"
+        "建议看「智能运营」自评异常。"
+    )
+
+
 def run_maintenance(memory=None, metrics=None, misses=None, feedback=None) -> dict:
     """轻量维护：清理过期记忆/话题、合并重复记忆、从缺口聚类补 FAQ 草稿。"""
     result = {"pruned": 0, "merged": 0, "drafts": 0}
@@ -165,9 +191,12 @@ def run_semantic_reviews(status, limit: int = 3) -> dict:
         return result
     for row in rows:
         question = row.get("question") or ""
+        age = time.time() - float(row.get("ts") or 0)
+        backfill = age > JUDGE_LIVE_MAX_AGE_SEC
         if skip_semantic_judge(question):
             metrics.record_judge(
-                row["id"], True, [], "非文档型问答，免语义裁判", status="done"
+                row["id"], True, [], "非文档型问答，免语义裁判", status="done",
+                backfill=backfill,
             )
             result["reviewed"] += 1
             result["ok"] += 1
@@ -192,7 +221,10 @@ def run_semantic_reviews(status, limit: int = 3) -> dict:
         except Exception:
             verdict = None
         if verdict is None:
-            metrics.record_judge(row["id"], None, [], "模型不可用或返回无法解析", status="failed")
+            metrics.record_judge(
+                row["id"], None, [], "模型不可用或返回无法解析",
+                status="failed", backfill=backfill,
+            )
             result["failed"] += 1
             continue
         metrics.record_judge(
@@ -201,6 +233,7 @@ def run_semantic_reviews(status, limit: int = 3) -> dict:
             verdict.get("issues") or [],
             verdict.get("reason") or "",
             status="done",
+            backfill=backfill,
         )
         result["reviewed"] += 1
         if verdict.get("ok"):
@@ -246,7 +279,7 @@ def health_snapshot(status, *, outbox=None, metrics=None, memory=None) -> dict:
             if dash.get("total", 0) >= 5 and (dash.get("degrade_rate") or 0) >= 0.8:
                 issues.append(f"近 24h 降级率偏高 {round((dash.get('degrade_rate') or 0) * 100)}%")
             # 只对实时语义复核的异常率告警；历史回填的旧回答不计入，避免旧数据长期触发提醒。
-            if dash.get("judge_live_total", 0) >= 3 and (dash.get("judge_live_issue_rate") or 0) >= 0.5:
+            if judge_bad_alert_text(dash):
                 issues.append("语义复核异常率偏高 50%+")
             guard_fb = int(dash.get("faq_guard_fallback") or 0)
             if dash.get("total", 0) >= 5 and guard_fb >= 3 and (dash.get("faq_guard_fallback_rate") or 0) >= 0.3:

@@ -371,6 +371,7 @@ class GovernanceExtendedTest(unittest.TestCase):
         self.assertEqual(dash["judge_pass_rate"], 0.0)
         self.assertEqual(dash["judge_issue_rate"], 1.0)
         self.assertEqual(dash["judge_live_issue_rate"], 1.0)
+        self.assertGreater(dash["judge_live_last_ts"], 0)
 
         # 历史回填的评测只进总览，不计入实时告警口径。
         metrics.record_eval(
@@ -398,6 +399,83 @@ class GovernanceExtendedTest(unittest.TestCase):
         self.assertTrue(metrics.delete_faq_draft(draft["id"]))
         self.assertEqual(metrics.list_faq_drafts("draft"), [])
         self.assertTrue(metrics.list_faq_drafts("deleted"))
+
+    def test_semantic_review_marks_stale_rows_backfill(self):
+        metrics = analytics.MetricsStore(self.root / "stale.sqlite3")
+        self.addCleanup(metrics.close)
+        metrics.record_eval(
+            group="g1", user="u1", question="怎么安装应用",
+            answer="旧回答", meta={"status": "auto", "total_ms": 50},
+        )
+        metrics.record_eval(
+            group="g1", user="u1", question="怎么导入源",
+            answer="新回答", meta={"status": "auto", "total_ms": 50},
+        )
+        rows = metrics._db.execute("SELECT id, ts FROM evals ORDER BY id").fetchall()
+        old_id, new_id = rows[0][0], rows[1][0]
+        metrics._db.execute(
+            "UPDATE evals SET ts=? WHERE id=?",
+            (time.time() - operations.JUDGE_LIVE_MAX_AGE_SEC - 60, old_id),
+        )
+        metrics._db.commit()
+        engine = SimpleNamespace(
+            store=SimpleNamespace(search=lambda q, top_k=5: []),
+            config=SimpleNamespace(),
+            settings=None,
+        )
+        status = SimpleNamespace(metrics=metrics, engine=engine)
+        verdict = {"ok": False, "issues": ["事实错误"], "reason": "测试"}
+        with patch.object(llm, "judge_answer", return_value=verdict):
+            res = operations.run_semantic_reviews(status, limit=5)
+        self.assertEqual(res["reviewed"], 2)
+        backfill = dict(metrics._db.execute(
+            "SELECT id, judge_backfill FROM evals WHERE id IN (?,?)", (old_id, new_id)
+        ).fetchall())
+        self.assertEqual(backfill[old_id], 1)
+        self.assertEqual(backfill[new_id], 0)
+
+    def test_judge_alert_requires_sample_and_freshness(self):
+        now = time.time()
+        low = {
+            "judge_live_total": 4,
+            "judge_live_issue_rate": 0.75,
+            "judge_live_last_ts": now,
+        }
+        self.assertEqual(operations.judge_bad_alert_text(low, now=now), "")
+        enough = {
+            "judge_live_total": 8,
+            "judge_live_issue_rate": 0.5,
+            "judge_live_last_ts": now,
+        }
+        text = operations.judge_bad_alert_text(enough, now=now)
+        self.assertIn("语义复核异常率偏高", text)
+        self.assertIn("8 条", text)
+        stale = dict(enough, judge_live_last_ts=now - operations.JUDGE_ALERT_FRESH_SEC - 60)
+        self.assertEqual(operations.judge_bad_alert_text(stale, now=now), "")
+
+    def test_alert_quiet_and_judge_cooldown(self):
+        import asyncio
+
+        now = time.localtime()
+        start = f"{now.tm_hour:02d}:00"
+        end = f"{(now.tm_hour + 1) % 24:02d}:00"
+        values = {"alert_quiet": f"{start}-{end}"}
+        settings = SimpleNamespace(value=lambda key: values.get(key, ""))
+        service = alerts.AlertService(SimpleNamespace(), settings, SimpleNamespace())
+        sent: list[str] = []
+
+        async def send(group, text):
+            sent.append(text)
+
+        async def scenario():
+            await service._send(send, ["g1"], "judge_bad", "告警")
+            self.assertEqual(sent, [])
+            values["alert_quiet"] = ""
+            await service._send(send, ["g1"], "judge_bad", "告警")
+            await service._send(send, ["g1"], "judge_bad", "告警")
+            self.assertEqual(len(sent), 1)
+
+        asyncio.run(scenario())
 
     def test_outbox_admin_operations(self):
         box = outbox_mod.OutboxStore(self.root / "o.sqlite3", ttl=600, max_attempts=3)

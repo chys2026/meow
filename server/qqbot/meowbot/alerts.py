@@ -1,6 +1,7 @@
 """异常告警：网关掉线、最近错误变化时，主动发到指定群。
 
-去重：同类告警 1 小时内只发一次；配置在设置页「数据与告警」。
+去重：同类告警默认 1 小时内只发一次；语义复核质量告警 24 小时一次，
+且支持免打扰时段（默认 23:00-08:00，仅抑制非紧急告警）。
 发送失败只记日志，不重试（告警本身不该成为噪声源）。
 """
 
@@ -13,8 +14,13 @@ import time
 from pathlib import Path
 
 from . import operations
+from .autoanswer import in_quiet
 
 log = logging.getLogger("meowbot.alerts")
+
+ALERT_REPEAT_SEC = 3600
+JUDGE_ALERT_REPEAT_SEC = 24 * 3600
+_JUDGE_ALERT_KINDS = {"judge_bad"}
 
 
 class AlertService:
@@ -75,11 +81,19 @@ class AlertService:
         elif self._down_since is None:
             self._down_since = now
         if self._down_since and now - self._down_since >= 180:
-            await self._send(send, groups, "gateway_down", "⚠️ MeowBot 网关已断开超过 3 分钟，群里可能收不到回复。")
+            await self._send(
+                send, groups, "gateway_down",
+                "⚠️ MeowBot 网关已断开超过 3 分钟，群里可能收不到回复。",
+                critical=True,
+            )
         error = str(snap.get("last_error") or "")
         if error and error != self._last_error:
             self._last_error = error
-            await self._send(send, groups, "error", f"⚠️ MeowBot 最近错误：{error[:300]}")
+            await self._send(
+                send, groups, "error",
+                f"⚠️ MeowBot 最近错误：{error[:300]}",
+                critical=True,
+            )
         health = operations.health_snapshot(
             self.status,
             outbox=getattr(self.status, "outbox", None),
@@ -97,9 +111,11 @@ class AlertService:
                 f"⚠️ MeowBot 近 24h 降级率 {round((dash.get('degrade_rate') or 0) * 100)}%，"
                 "当前主要靠文档兜底，请检查模型网关。"
             )
-        # 只看实时语义复核，排除历史回填，避免旧回答被重新判定后反复告警。
-        if dash.get("judge_live_total", 0) >= 3 and (dash.get("judge_live_issue_rate") or 0) >= 0.5:
-            current["judge_bad"] = "⚠️ MeowBot 语义复核异常率偏高（50%+），建议看「智能运营」自评异常。"
+        # 只看实时语义复核，排除历史回填；同时要求足够样本量、近期有复核且异常率达标，
+        # 避免两三条低样本判定就让 24h 窗口长期挂在告警状态。
+        judge_text = operations.judge_bad_alert_text(dash)
+        if judge_text:
+            current["judge_bad"] = judge_text
         for kind, text in current.items():
             await self._send(send, groups, kind, text)
         recovered = self._active - set(current)
@@ -113,9 +129,20 @@ class AlertService:
             await self._send(send, groups, "recover_" + kind, f"✅ MeowBot 已恢复：{labels.get(kind, kind)}。")
         self._active = set(current)
 
-    async def _send(self, send, groups, kind: str, text: str) -> None:
+    async def _send(
+        self, send, groups, kind: str, text: str, *, critical: bool = False
+    ) -> None:
         now = time.time()
-        if now - self._last_sent.get(kind, 0) < 3600:
+        if not critical:
+            try:
+                quiet = str(self.settings.value("alert_quiet") or "")
+            except Exception:
+                quiet = ""
+            if quiet and in_quiet(quiet):
+                log.info("告警处于免打扰时间（%s），跳过 kind=%s", quiet, kind)
+                return
+        cooldown = JUDGE_ALERT_REPEAT_SEC if kind in _JUDGE_ALERT_KINDS else ALERT_REPEAT_SEC
+        if now - self._last_sent.get(kind, 0) < cooldown:
             return
         self._last_sent[kind] = now
         self._save_sent()

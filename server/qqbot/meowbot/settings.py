@@ -310,6 +310,8 @@ def build_specs(config) -> dict[str, Spec]:
              help="LLM 连续失败或网关异常时主动发群；默认关"),
         Spec("alert_groups", "告警群", "str", "", "system", per_group=False,
              help="勾选接收告警的群；全不勾=不发"),
+        Spec("alert_quiet", "告警免打扰时间", "str", "23:00-08:00", "system", per_group=False,
+             help="HH:MM-HH:MM，如 23:00-08:00；期间跳过质量类告警，网关断开等紧急告警仍会发；留空关闭"),
         Spec("output_redact", "输出隐私/密钥脱敏", "bool", True, "system", per_group=False,
              help="发送前隐藏 openid、手机号、邮箱、API Key、URL token 等敏感串"),
         Spec("prompt_injection_guard", "提示词注入防护", "bool", True, "system", per_group=False,

@@ -554,6 +554,7 @@ class MetricsStore:
                 "judge_total": 0, "judge_rate": None, "judge_pass_rate": None,
                 "judge_issue_rate": None, "judge_live_total": 0,
                 "judge_live_pass_rate": None, "judge_live_issue_rate": None,
+                "judge_live_last_ts": 0,
                 "citation_accuracy": None, "hedge_rate": None,
                 "faq_guard_fallback": 0, "faq_guard_fallback_rate": None,
                 "avg_ms": 0, "p95_ms": 0, "statuses": {}, "issues": {}, "daily": [],
@@ -564,6 +565,7 @@ class MetricsStore:
         degraded = passed = cited = hes = 0
         judged = judged_ok = judged_fail = 0
         live_judged = live_ok = live_fail = 0
+        live_last_ts = 0.0
         latencies: list[int] = []
         for (ts, status, deg, ok, cok, cstate, total_ms, issues_raw,
              jstatus, jok, jbackfill) in rows:
@@ -575,6 +577,7 @@ class MetricsStore:
                     judged_fail += 1
                 if not int(jbackfill or 0):
                     live_judged += 1
+                    live_last_ts = max(live_last_ts, float(ts or 0))
                     if jok:
                         live_ok += 1
                     else:
@@ -615,6 +618,7 @@ class MetricsStore:
             "judge_live_total": live_judged,
             "judge_live_pass_rate": round(live_ok / live_judged, 3) if live_judged else None,
             "judge_live_issue_rate": round(live_fail / live_judged, 3) if live_judged else None,
+            "judge_live_last_ts": live_last_ts,
             "citation_accuracy": round(cited / total, 3),
             "hedge_rate": round(hes / total, 3),
             "faq_guard_fallback": int(issues_count.get("faq_guard_fallback", 0)),
