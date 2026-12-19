@@ -1,5 +1,5 @@
 appname=meowtv
-version=1.6.0
+version=1.6.1
 display_name=猫窝 Meow
 desc=跨端影视客户端：手机、电脑、电视、NAS 同源同进度，支持弹幕、直播与片库。<br>• 一套配置四端通用，进度跨端同步<br>• 支持 WebDAV / SMB / 本地片库与海报刮削，播不动的按需转码<br>• 弹幕多源聚合，直播支持 IPTV 与站点<br>• 不内置影片或源，装后在「设置 → 搜索与源」导入<br><a target='_blank' rel='noopener' href='https://upchr.github.io/meow/'>使用说明</a> · <a target='_blank' rel='noopener' href='https://github.com/upchr/meow'>项目主页</a>
 source=thirdparty

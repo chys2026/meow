@@ -57,7 +57,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.apiserver
-    image: ${APISERVER_IMAGE:-chrplus/meow-apiserver:${MEOW_VERSION:-1.6.0}}
+    image: ${APISERVER_IMAGE:-chrplus/meow-apiserver:${MEOW_VERSION:-1.6.1}}
     container_name: meow-apiserver
     ports:
       # 默认只绑本机。要给 TV/局域网直连，改 APISERVER_BIND=0.0.0.0。
@@ -96,7 +96,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.web
-    image: ${WEB_IMAGE:-chrplus/meow-web:${MEOW_VERSION:-1.6.0}}
+    image: ${WEB_IMAGE:-chrplus/meow-web:${MEOW_VERSION:-1.6.1}}
     container_name: meow-web
     ports:
       - "${WEB_PORT:-30010}:8080"
