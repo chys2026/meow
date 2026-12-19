@@ -149,8 +149,8 @@ iqiyi / tencent / danmu_api / aggregator
 ### 5.4 来源展示与手动搜索来源（2026-12-19）
 
 - 手选来源展示统一走 `dmUpgrade.ts` 的 `dmPickSourceLabel(label, via)`：
-  `via=direct` → `手动直连 · 平台名`，`via=aggregator` → `聚合站 · 平台名`（`label` 为聚合/聚合站等泛词时只显示通道）。
-  控制栏左上角、弹幕面板「来源」、调试快照 `source`、沿用/偏好提示共用同一文案；后端直取的 `X-Danmaku-Source: direct` 不再把来源盖成「直取」。
+  `via=direct` → `手动直连 · 平台名`，`via=aggregator` → `聚合站 · 平台名`（`label` 为聚合/聚合站等泛词时只显示通道；平台名沿用 v1.5.14 展示名：爱爱→爱奇艺、腾疼→腾讯、哔哔→B站、茫茫→芒果、悠悠→优酷、采集站→360）。
+  控制栏左上角、弹幕面板「来源」、调试快照 `source`、沿用/偏好提示共用同一文案；手选后，后端直取的 `X-Danmaku-Source: direct` 不再把来源盖成「直取」（非手选的自动直取仍显示「直取」）。
 - 手选的 `label` + `via` 随 sessionStorage 当前集覆盖项与本剧长期偏好一起持久化；恢复/切集沿用同源候选时原样还原。
 - 自动源标签映射：`danmu_api` / `aggregator` →「聚合站」，`direct` →「直取」（非手选直取保持上一版文案），`spider` →「源自带」，`disk`/`local` →「本地缓存」。
 - 手动搜索列表行徽标与筛选胶囊标题同步改为「手动直连 / 聚合站」。

@@ -14,11 +14,12 @@ const read = (rel: string) => readFileSync(join(ROOT, rel), 'utf8')
 
 describe('手选来源展示名', () => {
   it('区分手动直连与聚合站，并保留平台名', () => {
-    expect(dmPickSourceLabel('爱爱', 'direct')).toBe('手动直连 · 爱爱')
-    expect(dmPickSourceLabel('腾疼', 'aggregator')).toBe('聚合站 · 腾疼')
+    expect(dmPickSourceLabel('爱爱', 'direct')).toBe('手动直连 · 爱奇艺')
+    expect(dmPickSourceLabel('腾疼', 'aggregator')).toBe('聚合站 · 腾讯')
+    expect(dmPickSourceLabel('采集站', 'direct')).toBe('手动直连 · 360')
     expect(dmPickSourceLabel('', 'direct')).toBe('手动直连')
     expect(dmPickSourceLabel('', 'aggregator')).toBe('聚合站')
-    expect(dmPickSourceLabel('爱爱')).toBe('爱爱')
+    expect(dmPickSourceLabel('爱爱')).toBe('爱奇艺')
   })
 
   it('聚合类标签不与通道重复（聚合站 · 聚合）', () => {
@@ -28,11 +29,17 @@ describe('手选来源展示名', () => {
     expect(dmPickSourceLabel('直取', 'direct')).toBe('手动直连')
   })
 
-  it('平台 key 转成中文展示名', () => {
+  it('平台 key / 后端分类短名沿用上一版中文展示名', () => {
     expect(dmPlatformLabel('iqiyi')).toBe('爱奇艺')
+    expect(dmPlatformLabel('qiyi')).toBe('爱奇艺')
+    expect(dmPlatformLabel('爱爱')).toBe('爱奇艺')
     expect(dmPlatformLabel('tencent')).toBe('腾讯')
+    expect(dmPlatformLabel('qq')).toBe('腾讯')
+    expect(dmPlatformLabel('腾疼')).toBe('腾讯')
     expect(dmPlatformLabel('mango')).toBe('芒果')
+    expect(dmPlatformLabel('bilibili1')).toBe('B站')
     expect(dmPlatformLabel('360')).toBe('360')
+    expect(dmPlatformLabel('采集站')).toBe('360')
   })
 })
 

@@ -38,12 +38,15 @@ export function dmPlatformOf(c: DanmakuCandidateLike): string {
  *
  * <p>2026-12-19 用户反馈：手动搜索加载后来源只剩通用的「直取」，看不出是
  * 手动直连还是聚合站，也丢了平台名。这里把通道固定成「手动直连 / 聚合站」，
- * 平台名不重复、不丢；自动源继续走 `dmSourceLabel` 的短标签。
+ * 平台名沿用上一版 v1.5.14 的展示名（如候选 label 爱爱 → 爱奇艺、腾疼 → 腾讯），
+ * 不直接露后端分类短名；自动源继续走 `dmSourceLabel` 的短标签，非手选的
+ * `direct` 仍显示「直取」。
  */
 export function dmPickSourceLabel(label?: string, via?: string): string {
   const kind = via === 'aggregator' ? '聚合站' : via === 'direct' ? '手动直连' : ''
-  const lb = (label || '').trim()
-  if (!kind) return lb
+  const raw = (label || '').trim()
+  if (!kind) return dmPlatformLabel(raw)
+  const lb = dmPlatformLabel(raw)
   if (
     !lb ||
     lb === kind ||
@@ -60,16 +63,32 @@ export function dmPickSourceLabel(label?: string, via?: string): string {
   return `${kind} · ${lb}`
 }
 
-/** 平台 key 的展示名（用于提示里不直接露 iqiyi / tencent 这种原始 key）。 */
+/** 平台 key / 后端分类短名的展示名（沿用 v1.5.14 的来源文案）。 */
 export function dmPlatformLabel(platform?: string): string {
-  const s = (platform || '').toLowerCase()
+  const s = (platform || '').trim().toLowerCase()
   const map: Record<string, string> = {
     iqiyi: '爱奇艺',
+    qiyi: '爱奇艺',
+    '爱爱': '爱奇艺',
+    '爱奇艺': '爱奇艺',
     tencent: '腾讯',
+    qq: '腾讯',
+    '腾疼': '腾讯',
+    '腾讯': '腾讯',
     mango: '芒果',
+    imgo: '芒果',
+    mgtv: '芒果',
+    '茫茫': '芒果',
+    '芒果': '芒果',
     bilibili: 'B站',
+    bilibili1: 'B站',
+    '哔哔': 'B站',
+    'b站': 'B站',
     youku: '优酷',
+    '悠悠': '优酷',
+    '优酷': '优酷',
     '360': '360',
+    '采集站': '360',
     danmu_api: '聚合站',
     aggregator: '聚合站',
   }
