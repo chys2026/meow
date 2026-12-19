@@ -5315,7 +5315,7 @@ async function pyModInstall() {
       pyModMsg.value = '检查失败：' + (chk.error || '未知错误')
       return
     }
-    const curVer = String(pyModState.value.version || '')
+    const curVer = pyModState.value.installed ? String(pyModState.value.version || '') : ''
     const latestVer = String(chk.version || '')
     if (curVer && latestVer && !isNewer(latestVer, curVer)) {
       pyModMsg.value = `已是最新（v${curVer}）`
@@ -5339,7 +5339,10 @@ async function pyModInstall() {
       // 终态时记住哪条线路成功/失败（下次检查直接排前面）
       noteDownloadState({ state: st.state, used: st.used })
       if (st.state === 'ready') {
-        pyModMsg.value = '下载完成，请在系统弹窗确认安装'
+        // 与 modInstall（Node 模块）一致：下载/校验完成后必须拉起系统安装器，
+        // 只改一句提示不会弹安装框（投影仪实测：停在「请在系统弹窗确认安装」）。
+        pyModMsg.value = '下载完成，拉起安装器…'
+        b.appUpdateInstall()
         return
       }
       if (st.state === 'failed' || st.state === 'cancelled') {
@@ -5412,6 +5415,46 @@ function refreshModule() {
   }
 }
 if (tvMode && tvModule) refreshModule()
+
+// 从系统安装器/系统设置返回时重读模块状态：TV 原生 onResume 会派发 meow-app-resume。
+// 节点模块启动要 2–5 秒，期间短轮询直到 running 就绪或超时。
+let runtimeResumeTimer: number | null = null
+function onTvAppResume() {
+  if (!tvMode) return
+  const tick = () => {
+    refreshModule()
+    refreshPyModule()
+    try {
+      if (typeof refreshPayload === 'function') refreshPayload()
+    } catch {
+      /* 载荷状态失败不影响模块 */
+    }
+    // 从系统安装器回来后状态已经变成已安装：清掉“下载完成/拉起安装器”的过程文案，
+    // 避免界面一边显示“运行中”、一边还留着旧提示让人以为没装完。
+    if (modState.value.installed && /^(下载完成|检查清单|下载中)/.test(modMsg.value)) modMsg.value = ''
+    if (pyModState.value.installed && /^(下载完成|检查清单|下载中)/.test(pyModMsg.value)) {
+      pyModMsg.value = ''
+    }
+    // 卸载完成回到设置页：清掉“已打开系统卸载确认…”的旧提示
+    if (!modState.value.installed && /^已打开系统卸载确认/.test(modMsg.value)) modMsg.value = ''
+    if (!pyModState.value.installed && /^已打开系统卸载确认/.test(pyModMsg.value)) pyModMsg.value = ''
+  }
+  tick()
+  if (runtimeResumeTimer != null) window.clearInterval(runtimeResumeTimer)
+  let n = 0
+  runtimeResumeTimer = window.setInterval(() => {
+    n++
+    tick()
+    const nodeStarting =
+      !!(modState.value.installed && modState.value.enabled && !modState.value.running)
+    const pyStarting = !!(pyModState.value.installed && !pyModState.value.running)
+    if (n >= 15 || (!nodeStarting && !pyStarting)) {
+      if (runtimeResumeTimer != null) window.clearInterval(runtimeResumeTimer)
+      runtimeResumeTimer = null
+    }
+  }, 1000)
+}
+if (tvMode && tvModule) window.addEventListener('meow-app-resume', onTvAppResume)
 
 function modToggle() {
   const b = bridge()
@@ -5557,7 +5600,8 @@ async function modInstall() {
     }
     // 已是最新就别再下 50MB —— 按钮是「检查更新」，不是「重装」
     // （2026-11-13 真机实测：点一次就重新下载整个模块，白等也白耗流量）
-    const curVer = String(modState.value.version || '')
+    // 但未安装时没有可比版本（卸载后状态文件可能残留旧 version），必须允许重装。
+    const curVer = modState.value.installed ? String(modState.value.version || '') : ''
     const latestVer = String(chk.version || '')
     if (curVer && latestVer && !isNewer(latestVer, curVer)) {
       modMsg.value = `已是最新（v${curVer}）`
@@ -7865,6 +7909,11 @@ onBeforeUnmount(() => {
 
   window.removeEventListener('meow:tv-focus', onTvFocus)
   window.removeEventListener('meow:prefs', onPrefsChanged)
+  window.removeEventListener('meow-app-resume', onTvAppResume)
+  if (runtimeResumeTimer != null) {
+    window.clearInterval(runtimeResumeTimer)
+    runtimeResumeTimer = null
+  }
   document.removeEventListener('keydown', onSitesKey)
   offSync?.()
   if (pluginTimer) window.clearInterval(pluginTimer)

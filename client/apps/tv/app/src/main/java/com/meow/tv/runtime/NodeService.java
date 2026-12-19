@@ -192,6 +192,7 @@ public class NodeService extends Service {
                     RuntimeModuleState.put(this, "drpyPort", 0);
                     android.util.Log.w("MeowNode", "no free drpy port; .js stays on QuickJS");
                 }
+                writeAppFilesDir(payload);
                 copyAsset("meow-entry.cjs", new File(payload, "meow-entry.cjs"));
                 script = new File(payload, "meow-entry.cjs");
             } else {
@@ -293,6 +294,19 @@ public class NodeService extends Service {
             while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
         } catch (Throwable t) {
             android.util.Log.w("MeowNode", "copy launcher failed", t);
+        }
+    }
+
+    /**
+     * 把 App 的 files 目录写到 payload 根，供 meow-entry.cjs 解析 gateway/日志/
+     * 缓存路径。payload 可能是 files/node-danmu，也可能是独立下载的
+     * files/danmu-payload/&lt;ver&gt;，wrapper 不能靠 __dirname/.. 猜。
+     */
+    private void writeAppFilesDir(File payload) {
+        try (FileOutputStream fos = new FileOutputStream(new File(payload, "app-files.txt"))) {
+            fos.write(getFilesDir().getAbsolutePath().getBytes("UTF-8"));
+        } catch (Throwable t) {
+            android.util.Log.w("MeowNode", "write app-files.txt failed", t);
         }
     }
 

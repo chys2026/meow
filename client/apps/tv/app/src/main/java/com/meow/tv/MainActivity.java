@@ -1994,6 +1994,47 @@ public class MainActivity extends Activity {
         }
         // 配置页拨完开关回来时，这里是唯一让新状态生效的时机
         if (prefs != null) syncDebugServer();
+        /*
+         * 从系统安装器回来：必须在这里兜底拉起运行时并通知页面刷新。
+         *
+         * 投影仪实测：部分 ROM 的定制安装器不投递 PACKAGE_ADDED（或投递时服务已退出），
+         * 用户点完「安装/完成」回来后 :node 没起、设置页仍显示「未安装」。
+         * onResume 是安装器关闭后最可靠的时机：补 bind/start（幂等），并让前端重读状态。
+         */
+        try {
+            if (com.meow.tv.runtime.RuntimeModuleHost.nodeInstalled(this)) {
+                if (com.meow.tv.runtime.RuntimeModuleState.enabled(this)) {
+                    GatewayServer.bindNodeRuntime(this);
+                }
+            } else {
+                /*
+                 * 模块已被卸载：必须真正停掉 :node（解绑 + stopService），否则旧进程
+                 * 会继续映射已删除 APK 的 libnode.so、端口仍在监听，且下次安装的新
+                 * 模块不会生效。投影仪实测：只把状态写成未安装不够，:node 还活着。
+                 */
+                GatewayServer.unbindNodeRuntime(this);
+                try {
+                    stopService(new Intent(this, com.meow.tv.runtime.NodeService.class));
+                } catch (Throwable ignored) {
+                }
+                com.meow.tv.runtime.RuntimeModuleState.put(this, "running", false);
+            }
+            if (com.meow.tv.runtime.RuntimeModuleHost.pythonInstalled(this)) {
+                GatewayServer.startPythonRuntime(this);
+            } else {
+                try {
+                    stopService(new Intent(this, com.meow.tv.runtime.PythonService.class));
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("MeowNode", "runtime resume check failed: " + t);
+        }
+        if (web != null) {
+            web.evaluateJavascript(
+                    "(function(){try{window.dispatchEvent(new CustomEvent('meow-app-resume'))}catch(e){}})()",
+                    null);
+        }
         // 网关进程隔离后，:spider 崩了主进程还在 —— 这里负责把它拉回来
         gwKeeper.removeCallbacks(gwKeepTask);
         gwKeeper.postDelayed(gwKeepTask, 5_000L);

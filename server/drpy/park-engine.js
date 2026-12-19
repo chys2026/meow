@@ -99,12 +99,26 @@ const SOURCE_CONFIG = loadSourceConfig()
 const itemCache = new Map()
 
 function ensureCacheDir() {
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true })
-    return CACHE_DIR
-  } catch (_) {
-    return fs.mkdtempSync(path.join(require('os').tmpdir(), 'park-'))
+  /*
+   * Android/TV 没有可写的 /data 和 /tmp：默认 CACHE_DIR 失败后原来的
+   * mkdtempSync(os.tmpdir()) 也必然 ENOENT，并且是在 require 时同步抛错，
+   * 会把 park-server 和 drpy server 一起拖到无法监听（红果整站空）。
+   * 这里逐个试可写目录；移动端由 meow-entry.cjs 显式传 PARKRT_CACHE。
+   */
+  const candidates = [
+    CACHE_DIR,
+    path.join(__dirname, '.cache', 'park'),
+    path.join(require('os').tmpdir(), 'meow-park-cache'),
+  ]
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      return dir
+    } catch (_) {
+      /* 换下一个 */
+    }
   }
+  return candidates[candidates.length - 1]
 }
 
 /** 从源镜像拉一个源脚本落缓存（跟 pyrt 拉远程 .py 落副本同一套路） */

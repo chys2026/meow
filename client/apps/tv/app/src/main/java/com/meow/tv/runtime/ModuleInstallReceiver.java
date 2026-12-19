@@ -27,6 +27,9 @@ public class ModuleInstallReceiver extends BroadcastReceiver {
             String pkg = intent.getData() == null
                     ? "" : intent.getData().getSchemeSpecificPart();
 
+            boolean removed = Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction());
+            boolean replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false);
+
             /*
              * Python 模块装/卸：重启 PythonService 让它重跑 boot。
              *
@@ -36,9 +39,14 @@ public class ModuleInstallReceiver extends BroadcastReceiver {
              * 重开线程、这次能真正拉起 pyrt。
              */
             if (RuntimeModuleHost.PYTHON_PACKAGE.equals(pkg)) {
+                final Context pyApp = ctx.getApplicationContext();
+                if (removed && !replacing) {
+                    // 真正卸载：只停服务，不再拉活（否则会把已卸载模块的旧进程留在后台）
+                    pyApp.stopService(new Intent(pyApp, PythonService.class));
+                    return;
+                }
                 android.util.Log.i("MeowPy", "module " + intent.getAction()
                         + ", restarting PythonService");
-                final Context pyApp = ctx.getApplicationContext();
                 pyApp.stopService(new Intent(pyApp, PythonService.class));
                 new Handler(Looper.getMainLooper()).postDelayed(() -> {
                     try {
@@ -60,7 +68,13 @@ public class ModuleInstallReceiver extends BroadcastReceiver {
              * 只会打到那个还在跑的旧实例上，模块更新等于没生效。
              */
             com.meow.tv.GatewayServer.unbindNodeRuntime(app);
+            // 清掉旧进程留下的 running=true，避免重装后页面先读到“运行中”
+            RuntimeModuleState.put(app, "running", false);
             app.stopService(new Intent(app, NodeService.class));
+            if (removed && !replacing) {
+                // 卸载操作：停掉即可，不要再 bind 拉起（旧进程必须彻底退出）
+                return;
+            }
             // onDestroy 里 killProcess 是异步的，等一拍再起
             new Handler(Looper.getMainLooper()).postDelayed(() -> {
                 try {

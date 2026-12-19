@@ -53,6 +53,16 @@
         android:theme="@style/Theme.MeowTv">
 
         <!--
+          极米（XGIMI）桌面的横版应用卡片：Launcher 的 SkinAppIconEngine.getBannerOrNull
+          只有读到 meta-data xgimi.banner.support == 1 才会调用
+          PackageManager.getApplicationBanner() 读取 android:banner；否则直接回落到
+          方形 android:icon。这不是 AOSP 标准，但缺失时 android:banner 在极米桌面不生效。
+        -->
+        <meta-data
+            android:name="xgimi.banner.support"
+            android:value="1" />
+
+        <!--
           品牌开屏：所有 Android 版本统一先看到「猫窝 + 正在启动…」。
           LAUNCHER/LEANBACK_LAUNCHER 在这里，电视桌面点图标走这一屏；
           Android 12+ 的系统开屏属性在 values-v31 的 Theme.MeowSplash 里。
@@ -135,6 +145,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.PACKAGE_ADDED" />
                 <action android:name="android.intent.action.PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.PACKAGE_REMOVED" />
                 <data android:scheme="package" />
             </intent-filter>
         </receiver>

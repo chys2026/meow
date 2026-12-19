@@ -1346,13 +1346,15 @@ public class TvBridge {
             org.json.JSONObject out = new org.json.JSONObject();
             out.put("installed", installed);
             out.put("enabled", o.optBoolean("enabled", true));
-            out.put("running", o.optBoolean("running", false));
+            out.put("running", installed && o.optBoolean("running", false));
             out.put("port", o.optInt("port", com.meow.tv.runtime.RuntimeModuleState.DEFAULT_PORT));
             out.put("defaultPort", com.meow.tv.runtime.RuntimeModuleState.DEFAULT_PORT);
             out.put("error", o.optString("error", ""));
+            // 未安装时不能回旧状态文件里的 version：卸载后文件残留旧版本，
+            // 设置页会拿它和清单比较，误显示「已是最新」而拒绝重新下载安装。
             out.put("version", installed
                     ? com.meow.tv.runtime.RuntimeModuleHost.nodeVersion(ctx)
-                    : o.optString("version", ""));
+                    : "");
             out.put("abi", com.meow.tv.runtime.RuntimeModuleCatalog.abi());
             /*
              * 低内存标记：UI 用它给「.js 引擎」一个建议（QuickJS 比 Node 省
@@ -1671,11 +1673,16 @@ public class TvBridge {
                 if (f.isFile()) {
                     String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()),
                             java.nio.charset.StandardCharsets.UTF_8);
-                    org.json.JSONObject st = new org.json.JSONObject(txt);
-                    out.put("running", st.optBoolean("running", false));
-                    out.put("port", st.optInt("port", 0));
-                    out.put("error", st.optString("error", ""));
-                    if (!installed) out.put("version", st.optString("version", ""));
+                    boolean running = false;
+                    try {
+                        org.json.JSONObject st = new org.json.JSONObject(txt);
+                        running = st.optBoolean("running", false);
+                        out.put("port", st.optInt("port", 0));
+                        out.put("error", st.optString("error", ""));
+                    } catch (Throwable ignored) {
+                    }
+                    out.put("running", installed && running);
+                    // 不在未安装时补旧 version（原因同 moduleState）
                 }
             } catch (Throwable ignored) {
             }
