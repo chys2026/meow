@@ -222,8 +222,52 @@ function reqHost(req) {
 }
 
 /** 单集的播放地址（指向本门面 /hongguo/stream）。 */
-function streamUrl(req, vid) {
-  return `http://${reqHost(req)}/hongguo/stream?vid=${encodeURIComponent(String(vid))}&quality=best`
+function streamUrl(req, vid, meta) {
+  const params = new URLSearchParams({ vid: String(vid), quality: 'best' })
+  const m = meta || {}
+  if (m.sid) params.set('sid', String(m.sid))
+  if (m.durationMs) params.set('duration', String(m.durationMs))
+  return `http://${reqHost(req)}/hongguo/stream?${params.toString()}`
+}
+
+function episodeDurationMs(ep) {
+  const seconds = Number(ep && ep.duration) || 0
+  if (seconds <= 0) return 0
+  // 上游 video_list.duration 为秒；兼容个别来源直接给毫秒。
+  return Math.round(seconds > 86400 ? seconds : seconds * 1000)
+}
+
+function xmlEscape(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+/** B 站式弹幕 XML，前端 /api/proxy/danmaku 与播放器均按该格式解析。 */
+function danmakuXml(result) {
+  const rows = (result && Array.isArray(result.items)) ? result.items : []
+  const body = rows.map((item) => {
+    const t = (Math.max(0, Number(item.timeMs) || 0) / 1000).toFixed(3)
+    const id = xmlEscape(item.id || '')
+    const text = xmlEscape(item.text || '')
+    // p: 时间秒, 1=滚动, 字号, 白色十进制, 发送时间戳, 弹幕池, 用户 hash, 弹幕 ID
+    return `<d p="${t},1,25,16777215,0,0,0,${id}">${text}</d>`
+  }).join('')
+  return `<?xml version="1.0" encoding="UTF-8"?><i>${body}</i>`
+}
+
+function sendXml(res, xml) {
+  const data = Buffer.from(xml, 'utf8')
+  res.writeHead(200, {
+    'Content-Type': 'application/xml; charset=utf-8',
+    'Content-Length': data.length,
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'private, max-age=300',
+  })
+  res.end(data)
 }
 
 // ---------------------------------------------------------------- CMS 映射
@@ -340,7 +384,7 @@ async function detailOne(req, sid) {
     n++
     const idx = Number(e.index) || n
     const name = e.title ? `第${idx}集 ${String(e.title).trim()}`.trim() : `第${idx}集`
-    parts.push(`${name}$${streamUrl(req, vid)}`)
+    parts.push(`${name}$${streamUrl(req, vid, { sid, durationMs: episodeDurationMs(e) })}`)
   }
   if (parts.length === 0) return null
   const out = {
@@ -457,6 +501,54 @@ async function handleStream(req, res, url) {
   }
 }
 
+// ---------------------------------------------------------------- 弹幕
+
+async function resolveDanmakuDuration(Client, sid, vid, durationParam) {
+  const direct = Number(durationParam)
+  if (Number.isSafeInteger(direct) && direct > 0 && direct <= 24 * 60 * 60 * 1000) {
+    return direct
+  }
+  if (!sid) return 0
+  const detail = await Client.getEpisodes(sid)
+  const eps = detail && Array.isArray(detail.episodes) ? detail.episodes : []
+  const ep = eps.find((row) => row && String(row.vid || '') === String(vid))
+  return episodeDurationMs(ep)
+}
+
+async function handleDanmaku(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return sendJson(res, 405, { code: -1, msg: 'GET only' })
+  }
+
+  const sid = String(url.searchParams.get('sid') || '').trim()
+  const vid = String(url.searchParams.get('vid') || '').trim()
+  if (!/^\d{10,30}$/.test(sid) || !/^\d{10,30}$/.test(vid)) {
+    return sendJson(res, 400, { code: -1, msg: 'missing valid sid/vid' })
+  }
+
+  try {
+    const { Client } = ensureCore()
+    const durationMs = await resolveDanmakuDuration(
+      Client, sid, vid, url.searchParams.get('duration'),
+    )
+    if (!durationMs) {
+      return sendJson(res, 404, { code: -1, msg: '未取得本集时长，无法拉取红果弹幕' })
+    }
+
+    const result = await Client.fetchAllDanmaku(sid, vid, durationMs)
+    if (res.destroyed || res.writableEnded) return
+    // 上游 danmaku_count 是全集累计量，但每个时间窗只返回采样页；
+    // 这里不能把它当作本次 XML 截断前条数，否则前端会误显示 “N+”。
+    res.setHeader('X-Danmaku-Total', String(result.items.length))
+    return sendXml(res, danmakuXml(result))
+  } catch (e) {
+    const msg = String((e && e.message) || e)
+    console.warn('[hongguo] danmaku 失败 sid=' + sid + ' vid=' + vid + ': ' + msg)
+    if (res.destroyed || res.writableEnded) return
+    return sendJson(res, 502, { code: -1, msg: '红果弹幕获取失败: ' + msg, sid, vid })
+  }
+}
+
 // ---------------------------------------------------------------- 健康
 
 function handleHealth(req, res) {
@@ -502,6 +594,12 @@ function handle(req, res, url) {
   }
   if (p === '/hongguo/stream') {
     handleStream(req, res, url).catch((e) => {
+      try { sendJson(res, 500, { code: -1, msg: String((e && e.message) || e) }) } catch (ignore) { /* 已结束 */ }
+    })
+    return true
+  }
+  if (p === '/hongguo/danmaku') {
+    handleDanmaku(req, res, url).catch((e) => {
       try { sendJson(res, 500, { code: -1, msg: String((e && e.message) || e) }) } catch (ignore) { /* 已结束 */ }
     })
     return true

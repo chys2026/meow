@@ -170,7 +170,7 @@ const FILTER_STATUS = {};
 // ==================== 请求组装 ====================
 
 /** 组装完整 URL（含 base_query、设备身份、_rticket）。 */
-function buildUrl(pathname, extra, rticket) {
+function buildUrl(pathname, extra, rticket, host) {
   if (rticket === undefined || rticket === null) rticket = Date.now();
   const q = Object.assign({}, BASE_QUERY);
   if (extra !== null && extra !== undefined) Object.assign(q, extra);
@@ -180,7 +180,7 @@ function buildUrl(pathname, extra, rticket) {
   for (const [k, v] of Object.entries(q)) {
     parts.push(k + '=' + encodeURIComponent(String(v)));
   }
-  return 'https://' + HOST + pathname + '?' + parts.join('&');
+  return 'https://' + (host || HOST) + pathname + '?' + parts.join('&');
 }
 
 /** 构造基础请求头与请求体。 */
@@ -203,11 +203,13 @@ function buildHeaders(body) {
 }
 
 /** 单次 API 调用（不含重试）。 */
-async function apiOnce(method, pathname, body, extraQuery, signed) {
-  let url = buildUrl(pathname, extraQuery);
+async function apiOnce(method, pathname, body, extraQuery, signed, options) {
+  const reqOptions = options || {};
+  let url = buildUrl(pathname, extraQuery, undefined, reqOptions.host);
   const built = buildHeaders(body);
   const headers = built.headers;
   const data = built.data;
+  if (reqOptions.headers) Object.assign(headers, reqOptions.headers);
 
   if (signed) {
     // 六头由进程内 thl-sign 便携签名器计算（PureSign.sign 转发）。
@@ -218,7 +220,7 @@ async function apiOnce(method, pathname, body, extraQuery, signed) {
     let guard = 0;
     while (PureSign.branchOf(url, data, khronos) === 1 && guard++ < 32) {
       rticket += 1;
-      url = buildUrl(pathname, extraQuery, rticket);
+      url = buildUrl(pathname, extraQuery, rticket, reqOptions.host);
     }
     if (guard >= 32) {
       Log.warn('签名分支抖动 32 次未避开 branch==1，按当前 URL 签名（可能被服务端拒绝）');
@@ -1394,6 +1396,156 @@ async function findOtherSeasons(seriesId, seriesTitle, currentCopyright, allowAn
   return out;
 }
 
+// ==================== 播放弹幕 ====================
+
+const DANMAKU_HOST = 'reading.snssdk.com';
+const DANMAKU_WINDOW_LIMIT = 90;
+const DANMAKU_MAX_DURATION_MS = 24 * 60 * 60 * 1000;
+const DANMAKU_MAX_WINDOWS = 256;
+
+function danmakuIdentity(seriesId, videoId) {
+  const sid = String(seriesId || '').trim();
+  const vid = String(videoId || '').trim();
+  if (!/^\d{10,30}$/.test(sid) || !/^\d{10,30}$/.test(vid)) {
+    throw new Error('弹幕分集编号无效');
+  }
+  return { sid, vid };
+}
+
+/**
+ * 拉取一个源站弹幕时间窗。
+ *
+ * 红果弹幕是「播放评论」（comment_type=20），不是整剧评论区；时间窗由
+ * extra.next_query_danmaku_list_time 决定，实测常见窗口约 64s。
+ */
+async function fetchDanmakuWindow(seriesId, videoId, startMs, durationMs) {
+  const { sid, vid } = danmakuIdentity(seriesId, videoId);
+  const start = Number(startMs);
+  const duration = Number(durationMs);
+  if (!Number.isSafeInteger(start) || start < 0
+      || !Number.isSafeInteger(duration) || duration <= start
+      || duration > DANMAKU_MAX_DURATION_MS) {
+    throw new Error('弹幕时间范围无效');
+  }
+
+  const body = {
+    comment_source: 601,
+    server_channel: 1000,
+    group_id: vid,
+    group_type: 30,
+    comment_type: 20,
+    sort: 1,
+    count: DANMAKU_WINDOW_LIMIT,
+    cursor: '',
+    aid: 8662,
+    compliance_status: 0,
+    business_param: {
+      book_id: sid,
+      start_offset_time: start,
+      playlet_item_duration: duration,
+      // 与官方播放端一致：声明需要的弹幕引导类型，缺少时部分剧集只返回窗口计数。
+      need_danmaku_guide_type: [1, 3, 4, 2],
+    },
+  };
+
+  return await apiOnce(
+    'POST',
+    '/novel/commentapi/comment/list/' + vid + '/v1/',
+    body,
+    {},
+    true,
+    {
+      host: DANMAKU_HOST,
+      headers: {
+        lc: '101',
+        'comment-source': '601',
+        'server-channel': '1000',
+      },
+    },
+  );
+}
+
+function parseDanmakuWindow(json, videoId, startMs, durationMs, seen) {
+  const data = json && json.data ? Json.optObj(json.data) : null;
+  const extra = data ? Json.optObj(data.extra) : null;
+  const next = Number(extra && extra.next_query_danmaku_list_time);
+  if (data === null || !Array.isArray(data.data_list)
+      || !Number.isSafeInteger(next) || next <= startMs
+      || next > DANMAKU_MAX_DURATION_MS) {
+    throw new Error('红果弹幕时间段格式无效');
+  }
+
+  const endMs = Math.min(next, durationMs);
+  const items = [];
+  for (const row of data.data_list) {
+    const comment = Json.optObj(row && row.comment);
+    if (comment === null) continue;
+    const common = Json.optObj(comment.common);
+    const expand = Json.optObj(comment.expand);
+    const content = common ? Json.optObj(common.content) : null;
+    if (common === null || expand === null || content === null) continue;
+    if (String(common.group_id || '') !== String(videoId)) continue;
+    if (String(common.status == null ? '' : common.status) !== '1') continue;
+
+    const id = String(comment.comment_id || '');
+    const timeMs = Number(expand.offset_time);
+    let text = String(content.text || '')
+      .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
+      .trim();
+    if (!id || id.length > 120 || seen.has(id) || !text) continue;
+    if (!Number.isSafeInteger(timeMs) || timeMs < startMs || timeMs >= endMs) continue;
+
+    text = Array.from(text).slice(0, 180).join('');
+    seen.add(id);
+    items.push({ id, timeMs, text, color: '#FFFFFF' });
+    if (items.length >= DANMAKU_WINDOW_LIMIT) break;
+  }
+
+  items.sort((a, b) => a.timeMs - b.timeMs);
+
+  let total = 0;
+  const commonInfo = Json.optObj(data.common_list_info);
+  const cursorRaw = commonInfo && commonInfo.cursor;
+  if (typeof cursorRaw === 'string' && cursorRaw.length <= 8192) {
+    try {
+      const cursor = JSON.parse(cursorRaw);
+      total = Number(cursor && cursor.danmaku_count) || 0;
+    } catch (e) {
+      total = 0;
+    }
+  }
+
+  return { sourceNextMs: next, endMs, items, total };
+}
+
+/** 顺序拉完整集时间窗；短剧单集通常只有数个窗口，避免并发触发上游限流。 */
+async function fetchAllDanmaku(seriesId, videoId, durationMs) {
+  const { vid } = danmakuIdentity(seriesId, videoId);
+  const duration = Number(durationMs);
+  if (!Number.isSafeInteger(duration) || duration <= 0
+      || duration > DANMAKU_MAX_DURATION_MS) {
+    throw new Error('弹幕总时长无效');
+  }
+
+  const seen = new Set();
+  const items = [];
+  let total = 0;
+  let startMs = 0;
+
+  for (let guard = 0; guard < DANMAKU_MAX_WINDOWS && startMs < duration; guard++) {
+    const json = await fetchDanmakuWindow(seriesId, vid, startMs, duration);
+    const page = parseDanmakuWindow(json, vid, startMs, duration, seen);
+    items.push(...page.items);
+    if (!total && page.total) total = page.total;
+    if (page.sourceNextMs >= duration || page.endMs >= duration) break;
+    if (page.sourceNextMs <= startMs) throw new Error('红果弹幕时间游标未前进');
+    startMs = page.sourceNextMs;
+  }
+
+  items.sort((a, b) => a.timeMs - b.timeMs);
+  return { seriesId: String(seriesId), videoId: vid, durationMs: duration, total, items };
+}
+
 // 仅导出有外部调用方（server.js / selftest.js）的成员：
 // 常量表、请求组装与解析函数（buildUrl/apiOnce/parseCategories 等）只在
 // 本模块内部使用，曾长期挂在导出表上但无人引用，已收敛回私有。
@@ -1413,6 +1565,9 @@ module.exports = {
   searchPage,
   getEpisodes,
   getEpisodesBatch,
+  fetchDanmakuWindow,
+  fetchAllDanmaku,
+  parseDanmakuWindow,
   findOtherSeasons,
   normalizeCopyright,
   copyrightMatches,

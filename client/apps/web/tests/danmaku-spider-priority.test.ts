@@ -22,8 +22,8 @@ describe('spider 自带弹幕优先', () => {
     const i = play.indexOf('function buildPlayDanmakuUrl')
     expect(i).toBeGreaterThan(-1)
     const body = play.slice(i, i + 1100)
-    expect(body).toContain('pr?.danmaku')
-    expect(body).toContain('proxyDanmakuByUrl(spiderDm')
+    expect(body).toContain('resolveDirectDanmakuTarget(pr, window.location.href)')
+    expect(body).toContain('proxyDanmakuByUrl(directDm.url')
     expect(body).toContain("via: 'spider'")
     expect(body).toContain('fallback:')
     expect(body).toContain('return proxyDanmaku(name, episode')
@@ -146,7 +146,7 @@ describe('投屏/下一集统一接入 spider 弹幕', () => {
     expect(play).toContain("danmaku: typeof r.danmaku === 'string' ? r.danmaku : undefined")
     expect(play).toContain('prefetchedSpiderDmEp.add(next.name)')
     expect(play).toContain('prefetchDanmaku(displayTitle(), next.name, titleYear, {')
-    expect(play).toContain("url: spiderDm")
+    expect(play).toContain('url: directDm.url')
   })
 
   it('prefetchDanmaku 支持直取 url；后端 prefetch 走 dmu 缓存', () => {

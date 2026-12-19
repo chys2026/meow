@@ -32,6 +32,7 @@ import { cleanIntro, cleanLine, pickVodName } from '@/utils/introText'
 import { haptic } from '@/utils/haptic'
 import { cacheGet, cacheSet } from '@/utils/resourceCache'
 import { isFnosAppWebView } from '@/compat/shell'
+import { resolveDirectDanmakuTarget } from '@/utils/hongguoDanmaku'
 import { useAmbient } from '@/composables/useAmbient'
 import { useSiteName } from '@/composables/useSiteName'
 
@@ -374,12 +375,12 @@ function maybePrefetchFirstDanmaku(name: string) {
       try {
         const pr = await fetchPlay(site, line.name, first.url)
         if (detailUnmounted || mySeq !== prefetchFirstSeq) return
-        const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''
-        if (spiderDm) {
+        const directDm = resolveDirectDanmakuTarget(pr, window.location.href)
+        if (directDm) {
           prefetchDanmaku(name, first.name, year, {
-            url: spiderDm,
+            url: directDm.url,
             via: 'spider',
-            header: pr.header,
+            header: directDm.header,
           })
           return
         }

@@ -40,6 +40,7 @@ import {
 } from '@/api/library'
 import { skipWindowFrom, startAtFrom, subTracksFrom, subtitleFormat } from '@/api/playExtras'
 import { isHi10p, resolvePlaybackRoute, webCanDecodeVideo, webviewAudioCodecs } from '@/utils/playRoute'
+import { resolveDirectDanmakuTarget } from '@/utils/hongguoDanmaku'
 import { detectCodecCaps } from '@/utils/codecCaps'
 import { transcodeBadge, transcodeMediaInfo, type MediaSourceInfo } from '@/utils/mediaInfo'
 import { fmtSeekClock, transcodeRestartStart } from '@/utils/transcodeSeek'
@@ -1010,11 +1011,11 @@ function buildPlayDanmakuUrl(
   episode: string,
   opts?: { base?: string; token?: string },
 ): string {
-  const spiderDm = typeof pr?.danmaku === 'string' ? pr.danmaku.trim() : ''
-  if (spiderDm) {
-    return proxyDanmakuByUrl(spiderDm, {
+  const directDm = resolveDirectDanmakuTarget(pr, window.location.href)
+  if (directDm) {
+    return proxyDanmakuByUrl(directDm.url, {
       via: 'spider',
-      header: pr?.header,
+      header: directDm.header,
       fallback: name ? { name, episode, year: titleYear } : undefined,
       base: opts?.base,
       token: opts?.token,
@@ -4922,15 +4923,16 @@ async function prefetchNextPlay() {
     prefetchedPlayAttempts.delete(key)
     notePrefetch(`ok:${Array.isArray(r.url) ? 'arr' : 'str'}`)
     prefetchState.value = `下集地址：已预取（${next.name}）`
-    // 下集自带精确弹幕地址时顺手预热直取缓存；标题预取链路等原逻辑
-    // 在 `prefetchedSpiderDmEp` 拦截（同一集不重复打上游）。
-    const spiderDm = typeof r.danmaku === 'string' ? r.danmaku.trim() : ''
-    if (prefetchOn.value && spiderDm) {
+    // 下集自带精确弹幕地址，或能从红果播放地址派生出本集弹幕地址时，
+    // 顺手预热直取缓存；标题预取链路等原逻辑在 `prefetchedSpiderDmEp`
+    // 拦截（同一集不重复打上游）。
+    const directDm = resolveDirectDanmakuTarget(r, window.location.href)
+    if (prefetchOn.value && directDm) {
       prefetchedSpiderDmEp.add(next.name)
       prefetchDanmaku(displayTitle(), next.name, titleYear, {
-        url: spiderDm,
+        url: directDm.url,
         via: 'spider',
-        header: r.header,
+        header: directDm.header,
       })
       prefetchState.value = `下集弹幕：直取缓存预热（${next.name}）`
     }
