@@ -1056,6 +1056,8 @@ async fn plugin_install(
 ) -> Result<serde_json::Value, String> {
     let inst = inst.inner().clone();
     let mgr = mgr.inner().clone();
+    // 清掉上一次残留的取消意图；之后的取消（含准备阶段）都记在这次任务上
+    inst.begin_install();
     // 放到阻塞线程池：下载可能几分钟，不能占 async runtime
     let res = tauri::async_runtime::spawn_blocking(move || {
         // ★ 升级前必须先停掉旧进程。

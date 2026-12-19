@@ -481,6 +481,8 @@ pub struct Installer {
     sources: Arc<Mutex<SourceList>>,
     /// 当前任务
     active: Arc<Mutex<Option<Active>>>,
+    /// 本次安装是否已请求取消（覆盖「准备中」——还没建 Active 时点的取消）
+    cancel_pending: AtomicBool,
     /// 最近一次进度（前端轮询）
     progress: Arc<Mutex<Progress>>,
     /// 已安装记录
@@ -543,6 +545,7 @@ impl Installer {
             source: Arc::new(Mutex::new(current_url)),
             sources: Arc::new(Mutex::new(sources)),
             active: Arc::new(Mutex::new(None)),
+            cancel_pending: AtomicBool::new(false),
             progress: Arc::new(Mutex::new(Progress::default())),
             installed: Arc::new(Mutex::new(installed)),
             index_cache: Arc::new(Mutex::new(None)),
@@ -898,8 +901,16 @@ impl Installer {
         }
     }
 
+    /// 开始一次新的安装：清掉上一次可能残留的取消意图。
+    /// 必须在命令入口（停旧插件/拉清单之前）调用，否则准备阶段的取消会被清掉。
+    pub fn begin_install(&self) {
+        self.cancel_pending.store(false, Ordering::SeqCst);
+    }
+
     /// 取消当前任务。
     pub fn cancel(&self) {
+        // 准备阶段（拉清单、停旧插件、依赖间隙）还没有 Active，也要记住取消意图
+        self.cancel_pending.store(true, Ordering::SeqCst);
         let mut g = self.active.lock().unwrap();
         if let Some(a) = g.as_mut() {
             a.cancel.store(true, Ordering::SeqCst);
@@ -914,6 +925,9 @@ impl Installer {
     /// 阻塞执行，前端在独立线程调用后轮询 `progress()`。
     pub fn install(&self, id: &str, app_version: &str) -> Result<InstalledInfo, String> {
         let idx = self.fetch_index()?;
+        if self.cancel_pending.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
         self.install_from_index(&idx, id, app_version)
     }
 
@@ -923,6 +937,9 @@ impl Installer {
         id: &str,
         app_version: &str,
     ) -> Result<InstalledInfo, String> {
+        if self.cancel_pending.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
         let entry = idx
             .packages
             .get(id)
@@ -1188,6 +1205,9 @@ impl Installer {
     // ------------------------------------------------------------ 下载
 
     fn download(&self, id: &str, entry: &PackageInfo) -> Result<PathBuf, String> {
+        if self.cancel_pending.load(Ordering::SeqCst) {
+            return Err("已取消".into());
+        }
         let cache = self.staging_dir.join("download-cache");
         std::fs::create_dir_all(&cache).ok();
 
@@ -1276,7 +1296,7 @@ impl Installer {
         let mut last_err = String::new();
         for (i, u) in urls.iter().enumerate() {
             // 候选间没有子进程在跑；用户此时点「取消」也要立刻退出，别开下一条。
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) || self.cancel_pending.load(Ordering::SeqCst) {
                 self.clear_active();
                 return Err("已取消".into());
             }
@@ -1481,7 +1501,7 @@ impl Installer {
                         a.child = None;
                     }
                 }
-                if cancel.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || self.cancel_pending.load(Ordering::SeqCst) {
                     let _ = std::fs::remove_file(out);
                     self.set_progress(Progress {
                         id: id.to_string(),
@@ -1517,7 +1537,7 @@ impl Installer {
                 }
                 break;
             }
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) || self.cancel_pending.load(Ordering::SeqCst) {
                 // 取消可能发生在子进程登记之前（那一刻 cancel() 没 child 可杀）；
                 // 等待循环里补杀一次，否则要等 curl 自己下完/超时才响应取消。
                 let child = {
