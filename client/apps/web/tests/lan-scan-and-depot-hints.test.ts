@@ -290,9 +290,10 @@ describe('iOS 运行时：park 统计 / park 路由 / CPython 按需启动', () 
   it('park: / hgx: 站进统计桶，不再"四个桶全 0 → 一个都加载不了"', () => {
     expect(server).toContain('apiLow.startsWith("park:")')
     expect(server).toContain('apiLow.startsWith("hgx:")')
-    expect(server).toContain('int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0;')
-    expect(server).toContain('int engineUsable = engineUp ? park + hgx + hpp : 0;')
-    expect(server).toContain('o.put("nodeEngine", (park + hgx + hpp) > 0')
+    expect(server).toContain('int csp = 0, inJar = 0, dir = 0, script = 0, scriptPy = 0, park = 0, hgx = 0, hpp = 0, cat = 0;')
+    expect(server).toContain('int engineUsable = engineUp ? park + hgx + hpp + cat : 0;')
+    expect(server).toContain('o.put("nodeEngine", (park + hgx + hpp + cat) > 0')
+    expect(server).toContain('apiLow.startsWith("cat:")')
   })
 
   it('Node 引擎判定不认 pyrt（否则整仓 park 站会被判成能用）', () => {

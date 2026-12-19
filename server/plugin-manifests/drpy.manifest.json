@@ -4,7 +4,7 @@
   "capability": "runtime",
   "required": false,
   "fatal": false,
-  "version": "0.2.2",
+  "version": "0.2.3",
   "exec": "node",
   "execFallback": ["../node/node.exe", "../node/node", "node.exe"],
   "args": ["server.js"],

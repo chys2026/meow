@@ -200,8 +200,8 @@ try {
   check('detail：返回单条详情 + 两条剧集', detail.json && detail.json.list.length === 1 && lines.length === 2, detail.text.slice(0, 240))
   check('detail：vod_play_from=红果、剧集名第N集', dv && dv.vod_play_from === '红果' && lines[0].startsWith('第1集$') && lines[1].startsWith('第2集 大结局$'), lines.join(' | '))
   const url0 = lines[0] ? lines[0].slice(lines[0].indexOf('$') + 1) : ''
-  check('detail：播放地址 = http://<Host>/hongguo/stream?vid=9001&quality=best',
-    url0 === `http://127.0.0.1:${port}/hongguo/stream?vid=9001&quality=best`, url0)
+  check('detail：播放地址 = http://<Host>/hongguo/stream?vid=9001&quality=best&sid=101',
+    url0 === `http://127.0.0.1:${port}/hongguo/stream?vid=9001&quality=best&sid=101`, url0)
 
   // 6) 播放：整条 url 直接透传由 CmsSource 处理；这里验证串流端点
   const st = await fetch(base + '/hongguo/stream?vid=9001&quality=best', { headers: { Range: 'bytes=2-5' } })
