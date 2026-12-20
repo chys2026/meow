@@ -3,8 +3,13 @@ package com.meow.tv;
 import android.app.Activity;
 import android.content.Context;
 import android.util.AttributeSet;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -58,6 +63,12 @@ public class EmbedPlayerHost extends FrameLayout {
     private static final String[] META_KEYS = {"site", "vod_id", "ep", "flag", "ep_url", "api_base"};
 
     private PlayerView view;
+    private FrameLayout card;
+    private View compactTouch;
+    private LinearLayout compactActions;
+    private View minimizeButton;
+    private View expandButton;
+    private View closeButton;
     private TextView hint;
     private ExoPlayer player;
     /** 电源定时器到点暂停用（同页内嵌播放器）。 */
@@ -82,7 +93,56 @@ public class EmbedPlayerHost extends FrameLayout {
         super(context, attrs);
         inflate(context, R.layout.activity_embed_player, this);
         view = findViewById(R.id.embed_player_view);
+        card = findViewById(R.id.embed_player_card);
+        compactTouch = findViewById(R.id.embed_compact_touch);
+        compactActions = findViewById(R.id.embed_compact_actions);
+        minimizeButton = findViewById(R.id.embed_minimize);
+        expandButton = findViewById(R.id.embed_expand);
+        closeButton = findViewById(R.id.embed_close);
         hint = findViewById(R.id.embed_hint);
+        minimizeButton.setOnClickListener(v -> minimize());
+        expandButton.setOnClickListener(v -> expand());
+        closeButton.setOnClickListener(v -> close());
+        compactTouch.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY, startX, startY;
+            private boolean dragging;
+            private final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+
+            @Override
+            public boolean onTouch(View target, MotionEvent event) {
+                if (!compact || card.getParent() != EmbedPlayerHost.this) return false;
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getRawX();
+                        downY = event.getRawY();
+                        startX = card.getX();
+                        startY = card.getY();
+                        dragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - downX;
+                        float dy = event.getRawY() - downY;
+                        if (!dragging && Math.hypot(dx, dy) > slop) dragging = true;
+                        if (dragging) {
+                            lp.gravity = Gravity.TOP | Gravity.LEFT;
+                            lp.leftMargin = clamp(Math.round(startX + dx), 0, getWidth() - card.getWidth());
+                            lp.topMargin = clamp(Math.round(startY + dy), 0, getHeight() - card.getHeight());
+                            lp.rightMargin = 0;
+                            lp.bottomMargin = 0;
+                            card.setLayoutParams(lp);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!dragging) expand();
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
         setVisibility(GONE);
     }
 
@@ -123,6 +183,8 @@ public class EmbedPlayerHost extends FrameLayout {
                     .build();
         }
         setVisibility(VISIBLE);
+        compact = false;
+        applyMode();
         DefaultLoadControl load = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 30_000, 2_500, 5_000)
                 .build();
@@ -146,6 +208,68 @@ public class EmbedPlayerHost extends FrameLayout {
         showing = true;
         ACTIVE = new java.lang.ref.WeakReference<>(this);
         ui.postDelayed(progressTick, 12_000);
+    }
+
+    private boolean compact;
+
+    public boolean isCompact() {
+        return compact;
+    }
+
+    public void minimize() {
+        if (!showing || compact) return;
+        compact = true;
+        applyMode();
+    }
+
+    public void expand() {
+        if (!showing || !compact) return;
+        compact = false;
+        applyMode();
+    }
+
+    private void applyMode() {
+        if (compact) {
+            int width = Math.min(dp(360), Math.max(dp(200), getWidth() * 2 / 5));
+            int height = Math.round(width * 9f / 16f);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, height,
+                    Gravity.BOTTOM | Gravity.END);
+            int margin = dp(16);
+            lp.setMargins(margin, margin, margin, margin);
+            card.setLayoutParams(lp);
+            card.setBackground(createCardBackground());
+            compactActions.setVisibility(VISIBLE);
+            compactTouch.setVisibility(VISIBLE);
+            minimizeButton.setVisibility(GONE);
+            hint.setVisibility(GONE);
+            view.setUseController(false);
+        } else {
+            card.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            card.setBackgroundColor(android.graphics.Color.BLACK);
+            compactActions.setVisibility(GONE);
+            compactTouch.setVisibility(GONE);
+            minimizeButton.setVisibility(VISIBLE);
+            view.setUseController(true);
+        }
+        view.setControllerAutoShow(!compact);
+        view.setControllerHideOnTouch(!compact);
+    }
+
+    private android.graphics.drawable.Drawable createCardBackground() {
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(android.graphics.Color.BLACK);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), 0x66ffffff);
+        return bg;
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(Math.max(min, max), value));
     }
 
     /** 倒计时到点暂停：内嵌播放器在播时返回 true（TvBridge 调）。 */

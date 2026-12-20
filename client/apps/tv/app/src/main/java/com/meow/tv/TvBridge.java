@@ -343,6 +343,18 @@ public class TvBridge {
     }
 
     @JavascriptInterface
+    public boolean embedMinimize() {
+        if (!(activity instanceof MainActivity)) return false;
+        return ((MainActivity) activity).embedMinimize();
+    }
+
+    @JavascriptInterface
+    public boolean embedExpand() {
+        if (!(activity instanceof MainActivity)) return false;
+        return ((MainActivity) activity).embedExpand();
+    }
+
+    @JavascriptInterface
     public boolean embedActive() {
         if (!(activity instanceof MainActivity)) return false;
         return ((MainActivity) activity).embedShowing();

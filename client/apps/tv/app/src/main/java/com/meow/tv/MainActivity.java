@@ -1797,6 +1797,28 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    public boolean embedMinimize() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (embed == null) return false;
+            runOnUiThread(this::embedMinimize);
+            return true;
+        }
+        if (embed == null || !embed.isShowing()) return false;
+        embed.minimize();
+        return true;
+    }
+
+    public boolean embedExpand() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (embed == null) return false;
+            runOnUiThread(this::embedExpand);
+            return true;
+        }
+        if (embed == null || !embed.isShowing()) return false;
+        embed.expand();
+        return true;
+    }
+
     public boolean embedShowing() {
         return embed != null && embed.isShowing();
     }
@@ -1821,7 +1843,8 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         // O12：内嵌原生层在前时，返回键只收起它，回网页继续（不退出应用）
         if (embed != null && embed.isShowing()) {
-            embed.close();
+            if (embed.isCompact()) embed.expand();
+            else embed.close();
             return;
         }
         if (web == null) {

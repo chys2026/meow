@@ -1,32 +1,79 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  O12（2026-11-21）：同页混合渲染 —— ExoPlayer 层叠在 WebView 之内（MainActivity
-  的 addContentView），网页不用跳去原生播放器页就能获得设备级解码（AC3/DTS/H265）。
-
-  ★ surface_type 必须是 texture_view（同 activity_native_player 的注释：
-    SurfaceView 打洞会被合成到窗口下层，WebView/弹幕层会被视频盖住）。
-  v0 边界：只有 ExoPlayer 自带控制条，没有弹幕层 —— 弹幕要接原生
-  DanmakuOverlay + 网页 meta 链路，列在 D1 完整版。
--->
+<!-- ExoPlayer texture surface stays composited above WebView in full and compact modes. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
+    android:background="@android:color/transparent"
+    android:clipChildren="false"
+    android:clipToPadding="false">
 
-    <androidx.media3.ui.PlayerView
-        android:id="@+id/embed_player_view"
+    <FrameLayout
+        android:id="@+id/embed_player_card"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        app:surface_type="texture_view"
-        app:use_controller="true" />
+        android:background="#000000"
+        android:clipChildren="true"
+        android:clipToPadding="true">
 
-    <TextView
-        android:id="@+id/embed_hint"
+        <androidx.media3.ui.PlayerView
+            android:id="@+id/embed_player_view"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            app:surface_type="texture_view"
+            app:use_controller="true" />
+
+        <View
+            android:id="@+id/embed_compact_touch"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/embed_hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:padding="16dp"
+            android:textColor="#FFFFFF"
+            android:textSize="15sp" />
+    </FrameLayout>
+
+    <ImageButton
+        android:id="@+id/embed_minimize"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_gravity="top|end"
+        android:background="@android:color/transparent"
+        android:contentDescription="收起为播放小窗"
+        android:src="@android:drawable/ic_menu_crop"
+        android:tint="#FFFFFF" />
+
+    <LinearLayout
+        android:id="@+id/embed_compact_actions"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_gravity="top|start"
-        android:padding="40dp"
-        android:textColor="#FFFFFF"
-        android:textSize="15sp" />
+        android:layout_gravity="top|end"
+        android:orientation="horizontal"
+        android:padding="4dp"
+        android:visibility="gone">
+
+        <ImageButton
+            android:id="@+id/embed_expand"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="放大播放器"
+            android:src="@android:drawable/ic_menu_view"
+            android:tint="#FFFFFF" />
+
+        <ImageButton
+            android:id="@+id/embed_close"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="关闭播放器小窗"
+            android:src="@android:drawable/ic_menu_close_clear_cancel"
+            android:tint="#FFFFFF" />
+    </LinearLayout>
 </FrameLayout>
