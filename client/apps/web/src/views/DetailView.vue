@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  apiBase,
   cancelSearch,
   fetchDetail,
   fetchDoubanCredits,
@@ -14,6 +15,7 @@ import {
 } from '@/api'
 import { getReusableSearchSession } from '@/api/searchSession'
 import { startBatchCache } from '@/api/library'
+import { embedExpand, embedMinimize, embedPlay, hasEmbedPlayer, platformName } from '@/api/nativeBridge'
 import type { Candidate, SearchGroup, VodItem } from '@/api/types'
 import { isFavorite, toggleFavorite } from '@/stores/favorites'
 import {
@@ -393,8 +395,15 @@ function maybePrefetchFirstDanmaku(name: string) {
   }, 1500)
 }
 
+const inlineEpisode = ref('')
+const inlineLoading = ref(false)
+
 function play(ep: { name: string; url: string }) {
   const line = lines.value[activeLine.value]
+  if (platformName() === 'tv' && hasEmbedPlayer()) {
+    void playInline(ep, line?.name || '')
+    return
+  }
   /*
    * 飞牛 App：点播放就顺手进全屏，进播放页后 App 自绘的标题栏/状态栏已经没了
    * （对齐影视"点开即全屏"的观感）。
@@ -426,6 +435,61 @@ function play(ep: { name: string; url: string }) {
       list: JSON.stringify(line?.episodes || []),
     },
   })
+}
+
+function closeInline() {
+  inlineEpisode.value = ''
+  inlineLoading.value = false
+  ;(window as unknown as { meowTv?: { embedClose?: () => boolean } }).meowTv?.embedClose?.()
+}
+
+async function playInline(ep: { name: string; url: string }, lineName: string) {
+  inlineEpisode.value = ep.name
+  inlineLoading.value = true
+  try {
+    const result = await fetchPlay(site, lineName, ep.url)
+    const url = Array.isArray(result.url) ? result.url[0] : result.url
+    if (result.parse || !url || !/^https?:|^\/api\//i.test(url)) {
+      inlineEpisode.value = ''
+      router.push({
+        name: 'play',
+        params: { site },
+        query: { flag: lineName, id: ep.url, name: item.value?.vod_name || '', ep: ep.name, vod: item.value?.vod_id || id },
+      })
+      return
+    }
+    const absolute = url.startsWith('/api/') ? `${apiBase()}${url}` : url
+    const meta = JSON.stringify({
+      site,
+      vod: item.value?.vod_id || id,
+      ep: ep.name,
+      flag: lineName,
+      epUrl: ep.url,
+      apiBase: apiBase(),
+    })
+    const started = embedPlay(absolute, typeof result.header === 'string' ? result.header : JSON.stringify(result.header || {}), 0, meta)
+    if (started) {
+      embedMinimize()
+      return
+    }
+    if (!started) {
+      inlineEpisode.value = ''
+      router.push({
+        name: 'play',
+        params: { site },
+        query: { flag: lineName, id: ep.url, name: item.value?.vod_name || '', ep: ep.name, vod: item.value?.vod_id || id },
+      })
+    }
+  } catch {
+    inlineEpisode.value = ''
+    router.push({
+      name: 'play',
+      params: { site },
+      query: { flag: lineName, id: ep.url, name: item.value?.vod_name || '', ep: ep.name, vod: item.value?.vod_id || id },
+    })
+  } finally {
+    inlineLoading.value = false
+  }
 }
 
 /** 找到第一集，用于"立即播放" */
@@ -937,7 +1001,13 @@ function clock(s: number): string {
   return h > 0 ? `${h}:${p(m)}:${p(sec)}` : `${m}:${p(sec)}`
 }
 
+function onInlineClosed() {
+  inlineEpisode.value = ''
+  inlineLoading.value = false
+}
+
 onMounted(() => {
+  window.addEventListener('meow-embed-closed', onInlineClosed)
   // 窗口/字体变化（TV 根字号随视口阶梯）会改变行宽，折叠判定要重量
   window.addEventListener('resize', onDescResize)
   // 有缓存先渲染（播放页返回时不再闪骨架），再静默刷新
@@ -946,6 +1016,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('meow-embed-closed', onInlineClosed)
   window.removeEventListener('resize', onDescResize)
   // 停止「其他源」轮询；只有详情自己起的任务才取消，复用的搜索页任务留给返回后继续
   const taskId = otherTaskId
@@ -1008,6 +1079,19 @@ onBeforeUnmount(() => {
         <span class="truncate text-[15px] font-semibold text-ink">{{ item?.vod_name }}</span>
       </div>
     </div>
+    <div
+      v-if="inlineEpisode || inlineLoading"
+      class="fixed bottom-4 right-4 z-50 flex w-[min(92vw,360px)] flex-col gap-2 rounded-xl border border-white/20 bg-black/90 p-3 text-white shadow-2xl"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="min-w-0 truncate text-sm">{{ inlineLoading ? `正在解析 ${inlineEpisode}` : `正在播放 ${inlineEpisode}` }}</span>
+        <div class="flex shrink-0 gap-2">
+          <button class="rounded bg-white/15 px-3 py-1.5 text-xs" @click="embedExpand()">展开</button>
+          <button class="rounded bg-white/15 px-3 py-1.5 text-xs" @click="closeInline">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <button
       class="mb-5 flex items-center gap-1.5 text-sm text-ink-2 transition hover:text-accent max-sm:mb-3 max-sm:text-[13px]"
       @click="router.back()"

@@ -1841,10 +1841,9 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // O12：内嵌原生层在前时，返回键只收起它，回网页继续（不退出应用）
-        if (embed != null && embed.isShowing()) {
-            if (embed.isCompact()) embed.expand();
-            else embed.close();
+        // 内嵌播放器全屏时收成小窗；小窗状态下交给网页路由处理返回。
+        if (embed != null && embed.isShowing() && !embed.isCompact()) {
+            embed.minimize();
             return;
         }
         if (web == null) {

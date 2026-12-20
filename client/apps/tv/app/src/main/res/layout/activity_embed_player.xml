@@ -39,15 +39,17 @@
             android:textSize="15sp" />
     </FrameLayout>
 
-    <ImageButton
+    <Button
         android:id="@+id/embed_minimize"
-        android:layout_width="48dp"
+        android:layout_width="wrap_content"
         android:layout_height="48dp"
         android:layout_gravity="top|end"
-        android:background="@android:color/transparent"
+        android:layout_margin="12dp"
+        android:backgroundTint="#CC222222"
         android:contentDescription="收起为播放小窗"
-        android:src="@android:drawable/ic_menu_crop"
-        android:tint="#FFFFFF" />
+        android:minWidth="0dp"
+        android:text="收起小窗"
+        android:textColor="#FFFFFF" />
 
     <LinearLayout
         android:id="@+id/embed_compact_actions"

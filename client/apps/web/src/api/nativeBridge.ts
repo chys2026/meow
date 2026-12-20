@@ -107,7 +107,12 @@ export function hasEmbedPlayer(): boolean {
   return hasNativePlayer() && embedBridge() != null
 }
 
-function embedBridge(): { embedPlay(url: unknown, h: unknown, pos: unknown, meta: unknown): boolean; embedClose(): boolean } | null {
+function embedBridge(): {
+  embedPlay(url: unknown, h: unknown, pos: unknown, meta: unknown): boolean
+  embedClose(): boolean
+  embedMinimize?: () => boolean
+  embedExpand?: () => boolean
+} | null {
   // 桥对象名是 window.meowTv（addJavascriptInterface 注入）——__meowTv 不存在
   const b = (window as unknown as { meowTv?: Record<string, unknown> }).meowTv
   if (!b || typeof b !== 'object') return null
@@ -130,6 +135,16 @@ export function embedPlay(
 export function embedClose(): boolean {
   const b = embedBridge()
   return !!b && !!b.embedClose()
+}
+
+export function embedMinimize(): boolean {
+  const b = embedBridge()
+  return !!b?.embedMinimize && !!b.embedMinimize()
+}
+
+export function embedExpand(): boolean {
+  const b = embedBridge()
+  return !!b?.embedExpand && !!b.embedExpand()
 }
 
 export function hasNativePlayer(): boolean {
